@@ -214,7 +214,9 @@ omni-memory config [key] [value]             # every tunable in one place (no ar
 # using memory
 omni-memory recall <q>                       # search memory instead of grepping
 omni-memory inject "<q>"                     # the VERIFIED PROJECT MEMORY block for a task
-omni-memory remember "…" [--kind …] [--global]   # add one by hand (--global = every project)
+omni-memory remember "…" [--kind …] [--file PATH] [--symbol NAME] [--global]
+                             # add one by hand. --file/--symbol anchor it to code, which
+                             # is what makes it re-verifiable later (--global = every project)
 omni-memory forget <id> · used <id>… · lock <id> [--off]
 omni-memory branches                         # git topology + per-branch memory
 

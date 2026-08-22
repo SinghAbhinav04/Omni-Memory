@@ -29,7 +29,8 @@ def build_code_graph(store: Store, root: Path) -> dict:
     real = [n for n in nodes if n["kind"] != "file"]
     if not real and store.has_code_graph():
         return {"backend": fx["backend"], "files_parsed": fx["files_parsed"],
-                "nodes": 0, "edges": 0, "kinds": {}, "rels": {}, "kept_previous": True}
+                "nodes": 0, "symbols": 0, "edges": 0, "kinds": {}, "rels": {},
+                "kept_previous": True}
     store.replace_code_graph(nodes, edges)
     kinds = {}
     for n in nodes:
@@ -37,8 +38,13 @@ def build_code_graph(store: Store, root: Path) -> dict:
     rels = {}
     for e in edges:
         rels[e["rel"]] = rels.get(e["rel"], 0) + 1
+    # `nodes` is every row including the per-file nodes; `symbols` is what a reader means
+    # by the word. `build` printed the former under the latter's label while `doctor`
+    # printed the latter, so the same graph reported two different sizes — and `build`'s
+    # own "N symbols (M files)" double-counted the M.
     return {"backend": fx["backend"], "files_parsed": fx["files_parsed"],
-            "nodes": len(nodes), "edges": len(edges), "kinds": kinds, "rels": rels}
+            "nodes": len(nodes), "symbols": len(real), "edges": len(edges),
+            "kinds": kinds, "rels": rels}
 
 
 def _assemble(fx: dict) -> tuple[list[dict], list[dict]]:

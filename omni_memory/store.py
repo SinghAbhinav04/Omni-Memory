@@ -735,14 +735,15 @@ class Store:
         q = (query or "").strip()
         if not q:
             return {"memories": [], "symbols": []}
-        like = f"%{q}%"
+        like = f"%{_like_escape(q)}%"
         mems = [self._row_to_mem(r) for r in self.db.execute(
-            "SELECT * FROM memory WHERE status='active' AND text LIKE ? "
+            "SELECT * FROM memory WHERE status='active' AND text LIKE ? ESCAPE '\\' "
             "ORDER BY updated DESC LIMIT ?", (like, limit)).fetchall()]
         syms = [dict(r) for r in self.db.execute(
             "SELECT id,name,kind,file,line_start,signature,doc FROM code_nodes "
-            "WHERE kind!='file' AND (name LIKE ? OR signature LIKE ? OR doc LIKE ?) "
-            "ORDER BY (name LIKE ?) DESC, name LIMIT ?",
+            "WHERE kind!='file' AND (name LIKE ? ESCAPE '\\' OR signature LIKE ? "
+            "ESCAPE '\\' OR doc LIKE ? ESCAPE '\\') "
+            "ORDER BY (name LIKE ? ESCAPE '\\') DESC, name LIMIT ?",
             (like, like, like, like, limit)).fetchall()]
         return {"memories": mems, "symbols": syms}
 
@@ -978,6 +979,18 @@ class Store:
             d["files"] = json.loads(d["files"] or "[]")
             out.append(d)
         return out
+
+
+def _like_escape(s: str) -> str:
+    """Neutralise SQL LIKE metacharacters so a search means what the user typed.
+
+    `_` matches any single character, which in a codebase of snake_case names is not a
+    corner case: searching `read_ledger` was matching `readXledger`, and a bare `%`
+    matched every memory in the store. Parameter binding never protected against this —
+    it prevents injection, not pattern semantics. Paired with `ESCAPE '\\'` at each
+    call site.
+    """
+    return (s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
 
 
 def _norm(s: str) -> str:

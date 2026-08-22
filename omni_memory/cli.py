@@ -126,13 +126,23 @@ def cmd_config(args):
 
 
 def cmd_remember(args):
-    """`remember <text> [--kind] [--global] [--verified|--inferred]` — add one
-    memory by hand. Evidence marks how it was learned: --verified (confirmed by
-    outcome, trusted + pruned last), --inferred (guessed, pruned first), else
-    stated. --global stores it in ~/.omni-memory (injects into every project)."""
+    """`remember <text> [--kind] [--file] [--symbol] [--global] [--verified|--inferred]`
+    — add one memory by hand. Evidence marks how it was learned: --verified (confirmed
+    by outcome, trusted + pruned last), --inferred (guessed, pruned first), else stated.
+    --file/--symbol anchor it to code, which is what makes it verifiable later.
+    --global stores it in ~/.omni-memory (injects into every project)."""
     evidence = ("verified" if getattr(args, "verified", False)
                 else "inferred" if getattr(args, "inferred", False) else "stated")
+    files = list(getattr(args, "files", None) or [])
+    symbols = list(getattr(args, "symbols", None) or [])
     if getattr(args, "glob", False):
+        if files or symbols:
+            # A global memory injects into every project; a path is meaningless outside
+            # the repo it names. Refuse rather than store an anchor that can never
+            # resolve — an unresolvable anchor reads as provenance and carries none.
+            print("[!] --file/--symbol can't be combined with --global: a global memory "
+                  "has no repo to resolve paths against.", file=sys.stderr)
+            return 2
         from .store import Store, Memory, global_dir
         gs = Store(exact_dir=global_dir())
         m = gs.add_memory(Memory(text=" ".join(args.text), kind=args.kind,
@@ -140,13 +150,30 @@ def cmd_remember(args):
         print(f"[+] remembered GLOBALLY [{m.id}] ({m.kind} · {evidence}): {m.text}")
         return 0
     s, root = _store()
+    # Say so when an anchor doesn't resolve. It is still stored (the file may be
+    # arriving, and dropping it would lose the user's intent), but a path that names
+    # nothing cannot be blob-sha bound, so the memory will not be re-verifiable — and
+    # a silent downgrade there is exactly the confidently-wrong state to avoid.
+    missing = [f for f in files if not (root / f).is_file()]
     m = sm.remember(s, root, " ".join(args.text), kind=args.kind, source="manual",
-                    evidence=evidence)
+                    evidence=evidence, files=files or None, symbols=symbols or None)
     if getattr(args, "lock", False):
         s.set_protected(m.id, True)             # constitutional — never decays/evicts
     digest.write_digest(s)
     lock = " · 🔒 protected" if getattr(args, "lock", False) else ""
-    print(f"[+] remembered [{m.id}] ({m.kind} · {evidence}{lock}, branch {m.branch}): {m.text}")
+    where = ""
+    if files:
+        where += " · " + ", ".join(files)
+    if symbols:
+        where += " · " + ", ".join(f"{x}()" for x in symbols)
+    print(f"[+] remembered [{m.id}] ({m.kind} · {evidence}{lock}, branch {m.branch})"
+          f"{where}: {m.text}")
+    if missing:
+        print(f"[!] not in the working tree, so this memory can't be content-bound: "
+              f"{', '.join(missing)}", file=sys.stderr)
+    elif not files and not symbols:
+        print("[i] no anchor — add --file/--symbol to make it verifiable later.",
+              file=sys.stderr)
     return 0
 
 
@@ -244,7 +271,8 @@ def cmd_build(args):
     try:
         from .graph import build as codegraph
         cg = codegraph.build_code_graph(s, root)
-        print(f"[+] code graph: {cg['nodes']} symbols, {cg['edges']} edges "
+        print(f"[+] code graph: {cg.get('symbols', cg['nodes'])} symbols, "
+              f"{cg['edges']} edges "
               f"({cg['backend']}, {cg['files_parsed']} files)")
     except Exception as e:  # noqa: BLE001
         print(f"[!] code graph skipped ({e})")
@@ -351,7 +379,8 @@ def cmd_check(args):
     except Exception:  # noqa: BLE001
         cg = None  # fall back to file-level staleness
     if getattr(args, "graph", False) and cg and cg["files_parsed"]:
-        print(f"[+] code graph ({cg['backend']}): {cg['nodes']} symbols, "
+        print(f"[+] code graph ({cg['backend']}): "
+              f"{cg.get('symbols', cg['nodes'])} symbols, "
               f"{cg['edges']} edges over {cg['files_parsed']} file(s)")
         print(f"    {cg['kinds']}  ·  {cg['rels']}")
         if not extract.available():
@@ -1006,7 +1035,15 @@ def _doctor_read_collector(s, root, line):
     SILENTLY (bad interpreter, import error → exit 0) while every existing record
     still reads observed. Exit codes can't see that, so we run the read hook exactly
     the way Claude Code invokes it — synthetic stdin through the shell — against a
-    real probe file, and confirm it actually WROTE the ledger. OK / not-recording."""
+    real probe file, and confirm it actually WROTE the ledger. OK / not-recording.
+
+    RULE: the probe must leave the ledger exactly as it found it. Clearing the row is
+    what makes a pass mean something (a stale row would pass without the hook running
+    at all), but the probe file is a real repo file the agent may genuinely have READ
+    this session. Deleting that observation and walking away downgrades the next memory
+    about it from `observed` to `declared` — the instrument silently destroying the
+    measurement it exists to certify. So the prior digest is saved and restored.
+    """
     import subprocess
     from . import install as _inst
     probe = ""
@@ -1016,8 +1053,10 @@ def _doctor_read_collector(s, root, line):
         pass
     if not probe or not (root / probe).is_file():
         return                                     # nothing to probe with
+    prior = None
     try:
-        s.read_ledger_del(probe)                   # clear any prior entry so a pass is real
+        prior = s.read_ledger_get(probe)           # the agent's real observation, if any
+        s.read_ledger_del(probe)                   # clear it so a pass is the hook's doing
         payload = json.dumps({"tool_name": "Read",
                               "tool_input": {"file_path": str((root / probe).resolve())}})
         r = subprocess.run(_inst._hook_cmd("read"), shell=True, input=payload, text=True,
@@ -1025,7 +1064,7 @@ def _doctor_read_collector(s, root, line):
         alive = s.read_ledger_get(probe) is not None
         out = (r.stdout or "") + (r.stderr or "")
         silent = bool(out.strip()) and not alive   # confessed an error but exited 0-ish
-        s.read_ledger_del(probe)                    # clean the probe entry either way
+        _restore_ledger(s, probe, prior)           # put the session's observation back
         if alive:
             line(True, "read collector", "hook executes and records the read ledger")
         else:
@@ -1034,10 +1073,19 @@ def _doctor_read_collector(s, root, line):
             line(None, "read collector", why,
                  "wire it: `omni-memory bind`; verify `python3` resolves to a real interpreter")
     except Exception:  # noqa: BLE001
-        try:
-            s.read_ledger_del(probe)
-        except Exception:  # noqa: BLE001
-            pass
+        _restore_ledger(s, probe, prior)
+
+
+def _restore_ledger(s, path: str, prior) -> None:
+    """Undo the probe: re-instate the agent's own digest, or clear the probe's row when
+    there was nothing there before. Never raises — this runs on the failure path too."""
+    try:
+        if prior:
+            s.read_ledger_put(path, prior)
+        else:
+            s.read_ledger_del(path)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def cmd_doctor(args):
@@ -1234,6 +1282,15 @@ def main(argv=None):
                    help="guessed from code/context (pruned first)")
     r.add_argument("--lock", action="store_true",
                    help="protect: never decays or gets evicted")
+    # Without these a hand-written memory carries NO anchor, so it can never be
+    # blob-sha bound, never graduate to `verified`, never appear on the system map,
+    # and never earn savings credit — the one command a human uses was the one that
+    # could not participate in the provenance story at all.
+    r.add_argument("--file", dest="files", action="append", metavar="PATH",
+                   help="anchor to a source file (repeatable) — enables staleness "
+                        "detection and re-verification")
+    r.add_argument("--symbol", dest="symbols", action="append", metavar="NAME",
+                   help="anchor to a function/class name (repeatable)")
     r.add_argument("text", nargs="+")
     rc = sub.add_parser("recall", help="search memory instead of grepping")
     rc.add_argument("query", nargs="+")

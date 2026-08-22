@@ -78,8 +78,14 @@ def sweep(store: Store, root: Path, dry_run: bool = False,
 
     from . import cleanup
     candidates, noise = [], []
+    # RULE: `_row_to_mem`, never `dict(row)`. `files`/`symbols` are stored as JSON TEXT,
+    # so a raw row hands `cleanup.is_noise` the STRING '["zzz.py"]' where it expects a
+    # list. It then iterates the characters, and a single letter like `p` matches almost
+    # any English sentence — satisfying the "the anchor is named in the text" waiver and
+    # making this whole retro-sweep a no-op for every anchored memory. That is the exact
+    # bypass the 0.10.0 filter fix closed, re-entering through a type confusion.
     for r in store.db.execute("SELECT * FROM memory WHERE status='active'"):
-        m = dict(r)
+        m = store._row_to_mem(r)
         # retro noise: a memory that the (improved) filter now classifies as
         # conversational/thread junk — e.g. captured from a pasted issue thread —
         # is quarantined regardless of score, but only if the agent never cited it.

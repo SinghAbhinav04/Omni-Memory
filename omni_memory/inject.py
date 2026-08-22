@@ -122,7 +122,8 @@ def build_block(store: Store, root: Path, query: str = "",
         "",
     ]
     conflicted = store.conflict_member_ids()      # ids in an unresolved merge conflict
-    used, budget, has_external, has_inferred, has_conflict = 0, char_budget, False, False, False
+    used, budget = 0, char_budget
+    has_external = has_inferred = has_verified = has_conflict = False
     emitted: list[dict] = []                      # what actually made it into the block
     emitted_texts: list[str] = []
     for m in mems:
@@ -155,6 +156,8 @@ def build_block(store: Store, root: Path, query: str = "",
         ev = {"verified": " ✓", "inferred": " ~"}.get(m.get("evidence"), "")
         if m.get("evidence") == "inferred":
             has_inferred = True
+        elif m.get("evidence") == "verified":
+            has_verified = True
         chain = "↳ " if m.get("_chain") else ""   # a linked chain member of a pick above
         text = _clip(m["text"], _TEXT_CAP)
         line = f"{chain}{tag}{ev}{lock} {m['kind']}{br}{stale}{conflict}: {text}{where}"
@@ -168,9 +171,19 @@ def build_block(store: Store, root: Path, query: str = "",
     # One legend line naming only the markers that actually appear, instead of up to
     # three ~90-token Note: paragraphs. The markers are already in the block; the agent
     # needs their meaning, not a paragraph arguing for it.
+    #
+    # Each marker is gated on ITS OWN flag. Keying both evidence markers off
+    # `has_inferred` got this wrong in both directions: a block of only ✓ memories
+    # printed no legend at all (an unexplained marker on the memories the agent is most
+    # meant to trust), and a block of only ~ memories spent tokens defining a ✓ that was
+    # not there.
     legend = []
-    if has_inferred:
+    if has_verified and has_inferred:
         legend.append("✓=verified by outcome, trust it · ~=inferred, re-verify first")
+    elif has_verified:
+        legend.append("✓=verified by outcome, trust it")
+    elif has_inferred:
+        legend.append("~=inferred, re-verify first")
     if has_external:
         legend.append("↗external/🌐global came from outside this project's capture — "
                       "verify before trusting")

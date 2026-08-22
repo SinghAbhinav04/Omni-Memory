@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Optional
 
 CHARS_PER_TOKEN = 4
 _FILE_CAP = 8_000          # tokens: nobody reads more of one file to answer one question
@@ -34,6 +35,25 @@ def tokens(text: str) -> int:
     """Rough token count. ~4 chars/token — the same approximation the CLI has always
     used for its footprint report, kept in one place so both agree."""
     return (len(text or "") + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def _in_repo(root: Path, rel: str) -> Optional[Path]:
+    """`rel` as a real file INSIDE `root`, or None.
+
+    Confinement is load-bearing, not defensive tidiness. `root / rel` resolves
+    `../../elsewhere` perfectly happily, and anchors reach the store from untrusted
+    input — `omni-memory.json` and teammate shards are repo-controlled and are handled
+    as ↗external everywhere else. An out-of-tree anchor would earn credit for a read the
+    agent could never have made, letting a crafted snapshot inflate the headline number
+    without bound. This metric's only value is that it is falsifiable; an unfalsifiable
+    denominator is worse than no metric.
+    """
+    try:
+        p = (root / rel).resolve()
+        p.relative_to(Path(root).resolve())       # raises if it escaped the repo
+    except (ValueError, OSError):
+        return None
+    return p if p.is_file() else None
 
 
 def baseline_tokens(root: Path, memories) -> tuple[int, int]:
@@ -50,10 +70,10 @@ def baseline_tokens(root: Path, memories) -> tuple[int, int]:
             if rel in seen:
                 continue
             seen.add(rel)
-            p = root / rel
+            p = _in_repo(root, rel)
+            if p is None:
+                continue          # gone, or outside the repo — neither earns credit
             try:
-                if not p.is_file():
-                    continue                      # a source that is gone earns no credit
                 size = p.stat().st_size
             except OSError:
                 continue
