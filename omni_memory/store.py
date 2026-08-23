@@ -203,6 +203,7 @@ class Store:
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
         self._noise_swept = 0        # set by the retro-sweep so `status` can report it
+        self._anchors_pruned = 0     # ...and how many invented file anchors it dropped
         self._migrate()
         self.db.commit()
 
@@ -230,7 +231,57 @@ class Store:
 
     #: bump when the noise filter tightens enough to be worth re-running over
     #: memory captured by an older, looser version.
-    NOISE_SWEEP_VERSION = 3
+    NOISE_SWEEP_VERSION = 4
+
+    def _prune_bogus_anchors(self) -> int:
+        """Strip file anchors that were never files, using git as the authority.
+
+        The 0.10.0 extractor stopped MINTING anchors like `0.01`, `3.9` and `e.g` from
+        version numbers and abbreviations, but memory captured before it kept them, and
+        they are load-bearing in the wrong direction: they render in every injected line
+        (`· 3.9, 3.11`), draw phantom buildings on the system map, and — because the
+        filter's waiver asks whether the text names its anchor — help junk certify
+        itself.
+
+        The distinction that matters is NOT "does this path resolve today". A deleted
+        source file also fails that, and reconcile depends on it to report ORPHANED;
+        dropping those would erase the deletion signal this library exists to catch. So
+        a non-resolving anchor is only pruned when git has never heard of it — one
+        `git log -- <path>` per distinct candidate, and candidates are only ever the
+        paths that already failed to resolve, so the common case costs nothing.
+        """
+        from . import gitmeta
+        root = self.dir.parent
+        if not gitmeta.is_repo(root):
+            return 0
+        rows = list(self.db.execute(
+            "SELECT id, files FROM memory WHERE files IS NOT NULL AND files != '[]'"))
+        verdict: dict[str, bool] = {}          # path -> "git has heard of it"
+
+        def _known(path: str) -> bool:
+            if path not in verdict:
+                if (root / path).exists():
+                    verdict[path] = True       # resolves now: unambiguously real
+                else:                          # gone, or never was — git decides
+                    verdict[path] = bool(
+                        gitmeta._git(root, "log", "--all", "--oneline", "-1",
+                                     "--", path).strip())
+            return verdict[path]
+
+        pruned = 0
+        for r in rows:
+            try:
+                files = json.loads(r["files"] or "[]")
+            except ValueError:
+                continue
+            keep = [f for f in files if _known(f)]
+            if len(keep) != len(files):
+                self.db.execute("UPDATE memory SET files=? WHERE id=?",
+                                (json.dumps(keep), r["id"]))
+                pruned += len(files) - len(keep)
+        if pruned:
+            self.db.commit()
+        return pruned
 
     def _sweep_legacy_noise(self) -> None:
         """One-time: quarantine memory the CURRENT noise filter would have rejected.
@@ -249,6 +300,10 @@ class Store:
             if int(self.get_meta("noise_sweep", 0) or 0) >= self.NOISE_SWEEP_VERSION:
                 return
             from . import cleanup
+            # Anchors first: the filter's waiver asks whether the text names its anchor,
+            # so an invented one can vouch for the very line it was invented from. Prune
+            # before judging, or the sweep judges partly on the evidence it is fixing.
+            self._anchors_pruned = self._prune_bogus_anchors()
             hits = []
             for r in self.db.execute(
                     "SELECT id, text, files, symbols, source FROM memory "

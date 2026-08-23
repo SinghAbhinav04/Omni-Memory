@@ -104,7 +104,7 @@ Rules: trust these; cite [id]s used; not here or in the code → say "not in mem
 [a3f1c8d2] ✓ decision: Redis token-bucket for rate limiting, 100 req/min per key · gateway/limiter.py
 [7b2e0194] gotcha: the limiter fails OPEN on Redis timeout — check before load tests · gateway/limiter.py
 [c04d77ae] ~ flow ⚠STALE: request → limiter → router → handler · gateway/router.py
-=== END MEMORY — cite [id]s you used ===
+=== END MEMORY ===
 ```
 
 **Know what it's worth.** Every pull is measured against what re-reading the cited
@@ -169,6 +169,7 @@ Most memory tools store text and hope it stays true. The design goal here is tha
 | | |
 |---|---|
 | **Noise filter** | Aspirational prose, doc boilerplate, and pasted chat/issue chatter never become memory. A durable fact *names* something concrete. |
+| **Fragment filter** | A half-sentence is not a fact, whichever extractor produced it. Text ending mid-clause, opening with a pronoun that points outside itself, carrying an unbalanced `**`/backtick/quote, or shaped like a metrics dump is rejected at capture. On this repo it cut the injected block **361 → 197 tokens per pull** by removing junk rather than compressing it. |
 | **Auto-quarantine** | Memories stranded on abandoned branches, or long-stale and uncited, are quarantined — reversibly. Memories the agent keeps citing are shielded. Hard deletion stays human-gated. |
 | **Merge reconciliation** | When a branch merges, its memories reconcile onto the base: duplicates collapse, contradictions on the same symbol are flagged `⚠CONFLICT` in the block. `history <id>` shows the lineage. |
 | **Protected memory** | `lock <id>` pins architecture/identity/standing rules as constitutional — never decays, never evicted. |

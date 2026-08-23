@@ -193,7 +193,9 @@ def build_block(store: Store, root: Path, query: str = "",
     if legend:
         lines.insert(3, "Key: " + " · ".join(legend))
     lines[1] = lines[1].replace("scope:", f"scope: {used} item(s) ·", 1)
-    lines.append("=== END MEMORY — cite [id]s you used ===")
+    # The closer only has to CLOSE. "cite [id]s used" is already in the Rules
+    # line above; saying it twice costs the budget on every single pull.
+    lines.append("=== END MEMORY ===")
     block = "\n".join(lines)
     # Both bookkeeping calls below take `emitted` — what actually reached the block.
     # NOT `mems[:used]`: that stopped matching once near-duplicates began being skipped

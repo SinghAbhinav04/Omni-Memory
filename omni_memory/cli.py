@@ -25,6 +25,14 @@ def _report_noise_sweep(s):
         print(f"omni-memory: quarantined {n} memory the current noise filter rejects "
               "(raw chat lines / invented file anchors from an older capture). "
               "Reversible: omni-memory gc --restore <id>", file=sys.stderr)
+    a = getattr(s, "_anchors_pruned", 0)
+    if a:
+        # Anchor pruning is NOT reversible the way quarantine is, so it says exactly
+        # what it removed and on what authority — the user can check the claim.
+        print(f"omni-memory: dropped {a} file anchor(s) that git has no record of ever "
+              "existing (version numbers captured as paths by an older extractor). "
+              "Anchors for deleted files are kept — those are real orphans.",
+              file=sys.stderr)
 
 
 def cmd_status(args):

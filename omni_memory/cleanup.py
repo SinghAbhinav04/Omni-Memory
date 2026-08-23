@@ -84,6 +84,54 @@ _CHAT = re.compile(
 )
 
 
+# ── fragments: text that was never a whole sentence ─────────────────────────
+# Measured on this repo's own store: 7 of the 8 memories being injected every session
+# were transcript fragments, and every one of them failed at least one of the three
+# tests below. They all passed `_has_anchor`, because technical chatter is FULL of
+# backticks, CamelCase and ALLCAPS — "does this text contain a code-ish token" turns out
+# to be nearly free to satisfy, so the strict path was strict about the wrong thing.
+# These rules ask a different question: is this a complete claim, or a piece of one?
+
+#: A statement never ENDS mid-clause. A trailing `…` specifically means the capture
+#: itself was cut off — the sentence continued past what we stored.
+_DANGLING = re.compile(r"(?:[:,;(\[{\-–—]|\.\.\.|…)\s*$")
+
+#: Opens with a pronoun whose referent is in the conversation, not in the memory:
+#: "That keeps all the force…", "Cool teal/green nodes** = …". `This`/`Here` are
+#: excluded when a concrete subject follows ("This module owns…") and caught only in
+#: front of a bare copula, which is the shape with nothing to point at.
+_DEICTIC = re.compile(
+    r"^\s*(?:that|these|those|it|they|such|which|so|plus|and|but|or|also|then)\b"
+    r"|^\s*(?:this|here|there)\s+(?:is|was|are|were|means?|keeps?|gives?|makes?|"
+    r"lets?|would|will|should|can|does)\b",
+    re.I)
+
+
+def _is_fragment(t: str) -> bool:
+    """A piece of a sentence rather than a claim that stands on its own."""
+    if _DANGLING.search(t) or _DEICTIC.match(t):
+        return True
+    # Unbalanced emphasis/code/quote markers mean a formatted or quoted span was sliced
+    # through: "Record, don't silently coexist.** A lightweight …" is the tail of a
+    # bullet, and `survives compaction" should be …` starts inside someone's quote.
+    # Only `"` counts, never `'` — apostrophes make contractions, not pairs.
+    return any(t.count(mark) % 2 == 1 for mark in ("**", "`", '"'))
+
+
+def _is_metrics_dump(t: str) -> bool:
+    """Terminal output, not a fact: `fold 8 · lost 0 · collides_at 0 · headroom 8 · …`.
+
+    Keyed on the SHAPE — three or more `·`-separated segments, most carrying a number —
+    rather than on any particular tool's format. A real fact written with separators
+    ("POST /orders · validates · inserts") carries no digits and is kept.
+    """
+    parts = [p.strip() for p in t.split("·") if p.strip()]
+    if len(parts) < 3:
+        return False
+    numeric = sum(1 for p in parts if any(c.isdigit() for c in p))
+    return numeric >= max(3, int(len(parts) * 0.6))
+
+
 def _has_anchor(text: str) -> bool:
     return any(rx.search(text) for rx in _ANCHORS)
 
@@ -118,6 +166,12 @@ def is_noise(text: str, files=None, symbols=None, source: str = "session") -> bo
     if _BOILERPLATE.match(t):
         return True
     if _is_chatter(t):                        # pasted thread / issue-comment noise
+        return True
+    # Applied to EVERY source, unlike the anchor rule below. A half-sentence and a
+    # metrics dump are not facts no matter who emitted them, and an AI extractor that
+    # returns one has made the same mistake the transcript scanner makes — trusting the
+    # source is not a reason to store something that cannot be read on its own.
+    if _is_fragment(t) or _is_metrics_dump(t):
         return True
     if source not in _STRICT_SOURCES:
         return False                          # trust AI/manual/session prose
