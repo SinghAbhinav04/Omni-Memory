@@ -22,16 +22,53 @@ from . import branch as branchmod, gitmeta, graphbuild
 from .store import Store, find_project_root
 
 STATIC = Path(__file__).parent / "static" / "index.html"
+VENDOR = Path(__file__).parent / "static" / "vendor"
+#: exact filenames the dashboard is allowed to load — see static/vendor/VERSIONS.txt
+_VENDOR_FILES = frozenset({"d3.min.js", "marked.min.js", "mermaid.min.js"})
 
 # Shared with the dashboard: last known git fingerprint + when the watcher last
 # rebuilt. The client polls /api/state and re-renders when `sig` moves.
 _STATE = {"sig": "", "refreshed_at": 0.0}
 
 
-def _handler(root: Path):
+def _handler(root: Path, port: int = 0):
+    # The dashboard's write endpoints are unauthenticated by design (it's a local
+    # single-user tool), so the ONLY thing standing between them and any web page
+    # the user happens to have open is origin checking. Two distinct attacks:
+    #   * CSRF — `fetch('/api/flush?scope=all',{method:'POST'})` from evil.com is a
+    #     *simple* request (no custom headers, no body), so no preflight is issued
+    #     and binding to loopback does not help. Checked via `Origin`.
+    #   * DNS rebinding — evil.com re-resolves to 127.0.0.1, so the request really
+    #     does come from loopback and carries no cross-origin `Origin`. Checked via
+    #     `Host`, which still says `evil.com`.
+    # Body endpoints additionally require application/json, which is not a
+    # simple-request content type and therefore forces a preflight we can reject.
+    _ALLOWED_HOSTS = {f"127.0.0.1:{port}", f"localhost:{port}",
+                      f"[::1]:{port}"} if port else set()
+    _ALLOWED_ORIGINS = {f"http://{h}" for h in _ALLOWED_HOSTS}
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
             pass
+
+        def _origin_ok(self) -> bool:
+            """True when this request provably originates from our own page."""
+            if not _ALLOWED_HOSTS:        # port unknown (embedded/test use) → skip
+                return True
+            # Host defeats DNS rebinding: the browser sends the name the user typed.
+            if (self.headers.get("Host") or "") not in _ALLOWED_HOSTS:
+                return False
+            origin = self.headers.get("Origin")
+            if origin is not None:        # cross-site fetch → must match exactly
+                return origin in _ALLOWED_ORIGINS
+            # No Origin at all (curl, same-origin non-CORS). Fall back to Referer
+            # when present; a browser always sends one of the two for a POST from
+            # a page, so a request with neither is not coming from a web page.
+            ref = self.headers.get("Referer")
+            if ref:
+                p = urlparse(ref)
+                return f"{p.scheme}://{p.netloc}" in _ALLOWED_ORIGINS
+            return True
 
         def _send(self, code, body, ctype="application/json"):
             data = body if isinstance(body, bytes) else body.encode()
@@ -54,13 +91,52 @@ def _handler(root: Path):
             try:
                 n = int(self.headers.get("Content-Length", 0))
                 raw = self.rfile.read(n) if n else b""
-                return json.loads(raw or b"{}")
+                body = json.loads(raw or b"{}")
+                # every caller does b.get(...) — a JSON array/string would 500
+                return body if isinstance(body, dict) else {}
             except Exception:  # noqa: BLE001
                 return {}
+
+        def _send_vendor(self, name: str):
+            """Serve a vendored JS asset. Allowlisted by exact filename rather
+            than path-joined: joining attacker-controlled text under a root and
+            then checking the result is how directory traversal gets shipped."""
+            if name not in _VENDOR_FILES:
+                return self._send(404, json.dumps({"error": "not found"}))
+            path = VENDOR / name
+            if not path.is_file():
+                return self._send(404, json.dumps(
+                    {"error": f"vendored asset {name} missing from the install"}))
+            return self._send(200, path.read_bytes(), "application/javascript")
+
+        def do_OPTIONS(self):
+            # Preflight: only ever approve it for our own origin, and never echo
+            # back an arbitrary Origin (that would re-open what we just closed).
+            origin = self.headers.get("Origin") or ""
+            if origin in _ALLOWED_ORIGINS:
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            return self._send(403, json.dumps({"error": "cross-origin request refused"}))
 
         def do_POST(self):
             u = urlparse(self.path)
             q = parse_qs(u.query)
+            if not self._origin_ok():
+                return self._send(403, json.dumps(
+                    {"error": "cross-origin request refused — the OmniMemory "
+                              "dashboard only accepts writes from its own page"}))
+            # Defence in depth behind the origin check: application/json is not a
+            # CORS simple-request content type, so demanding it means a hostile
+            # page must first pass a preflight that do_OPTIONS will refuse.
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+            if _ALLOWED_HOSTS and ctype.lower() != "application/json":
+                return self._send(415, json.dumps(
+                    {"error": "expected Content-Type: application/json"}))
             try:
                 store = Store(root)
                 if u.path == "/api/flush":
@@ -130,6 +206,8 @@ def _handler(root: Path):
             if u.path in ("/", "/index.html"):
                 html = STATIC.read_text(encoding="utf-8") if STATIC.exists() else "<h1>OmniMemory</h1>"
                 return self._send(200, html, "text/html")
+            if u.path.startswith("/vendor/"):
+                return self._send_vendor(u.path[len("/vendor/"):])
             if u.path == "/api/memories":
                 cur, base = branchmod.scope(store, root)
                 mems = store.memories(
@@ -302,8 +380,17 @@ def run_ui(port: int = 7777) -> int:
     # Continuously keep the code graph, branches, and staleness fresh in the
     # background; the dashboard just reads the results and re-renders on change.
     stop = threading.Event()
+    # Bind BEFORE starting the watcher: if the port is taken there is nothing to
+    # serve, and a background thread rebuilding the graph for a server that never
+    # came up is pure waste.
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), _handler(root, port))
+    except OSError as e:
+        print(f"[!] cannot serve on 127.0.0.1:{port} ({e.strerror or e}).\n"
+              f"    Another dashboard may already be running — try: "
+              f"omni-memory ui --port {port + 1}")
+        return 1
     threading.Thread(target=lambda: _watch(root, stop), daemon=True).start()
-    srv = ThreadingHTTPServer(("127.0.0.1", port), _handler(root))
     url = f"http://127.0.0.1:{port}/"
     print(f"[+] OmniMemory dashboard → {url}  (Ctrl+C to stop)")
     try:

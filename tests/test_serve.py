@@ -27,7 +27,8 @@ def server(store, repo):
     store.add_memory(Memory(text="checkout uses Stripe PaymentIntents",
                             kind="decision", branch="main", files=["svc.py"]))
     port = _free_port()
-    srv = ThreadingHTTPServer(("127.0.0.1", port), serve._handler(repo))
+    # pass the port: that is what arms the origin/Host guard on writes
+    srv = ThreadingHTTPServer(("127.0.0.1", port), serve._handler(repo, port))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{port}"
     srv.shutdown()
@@ -90,6 +91,79 @@ def test_bad_route_404(server):
     with pytest.raises(urllib.error.HTTPError) as e:
         _get(server, "/api/nope")
     assert e.value.code == 404
+
+
+# ── write endpoints are unauthenticated, so origin checking is the whole defence ──
+
+def _raw_post(base, path, body=b"{}", headers=None, timeout=20):
+    req = urllib.request.Request(base + path, data=body,
+                                 headers=headers or {}, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status
+
+
+def test_cross_origin_post_is_refused(server):
+    """A page on any other origin can reach 127.0.0.1 — binding to loopback is not
+    a permission boundary. Without this check, `fetch('/api/flush',{method:'POST'})`
+    from any tab the user has open wipes the entire store."""
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _raw_post(server, "/api/flush",
+                  headers={"Content-Type": "application/json",
+                           "Origin": "http://evil.example"})
+    assert e.value.code == 403
+
+
+def test_dns_rebinding_host_is_refused(server):
+    """Rebinding makes evil.example resolve to 127.0.0.1, so the request really is
+    same-origin and carries no Origin header. The Host header still names the
+    attacker, which is the only thing left to check."""
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _raw_post(server, "/api/flush",
+                  headers={"Content-Type": "application/json",
+                           "Host": "evil.example"})
+    assert e.value.code == 403
+
+
+def test_simple_request_content_type_is_refused(server):
+    """text/plain is a CORS *simple* content type: it is sent with no preflight.
+    Demanding application/json forces a preflight that do_OPTIONS can refuse."""
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _raw_post(server, "/api/memory/delete", body=b'{"id":"x"}',
+                  headers={"Content-Type": "text/plain"})
+    assert e.value.code == 415
+
+
+def test_preflight_only_approved_for_own_origin(server):
+    req = urllib.request.Request(server + "/api/flush", method="OPTIONS",
+                                 headers={"Origin": "http://evil.example"})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=20)
+    assert e.value.code == 403
+
+
+def test_same_origin_post_still_works(server):
+    """The guard must not break the dashboard itself."""
+    assert _raw_post(server, "/api/flush",
+                     headers={"Content-Type": "application/json",
+                              "Origin": server}) == 200
+
+
+def test_vendored_assets_served_and_traversal_refused(server):
+    """The dashboard loads d3/marked/mermaid locally, so `ui` makes no network
+    requests. The route is filename-allowlisted, not path-joined."""
+    with urllib.request.urlopen(server + "/vendor/d3.min.js", timeout=20) as r:
+        assert r.status == 200 and b"d3" in r.read(2000).lower()
+    for probe in ("../../store.py", "..%2f..%2fstore.py", "nope.js"):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(server + "/vendor/" + probe, timeout=20)
+        assert e.value.code == 404
+
+
+def test_dashboard_html_references_no_external_hosts():
+    """The README promises 100% local. A single CDN tag makes that false."""
+    html = serve.STATIC.read_text(encoding="utf-8")
+    assert "cdn.jsdelivr.net" not in html
+    assert "//" not in html.split("<script src=")[1].split(">")[0]
 
 
 # ── /api/integrity: the trust story, which until now only existed in a terminal ──

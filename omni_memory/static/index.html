@@ -2,9 +2,15 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OmniMemory</title>
-<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<!-- Vendored, not CDN: this dashboard has unauthenticated write access to the
+     local store, so a third-party script tag would be a supply-chain path
+     straight into it — and "100% local, no cloud" has to be literally true.
+     Sources (see vendor/VERSIONS.txt): d3 7.9.0, marked 15.0.12, mermaid 10.9.8.
+     'unsafe-inline' is required because the whole app is one inline <script>. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<script src="/vendor/d3.min.js"></script>
+<script src="/vendor/marked.min.js"></script>
+<script src="/vendor/mermaid.min.js"></script>
 <style>
   /* ── theme: LIGHT by default (like the health-map galaxy), dark on toggle ── */
   :root{
@@ -225,7 +231,31 @@ async function api(p){
     return await r.json();
   } finally { clearTimeout(t); }
 }
-function esc(s){ return (''+s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+// Escapes quotes too: esc() is interpolated into attribute positions as well as
+// text (e.g. data-mem="${esc(m.id)}"), and memory ids/text can come from a
+// git-committed team shard, so a bare " would break out of the attribute.
+function esc(s){ return (''+s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+// Markdown docs are generated from memory text, which can originate from an
+// imported/team shard — i.e. untrusted. marked does not sanitize, so we render
+// into a detached tree and strip anything executable before it touches the DOM.
+const _BAD_TAGS = new Set(['SCRIPT','IFRAME','OBJECT','EMBED','LINK','META','BASE','FORM','STYLE']);
+function sanitizeHtml(html){
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  for(const el of [...tpl.content.querySelectorAll('*')]){
+    if(_BAD_TAGS.has(el.tagName)){ el.remove(); continue; }
+    for(const a of [...el.attributes]){
+      const n = a.name.toLowerCase(), v = (a.value||'').replace(/\s+/g,'').toLowerCase();
+      // on* handlers, and any URL-bearing attribute pointing at a script scheme
+      if(n.startsWith('on') || ((n==='href'||n==='src'||n==='xlink:href') &&
+         (v.startsWith('javascript:')||v.startsWith('data:text/html')||v.startsWith('vbscript:')))){
+        el.removeAttribute(a.name);
+      }
+    }
+  }
+  return tpl.innerHTML;
+}
 
 let activeTab = 'overview';
 // ── theme: light by default, dark on toggle, persisted ──
@@ -284,7 +314,8 @@ document.getElementById('flushbtn').onclick = async ()=>{
   if(!['all','memory','graph'].includes(scope.trim())){ alert('Enter one of: all, memory, graph'); return; }
   if(!confirm('Flush "'+scope.trim()+'" for this project? This cannot be undone.')) return;
   try {
-    const r = await fetch('/api/flush?scope='+encodeURIComponent(scope.trim()), {method:'POST'});
+    const r = await fetch('/api/flush?scope='+encodeURIComponent(scope.trim()),
+      {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
     if(!r.ok) throw new Error('HTTP '+r.status);
     const d = await r.json();
     const total = Object.values(d.flushed||{}).reduce((a,b)=>a+b,0);
@@ -523,7 +554,7 @@ async function renderDocs(){
       return;
     }
     body.className = 'md';
-    body.innerHTML = window.marked ? marked.parse(md) : '<pre>'+esc(md)+'</pre>';
+    body.innerHTML = window.marked ? sanitizeHtml(marked.parse(md)) : '<pre>'+esc(md)+'</pre>';
     if(window.mermaid){ if(!mermaidInit){mermaid.initialize({startOnLoad:false,theme:isDark()?'dark':'default'});mermaidInit=true;}
       body.querySelectorAll('code.language-mermaid').forEach(async(el,i)=>{
         try{ const {svg}=await mermaid.render('mm'+Date.now()+i, el.textContent); el.parentElement.outerHTML=svg; }catch(e){}
@@ -559,7 +590,7 @@ async function renderMemory(){
         ${m.kind?`<span class="badge k-${esc(m.kind)}">${esc(m.kind)}</span>`:''}
         ${m.evidence==='verified'?'<span title="verified by outcome" style="color:#8a8a30">✓</span>':m.evidence==='inferred'?'<span title="inferred / unconfirmed" style="color:#c8a24a">~</span>':''}
         <span class="k" style="letter-spacing:.04em">${esc(m.branch)}${m.stale?' · ⚠STALE':''}</span>
-        <span class="k" style="margin-left:auto">[${m.id}] ✎</span></div>
+        <span class="k" style="margin-left:auto">[${esc(m.id)}] ✎</span></div>
       <div class="t" data-mem="${esc(m.id)}">${esc(m.text)}</div>
       ${(m.files||[]).map(fileChip).join('')}</div>`).join('')
       || '<span class="hint">no memories'+(kindFilter?' of kind '+esc(kindFilter):'')+' — click “+ Add memory”, work in a session, or run: omni-memory remember "…"</span>';
@@ -602,8 +633,9 @@ function renderDuplicates(groups){
 }
 
 async function renderGraph(){
-  if(!window.d3){ view.innerHTML='<span class="hint">graph needs d3 (blocked/offline CDN). Connect once to load '+
-    '<code>cdn.jsdelivr.net/npm/d3</code>, or use Memory/Docs tabs offline.</span>'; return; }
+  // d3 is vendored, so "missing" now means a broken install, not a blocked CDN.
+  if(!window.d3){ view.innerHTML='<span class="hint">graph needs d3, which ships with OmniMemory but '+
+    'failed to load from <code>/vendor/d3.min.js</code> — try reinstalling the package.</span>'; return; }
   let g; try{ g = await api('/api/graph'); }
   catch(e){ view.innerHTML='<span class="hint">graph API failed: '+esc(e.message)+'</span>'; return; }
 
