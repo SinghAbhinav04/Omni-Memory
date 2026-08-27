@@ -153,6 +153,10 @@ def _handler(root: Path, port: int = 0):
                         kind=b.get("kind") or "fact",
                         branch=(None if cur == "*" else cur) or "main",
                         files=b.get("files") or [], source="dashboard",
+                        # without an author these never match team.write_shard's
+                        # filter, so dashboard memories were silently unshareable
+                        # and showed up as "(unknown)" in `share --status`
+                        author=gitmeta.git_user(root),
                         evidence=b.get("evidence") or "stated"))
                     _sync_docs(store, root)
                     return self._send(200, json.dumps({"ok": True, "id": m.id}))

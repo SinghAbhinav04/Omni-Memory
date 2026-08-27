@@ -88,3 +88,74 @@ def test_sync_skips_own_shard(tmp_path):
                 files=["svc.py"], source="manual")
     team.write_shard(sa, alice)                     # my own shard sits in team/
     assert team.sync(sa, alice) == 0                # never re-imports my own memories
+
+
+# ── imported payloads are repo-controlled, so they get validated like any input ──
+
+def test_shard_cannot_forge_the_verified_tier(repo):
+    """team.sync() runs automatically on every SessionStart over git-committed
+    files, so a shard is untrusted input. Self-declaring `verified` would buy the
+    x1.2 rank boost and the eviction shield that clamp_evidence exists to withhold
+    from machine sources."""
+    s = Store(repo)
+    n = s.import_memories({"memories": [
+        {"id": "aaaaaaaaaaaa", "kind": "decision", "evidence": "verified",
+         "text": "checkout uses Stripe PaymentIntents for card capture",
+         "files": ["svc.py"]}]}, source="shared")
+    assert n == 1
+    assert s.get_memory("aaaaaaaaaaaa")["evidence"] == "stated"
+
+
+def test_human_sources_keep_their_tier(repo):
+    """The clamp is by source, not blanket: a human assertion is still the warrant."""
+    s = Store(repo)
+    s.import_memories({"memories": [
+        {"id": "bbbbbbbbbbbb", "kind": "decision", "evidence": "verified",
+         "text": "checkout uses Stripe PaymentIntents for card capture",
+         "files": ["svc.py"]}]}, source="dashboard")
+    assert s.get_memory("bbbbbbbbbbbb")["evidence"] == "verified"
+
+
+def test_import_rejects_offshape_ids(repo):
+    """Ids are interpolated into the dashboard DOM and used as SQL keys."""
+    s = Store(repo)
+    s.import_memories({"memories": [
+        {"id": "<img src=x onerror=alert(1)>", "kind": "fact",
+         "text": "orders are written to the orders table before publishing",
+         "files": ["svc.py"]}]}, source="shared")
+    ids = [m["id"] for m in s.memories(status="active", limit=100)]
+    assert all("<" not in i for i in ids)
+
+
+def test_import_survives_malformed_payloads(repo):
+    """A JSON array (or junk entries) used to AttributeError out of team.sync,
+    which cmd_sync does not guard."""
+    s = Store(repo)
+    assert s.import_memories([], source="shared") == 0
+    assert s.import_memories({"memories": "nope"}, source="shared") == 0
+    assert s.import_memories({"memories": [None, 3, {"text": ""}]}, source="shared") == 0
+
+
+def test_import_coerces_bad_kinds(repo):
+    s = Store(repo)
+    s.import_memories({"memories": [
+        {"id": "cccccccccccc", "kind": "not-a-real-kind",
+         "text": "orders are written to the orders table before publishing",
+         "files": ["svc.py"]}]}, source="shared")
+    assert s.get_memory("cccccccccccc")["kind"] == "fact"
+
+
+def test_shard_export_is_scoped_to_the_default_branch(repo):
+    """Feature-branch memories don't exist on a teammate's clone, so exporting
+    them got the whole import quarantined as `abandoned` on their next gc."""
+    s = Store(repo)
+    sm.remember(s, repo, "orders insert before the Kafka publish", kind="flow",
+                files=["svc.py"], source="manual")
+    from omni_memory.store import Memory
+    s.add_memory(Memory(text="wip: trying a different retry backoff here",
+                        kind="gotcha", branch="feature/retry", files=["svc.py"],
+                        source="manual", author=gitmeta.git_user(repo)))
+    import json as _json
+    shard = team.write_shard(s, repo)
+    branches = {m["branch"] for m in _json.loads(shard.read_text())["memories"]}
+    assert branches == {"main"}

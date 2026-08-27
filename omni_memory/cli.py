@@ -583,7 +583,12 @@ def cmd_snapshot(args):
     and safe to merge several snapshots. Default path is `omni-memory.json` at the repo
     root — the same file `_bootstrap_shared` auto-loads on a fresh clone."""
     s, root = _open_store(args.glob)
-    default = find_project_root() / "omni-memory.json"
+    # --global reads/writes the cross-project ~/.omni-memory store, so its default
+    # path must live there too. It used to default into the repo, at exactly the
+    # filename _bootstrap_shared auto-imports — so `snapshot --global` published
+    # your personal cross-project memory into a shared repo and then told you to
+    # commit it. (`root` is already global_dir() on this path.)
+    default = (root if args.glob else find_project_root()) / "omni-memory.json"
     if getattr(args, "in_file", None) is not None:
         src = Path(args.in_file) if args.in_file else default
         if not src.exists():
@@ -595,7 +600,11 @@ def cmd_snapshot(args):
         except Exception as e:  # noqa: BLE001
             print(f"[!] couldn't read snapshot: {e}")
             return 1
-        n = s.import_memories(data)
+        if not isinstance(data, dict) or not isinstance(data.get("memories"), list):
+            print(f"[!] {src} is not an OmniMemory export "
+                  "(expected a JSON object with a `memories` list).")
+            return 1
+        n = s.import_memories(data, trust_evidence=getattr(args, "trust", False))
         digest.write_digest(s)
         try:
             from . import agentsmd
@@ -608,7 +617,7 @@ def cmd_snapshot(args):
     out = Path(args.out) if getattr(args, "out", None) else default
     out.write_text(json.dumps(data, indent=2), encoding="utf-8")
     print(f"[+] exported {len(data['memories'])} memories → {out}")
-    if not getattr(args, "out", None):
+    if not getattr(args, "out", None) and not args.glob:
         print("    tip: commit omni-memory.json to share memory across clones/IDEs.")
     return 0
 
@@ -1369,6 +1378,10 @@ def main(argv=None):
                     help="load a snapshot (default: ./omni-memory.json)")
     sn.add_argument("--global", dest="glob", action="store_true",
                     help="the shared ~/.omni-memory store")
+    sn.add_argument("--trust", action="store_true",
+                    help="with --in: keep the file's `verified` tiers instead of "
+                         "capping at `stated`. Only for re-importing your OWN "
+                         "export (e.g. moving machines) — never a file from git.")
 
     # -- machine entrypoint (hidden: the IDE calls this, not you) -------------
     # The event names are a contract: `install._hooks_block()` and the published

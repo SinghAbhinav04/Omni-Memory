@@ -47,7 +47,13 @@ def write_shard(store: Store, root: Path) -> Optional[Path]:
     me = gitmeta.git_user(root)
     if not me:
         return None
-    mine = [m for m in store.memories(status="active", limit=1_000_000)
+    # Scope to the default branch. Sharing every branch leaked half-finished
+    # feature-branch notes, and worse: the importer's clone has no such branch, so
+    # classify_branches saw a vanished branch, marked it `abandoned`, and gc
+    # quarantined the whole import. What landed on main is also the only thing a
+    # teammate can act on.
+    base = store.get_meta("default_branch") or gitmeta.default_branch(root) or "main"
+    mine = [m for m in store.memories(branch=base, status="active", limit=1_000_000)
             if (m.get("author") or "") == me]
     d = team_dir(root, create=True)
     path = d / f"{_slug(me)}.json"
@@ -70,9 +76,11 @@ def sync(store: Store, root: Path) -> int:
             continue                              # my own memories are already here
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
+            # one malformed shard must not abort the sync for everyone else —
+            # these files arrive over git and any contributor can break one
+            added += store.import_memories(data, source="shared")
         except Exception:  # noqa: BLE001
             continue
-        added += store.import_memories(data, source="shared")
     return added
 
 

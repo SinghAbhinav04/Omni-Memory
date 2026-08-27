@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+from . import cleanup
 
 STORE_DIRNAME = ".omni-memory"
 # Ignore every top-level store entry (the db + sidecars) EXCEPT this file and the
@@ -57,6 +60,27 @@ KINDS = ("decision", "concept", "flow", "event", "endpoint", "db",
          # least-grep-able memory. `feedback` corrections should survive longest.
          "user", "feedback")
 STATUSES = ("active", "merged", "abandoned", "superseded")
+
+#: the id shape this library mints (uuid4().hex[:12]). Imported payloads are
+#: repo-controlled — team shards arrive over git — and ids are interpolated into
+#: the dashboard's DOM, so anything off-shape gets a fresh id instead.
+_VALID_ID = re.compile(r"[0-9a-f]{8,32}")
+
+
+def _str_list(v: Any) -> list[str]:
+    """Coerce an imported anchor list to list[str]; drop anything else."""
+    return [str(x) for x in v if isinstance(x, (str, int, float))] if isinstance(v, list) else []
+
+
+def _str_map(v: Any) -> dict:
+    return {str(k): str(x) for k, x in v.items()} if isinstance(v, dict) else {}
+
+
+def _as_float(v: Any, default: float) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
 
 
 @dataclass
@@ -686,31 +710,67 @@ class Store:
         return {"omni_memory_export": 1, "exported_at": time.time(),
                 "memories": self.memories(status=status, limit=100000)}
 
-    def import_memories(self, data: dict, source: str = "imported") -> int:
+    def import_memories(self, data: dict, source: str = "imported",
+                        trust_evidence: bool = False) -> int:
         """Load exported memories into this store. Existing ids are skipped, so
         re-importing is idempotent and merging two exports is safe. Returns the
-        number newly added."""
+        number newly added.
+
+        Treats the payload as UNTRUSTED. This used to preserve the incoming
+        evidence tier verbatim, reasoning that an import is a user-initiated load
+        and therefore a trusted action. That assumption does not hold: team.sync()
+        runs automatically on every SessionStart over `.omni-memory/team/*.json`,
+        which are git-committed files any contributor or PR can edit, and
+        _bootstrap_shared auto-imports `omni-memory.json` on a fresh clone. So a
+        shard could self-declare `verified` and collect the ×1.2 rank boost and
+        eviction shield that clamp_evidence exists to withhold from machine
+        sources. Everything here is now validated the way any other outside input
+        would be.
+
+        `trust_evidence` opts back into preserving the incoming tier, for the one
+        case where the old reasoning does hold: a user explicitly re-importing
+        their OWN export (`snapshot --in --trust`) to move a store between
+        machines, where the tiers were earned locally by graduation. It is never
+        set on an automatic path."""
+        if not isinstance(data, dict):
+            return 0                                # a JSON array/string, not an export
+        raw = data.get("memories")
+        if not isinstance(raw, list):
+            return 0
+        # Noise filtering applies to shards too: a teammate's export can carry the
+        # same half-sentences and metrics dumps the local extractor would drop.
+        items = [m for m in raw if isinstance(m, dict)]
+        items, _dropped = cleanup.filter_items(items, source=source)
         added = 0
-        for m in data.get("memories", []):
-            mid = m.get("id") or uuid.uuid4().hex[:12]
+        for m in items:
+            mid = str(m.get("id") or "")
+            # ids are rendered into the dashboard's DOM and used as SQL keys; only
+            # accept the shape this library actually mints (uuid4().hex[:12]).
+            if not _VALID_ID.fullmatch(mid):
+                mid = uuid.uuid4().hex[:12]
             if self.db.execute("SELECT 1 FROM memory WHERE id=?", (mid,)).fetchone():
                 continue
+            kind = m.get("kind") if m.get("kind") in KINDS else "fact"
+            text = m.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            branch = m.get("branch")
+            branch = branch if isinstance(branch, str) and branch else "main"
             now = time.time()
-            # import is a user-initiated load of their own / a teammate's export —
-            # a trusted action, so the vetted evidence tier (incl. verified) is
-            # preserved. The forge that matters is autonomous machine capture, gated
-            # upstream in session_memory.remember, not this path.
             evidence = m.get("evidence") if m.get("evidence") in _EVIDENCE_RANK else "stated"
+            if not trust_evidence:
+                evidence = clamp_evidence(evidence, source)
             self.db.execute(
                 "INSERT INTO memory(id,branch,kind,text,files,symbols,commit_range,"
                 "created,updated,status,confidence,source,evidence,blob_shas,author) "
                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (mid, m.get("branch", "main"), m.get("kind", "fact"), m.get("text", ""),
-                 json.dumps(m.get("files", [])), json.dumps(m.get("symbols", [])),
-                 m.get("commit_range", ""), m.get("created", now), now,
-                 "active", m.get("confidence", 0.8), source,
-                 evidence, json.dumps(m.get("blob_shas", {}) or {}),
-                 m.get("author", "") or ""))
+                (mid, branch, kind, text,
+                 json.dumps(_str_list(m.get("files"))),
+                 json.dumps(_str_list(m.get("symbols"))),
+                 str(m.get("commit_range") or ""), _as_float(m.get("created"), now), now,
+                 "active", _as_float(m.get("confidence"), 0.8), source,
+                 evidence, json.dumps(_str_map(m.get("blob_shas"))),
+                 str(m.get("author") or "")))
             added += 1
         self.db.commit()
         return added

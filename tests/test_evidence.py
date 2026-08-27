@@ -49,9 +49,22 @@ def test_eviction_asymmetry():
     assert inferred > stated > verified                 # guesses pruned first, outcome-proven last
 
 
-def test_export_import_carries_evidence(store, tmp_path):
+def test_import_caps_evidence_by_default(store, tmp_path):
+    """An export is just a file on disk, and the automatic paths that read one
+    (team.sync, _bootstrap_shared) read files that arrive over git. So the tier is
+    capped unless the user explicitly vouches for the file."""
     from omni_memory.store import Store
     _add(store, "outcome-proven fact", evidence="verified")
     other = Store(exact_dir=tmp_path / "s2")
     other.import_memories(store.export_memories())
+    assert all(m["evidence"] == "stated" for m in other.memories(status="active"))
+
+
+def test_export_import_carries_evidence_when_trusted(store, tmp_path):
+    """`snapshot --in --trust` is the move-my-own-store-to-a-new-machine path:
+    those tiers were earned locally by graduation, so they survive the round trip."""
+    from omni_memory.store import Store
+    _add(store, "outcome-proven fact", evidence="verified")
+    other = Store(exact_dir=tmp_path / "s2")
+    other.import_memories(store.export_memories(), trust_evidence=True)
     assert any(m["evidence"] == "verified" for m in other.memories(status="active"))
