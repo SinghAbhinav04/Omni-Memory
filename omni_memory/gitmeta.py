@@ -29,7 +29,22 @@ def is_repo(root: Path) -> bool:
 
 
 def current_branch(root: Path) -> str:
-    return _git(root, "rev-parse", "--abbrev-ref", "HEAD") or "main"
+    name = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    # Detached HEAD (bisect, `checkout <tag|sha>`, many CI checkouts) returns the
+    # literal string "HEAD". It's non-empty, so the `or "main"` fallback never
+    # fired and memories got tagged branch="HEAD" — a name list_branches
+    # deliberately excludes, so classify_branches saw it as a vanished branch and
+    # gc quarantined the lot. Prefer the branch that actually contains this commit,
+    # then the repo default; never the sentinel.
+    if name and name != "HEAD":
+        return name
+    if name == "HEAD":
+        for ln in _git(root, "branch", "--contains", "HEAD").splitlines():
+            cand = ln.lstrip("*+ ").strip()
+            if cand and not cand.startswith("("):
+                return cand
+        return default_branch(root) or "main"
+    return "main"
 
 
 def git_user(root: Path) -> str:
@@ -208,6 +223,26 @@ def is_squash_merged(root: Path, branch: str, base: str) -> bool:
 # A branch this far ahead of base is genuinely divergent, not a squashed PR —
 # skip the (per-branch) cherry check to keep `snapshot` cheap on big repos.
 _SQUASH_AHEAD_MAX = 30
+
+
+def landed_in(root: Path, commit: str, base: str) -> bool:
+    """True if `commit` is reachable from `base` — i.e. that work shipped.
+
+    Needed for branches whose ref is GONE. `is_squash_merged` can't help there
+    (it resolves `branch`), but memories captured on the branch still carry a
+    commit anchor, and a deleted branch whose commits are ancestors of base was
+    merged, not abandoned. Without this the standard GitHub flow (squash-merge
+    the PR, delete the branch, `fetch --prune`) quarantined every memory from the
+    feature even though the code was live on main."""
+    if not commit or not base:
+        return False
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", commit, base],
+            capture_output=True, timeout=15)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def commits_on(root: Path, branch: str, base: str, limit: int = 200) -> list[dict]:

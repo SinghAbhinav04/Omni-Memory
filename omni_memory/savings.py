@@ -74,7 +74,13 @@ def baseline_tokens(root: Path, memories) -> tuple[int, int]:
             if p is None:
                 continue          # gone, or outside the repo — neither earns credit
             try:
-                size = p.stat().st_size
+                # DECODED characters, not st_size. tokens() counts characters, so
+                # mixing in bytes inflated the baseline by up to 3x on any file
+                # with CJK or heavy non-ASCII content, and the headline "saved"
+                # figure inherited the inflation. Read only as far as the cap can
+                # use — this runs on the injection path, per pull.
+                with p.open(encoding="utf-8", errors="ignore") as fh:
+                    size = len(fh.read(_FILE_CAP * CHARS_PER_TOKEN + 1))
             except OSError:
                 continue
             total += min(size // CHARS_PER_TOKEN, _FILE_CAP)

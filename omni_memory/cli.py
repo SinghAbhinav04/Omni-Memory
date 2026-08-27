@@ -261,7 +261,14 @@ def cmd_capture(args):
         except Exception:
             pass
     raw = sys.stdin.read()
-    n, dropped = sm.capture_from_json(s, root, raw, source="session")
+    try:
+        n, dropped = sm.capture_from_json(s, root, raw, source="session")
+    except ValueError as e:
+        # Better a clear failure than silently regex-shredding a malformed payload
+        # into junk memories and printing "captured N".
+        print(f"[!] {e}\n    (pass a raw transcript, or fix the JSON — see "
+              "`omni-memory capture --prompt session`)")
+        return 1
     digest.write_digest(s)
     note = f"; {dropped} dropped as noise" if dropped else ""
     print(f"[+] captured {n} mem{note}  (branch {gitmeta.current_branch(root)}); digest updated")
@@ -421,7 +428,7 @@ def cmd_forget(args):
     s, _ = _store()
     ok = s.forget(args.id)
     print("forgotten." if ok else "no such memory.")
-    return 0
+    return 0 if ok else 1        # a typo'd id used to pass silently in a script
 
 
 def cmd_systemmap(args):
@@ -461,6 +468,12 @@ def cmd_systemmap(args):
     return 0
 
 
+#: how much flattened transcript one capture pass consumes. The cursor advances
+#: only over what actually fits, so the remainder is picked up by the next hook
+#: rather than skipped.
+_TRANSCRIPT_BUDGET = 140_000
+
+
 def _read_transcript(path, start_line: int = 0):
     """Claude Code transcript is JSONL; flatten to 'role: text' for extraction.
     Returns (text, total_lines). `start_line` skips lines already captured on an
@@ -469,23 +482,43 @@ def _read_transcript(path, start_line: int = 0):
     from pathlib import Path
     if not path or not Path(path).exists():
         return "", start_line
-    lines = Path(path).read_text(encoding="utf-8", errors="ignore").splitlines()
-    total = len(lines)
-    out = []
-    for line in lines[max(start_line, 0):]:
-        try:
-            obj = json.loads(line)
-        except Exception:  # noqa: BLE001
-            continue
-        msg = obj.get("message") or obj
-        role = msg.get("role") or obj.get("type", "")
-        content = msg.get("content", "")
-        if isinstance(content, list):
-            content = " ".join(b.get("text", "") for b in content
-                               if isinstance(b, dict) and b.get("type") == "text")
-        if isinstance(content, str) and content.strip():
-            out.append(f"{role}: {content.strip()}")
-    return "\n".join(out)[-140_000:], total
+    # Stream the file rather than read_text().splitlines(): real transcripts run to
+    # several MB (tool results are embedded), and materialising the whole thing
+    # plus a list of every line costs ~3x the file size on a hook that has a
+    # wall-clock budget.
+    out, used, budget = [], max(start_line, 0), 0
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        for i, line in enumerate(f):
+            if i < max(start_line, 0):
+                continue
+            # Fill the window FORWARD from the cursor and stop, reporting how far
+            # we got. This used to flatten everything and then keep only the last
+            # 140k chars while still reporting `total` as consumed — so on a large
+            # transcript most of the session was silently dropped and the cursor
+            # jumped past it, guaranteeing no later run would ever see it.
+            if budget >= _TRANSCRIPT_BUDGET:
+                break
+            used = i + 1
+            try:
+                obj = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            msg = obj.get("message") or obj
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role") or obj.get("type", "")
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(b.get("text", "") for b in content
+                                   if isinstance(b, dict) and b.get("type") == "text")
+            if isinstance(content, str) and content.strip():
+                chunk = f"{role}: {content.strip()}"
+                out.append(chunk)
+                budget += len(chunk) + 1
+    # `used` is the cursor: the next run resumes here, so a transcript larger than
+    # one window is consumed across successive PreCompact/SessionEnd hooks instead
+    # of being thrown away.
+    return "\n".join(out), used
 
 
 def cmd_flush(args):
@@ -495,7 +528,18 @@ def cmd_flush(args):
     what = {"all": "ALL memory + code graph + git topology",
             "memory": "memories only", "graph": "code graph only"}[scope]
     if not args.yes:
-        ans = input(f"Flush {what} for this project? This cannot be undone. [y/N] ")
+        # A destructive command must not depend on a prompt that can't be answered:
+        # piped stdin, a CI step, or any agent-driven shell raised EOFError here and
+        # printed a traceback instead of refusing.
+        if not sys.stdin.isatty():
+            print("refusing to flush non-interactively (no TTY) — pass --yes if "
+                  "you really mean it.")
+            return 1
+        try:
+            ans = input(f"Flush {what} for this project? This cannot be undone. [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            return 1
         if ans.strip().lower() not in ("y", "yes"):
             print("Aborted.")
             return 1
@@ -865,7 +909,10 @@ def _run_hook(args):
         start = offsets.get(tpath, 0) if tpath else 0
         text, total = _read_transcript(tpath, start_line=start)
         if text:
-            n, dropped = sm.capture_from_json(s, root, text, source="session")
+            try:
+                n, dropped = sm.capture_from_json(s, root, text, source="session")
+            except ValueError:      # flattened prose, so this shouldn't fire
+                n, dropped = 0, 0
             # citation feedback: lift memories the agent actually cited [id]
             ids = {r["id"] for r in s.db.execute(
                 "SELECT id FROM memory WHERE status='active'")}
@@ -1030,21 +1077,12 @@ def _wired_events(settings: Path) -> set:
 
 
 def _plugin_hooks_present() -> bool:
-    """Are OmniMemory's hooks wired via the installed Claude Code plugin? The
-    plugin ships its own hooks.json (SessionStart/UserPromptSubmit/SessionEnd),
-    which lives under ~/.claude/plugins/ — the project's .claude/settings.json is
-    never touched, so a project-only grep misses it (the 'hooks not installed'
-    false alarm)."""
-    base = Path.home() / ".claude" / "plugins"
-    if not base.exists():
-        return False
-    try:
-        for p in base.rglob("hooks.json"):
-            if "omni_memory hook" in p.read_text(encoding="utf-8", errors="ignore"):
-                return True
-    except Exception:  # noqa: BLE001
-        pass
-    return False
+    """Are OmniMemory's hooks wired via the installed Claude Code plugin?
+
+    Lives in install.py now, since `bind` needs the same answer to avoid
+    double-wiring; re-exported here for the doctor call sites."""
+    from . import install
+    return install.plugin_hooks_present()
 
 
 def _doctor_read_collector(s, root, line):

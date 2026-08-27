@@ -212,3 +212,76 @@ def test_staleness_flags_changed_symbol(store, repo):
     stale = store.db.execute(
         "SELECT COUNT(*) n FROM memory WHERE status='active' AND stale=1").fetchone()["n"]
     assert stale >= 1
+
+
+# ── extractor blind spots: each of these silently dropped real code ──
+
+def _ex(tmp_path, name, src):
+    (tmp_path / name).write_text(src, encoding="utf-8")
+    return extract.extract_file(tmp_path / name, tmp_path)
+
+
+def test_bom_file_still_yields_symbols(tmp_path):
+    """A UTF-8 BOM survives errors="ignore" as U+FEFF, so ast.parse raised and the
+    file produced a file node and nothing else — silently, for every
+    Windows-authored file in the repo."""
+    r = _ex(tmp_path, "b.py", "\ufeffclass B:\n    def m(self):\n        return 2\n")
+    assert {s["id"] for s in r["symbols"]} == {"b.py", "b.py::B", "b.py::B.m"}
+
+
+def test_symbols_nested_in_try_and_if_are_found(tmp_path):
+    """visit() only inspected DIRECT children, so `try: def helper()` and
+    `if TYPE_CHECKING: class X` — both ubiquitous — produced no node at all,
+    while the tree-sitter backend found them. Same file, two different graphs."""
+    r = _ex(tmp_path, "a.py", "import os\n"
+            "try:\n    def helper(a):\n        return join(a)\n"
+            "except ImportError:\n    pass\n\n"
+            "if os.environ.get('X'):\n    class Late:\n        def m(self):\n"
+            "            return inner()\n\ndef top():\n    return 1\n")
+    ids = {s["id"] for s in r["symbols"]}
+    assert {"a.py::helper", "a.py::Late", "a.py::Late.m", "a.py::top"} <= ids
+
+
+def test_nested_recursion_does_not_double_count_calls(tmp_path):
+    r = _ex(tmp_path, "c.py", "try:\n    def f():\n        return g()\nexcept E:\n    pass\n")
+    assert [(c["src"], c["name"]) for c in r["calls"]] == [("c.py::f", "g")]
+
+
+def test_object_typed_params_are_methods_not_phantom_calls(tmp_path):
+    """`\\([^;{]*\\)` excluded `{`, so `create(dto: {name: string})` never matched
+    as a method — and _JS_CALL then recorded it as a call to a node that does not
+    exist in the graph."""
+    r = _ex(tmp_path, "s.ts", "export class Svc {\n"
+            "  async create(dto: {name: string}): Promise<void> { await save(dto); }\n"
+            "  destructured({a, b}) { return combine(a, b); }\n}\n")
+    ids = {s["id"] for s in r["symbols"]}
+    assert "s.ts::Svc.create" in ids and "s.ts::Svc.destructured" in ids
+    assert "create" not in {c["name"] for c in r["calls"]}
+
+
+def test_multiline_signature_keeps_its_body(tmp_path):
+    """next_brace gave up after 2 lines, so a prettier-formatted signature was
+    read as a brace-less arrow body: the symbol collapsed to one line and every
+    call in the body was lost (nothing enclosed them)."""
+    r = _ex(tmp_path, "h.ts", "export function handler(\n  req,\n  res\n) "
+            "{ validate(req); return save(res); }\n")
+    sym = next(s for s in r["symbols"] if s["name"] == "handler")
+    assert sym["line_end"] > sym["line_start"]
+    assert {"validate", "save"} <= {c["name"] for c in r["calls"]}
+
+
+def test_declarations_are_not_recorded_as_calls_to_themselves(tmp_path):
+    r = _ex(tmp_path, "d.ts", "const arrow = async (x) => { return doThing(x); };\n"
+            "function plain(a) { return a; }\n")
+    names = {c["name"] for c in r["calls"]}
+    assert "async" not in names and "plain" not in names and "arrow" not in names
+    assert "doThing" in names
+
+
+def test_symbol_ids_use_posix_separators(tmp_path):
+    """Memory anchors come from git, which emits forward slashes. Backslash ids
+    meant proximity's `nid.split("::")[0] in fileset` never matched on Windows."""
+    (tmp_path / "pkg").mkdir()
+    r = _ex(tmp_path, "pkg/m.py", "def f():\n    return 1\n")
+    assert all("\\" not in s["id"] and "\\" not in s["file"] for s in r["symbols"])
+    assert "pkg/m.py::f" in {s["id"] for s in r["symbols"]}

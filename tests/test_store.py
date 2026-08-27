@@ -1,4 +1,8 @@
 """Store: memory CRUD, search, dedup/merge, re-anchor, flush, overview."""
+import time
+
+import pytest
+
 from omni_memory.store import Memory
 
 
@@ -151,3 +155,59 @@ def test_self_ignore_written(store, repo):
     gi = (repo / ".omni-memory" / ".gitignore").read_text()
     assert gi == STORE_GITIGNORE
     assert gi.startswith("/*") and "!/team/" in gi
+
+
+# ── invariants that were documented but not enforced ──
+
+def test_protected_memory_survives_a_near_duplicate_capture(store):
+    """`protected` is the human pin — "never decays, never evicted". The
+    supersede query didn't filter on it, so an autonomous capture that merely
+    restated a pinned memory retired it permanently."""
+    keep = store.add_memory(Memory(
+        text="checkout uses Stripe PaymentIntents for card capture",
+        kind="decision", branch="main", files=["svc.py"], source="manual"))
+    store.set_protected(keep.id, True)
+    store.add_memory(Memory(
+        text="checkout uses Stripe PaymentIntents for the card capture",
+        kind="decision", branch="main", files=["svc.py"], source="session"))
+    assert store.get_memory(keep.id)["status"] == "active"
+
+
+def test_readding_the_same_id_does_not_supersede_itself(store):
+    m = Memory(text="orders insert before the Kafka publish completes",
+               kind="flow", branch="main", files=["svc.py"], source="manual")
+    store.add_memory(m)
+    store.add_memory(m)                      # same id
+    assert store.get_memory(m.id)["status"] == "active"
+
+
+def test_forgotten_memory_becomes_purgeable(store):
+    """purgeable() requires quarantined_at, which forget() never set — so every
+    memory deleted from the dashboard was abandoned but immortal."""
+    m = store.add_memory(Memory(text="a fact that will be deleted from the dashboard",
+                                kind="fact", branch="main", files=["svc.py"]))
+    assert store.forget(m.id)
+    assert m.id in [p["id"] for p in store.purgeable(time.time() + 1)]
+
+
+def test_restore_survives_the_next_sweep(store, repo):
+    """gc re-ran the noise filter over unchanged text every pass, so a restored
+    memory was re-quarantined immediately — a loop the user couldn't escape."""
+    from omni_memory import eviction
+    m = store.add_memory(Memory(text="ok so anyway I think we should maybe try that?",
+                                kind="fact", branch="main", source="session"))
+    eviction.sweep(store, repo)
+    assert store.get_memory(m.id)["status"] == "abandoned"
+    store.restore(m.id)
+    eviction.sweep(store, repo)
+    assert store.get_memory(m.id)["status"] == "active"
+
+
+def test_migration_tolerates_a_concurrent_alter(store, repo, monkeypatch):
+    """Two processes can open the store for the first time after an upgrade; the
+    loser's ALTER used to raise out of Store.__init__ and kill it."""
+    import sqlite3 as _sq
+    store.db.execute("ALTER TABLE memory ADD COLUMN probe_col TEXT")
+    with pytest.raises(_sq.OperationalError):
+        store.db.execute("ALTER TABLE memory ADD COLUMN probe_col TEXT")
+    store._add_column("memory", "probe_col", "TEXT")      # must not raise

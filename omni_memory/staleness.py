@@ -146,8 +146,8 @@ def reconcile(store: Store, root: Path) -> dict:
                  if n["kind"] in ("function", "method", "class")}
     now = time.time()
     rows = list(store.db.execute(
-        "SELECT id, files, symbols, blob_shas, stale, observed, unbound FROM memory "
-        "WHERE status='active'"))
+        "SELECT id, files, symbols, blob_shas, stale, observed, unbound, evidence "
+        "FROM memory WHERE status='active'"))
     # ONE `git hash-object` for every anchored path in the store, not one per
     # memory-file pair. This is the whole cost of the reconcile pass, and it is what
     # `doctor` waits on.
@@ -176,8 +176,10 @@ def reconcile(store: Store, root: Path) -> dict:
             if verdict == "ORPHANED":
                 orphaned += 1
                 store.set_stale(r["id"], True, None if r["stale"] else now, ["<deleted>"])
+                _demote(store, r)
             elif verdict == "DRIFTED":
                 drifted += 1                      # counted; recompute owns staleness
+                _demote(store, r)
             else:
                 fresh += 1
             continue
@@ -230,7 +232,13 @@ def graduate_verified(store: Store, root: Path) -> int:
     here would cap it at `stated` forever while `team.py` documents the opposite; the
     origin is already surfaced to the agent as ↗external at injection time, which is
     where a provenance caveat belongs — not as a permanent ceiling on evidence that
-    reality has since confirmed."""
+    reality has since confirmed.
+
+    Promotion is not a ratchet: `reconcile` calls `_demote` when a verified
+    memory's anchor later drifts or vanishes. Without that, `verified` was awarded
+    once and never revoked, so a memory whose source file had been *deleted* kept
+    its x1.2 rank multiplier and -0.30 eviction shield and outranked a fresh,
+    correct one — the exact inversion this tier exists to prevent."""
     if not gitmeta.is_repo(root):
         return 0
     n = 0
@@ -249,6 +257,20 @@ def graduate_verified(store: Store, root: Path) -> int:
     if n:
         store.db.commit()
     return n
+
+
+def _demote(store, row) -> None:
+    """Revoke `verified` when the anchor that earned it no longer holds.
+
+    graduate_verified only ever promotes (its query looks at evidence='stated'),
+    so nothing else can undo it. Demote to `stated`, not `inferred`: the claim was
+    true when made — what lapsed is the re-verification, not the warrant. It can
+    graduate again for free the next time the anchor is FRESH and cited."""
+    if row["evidence"] != "verified":
+        return
+    store.db.execute(
+        "UPDATE memory SET evidence='stated' WHERE id=? AND evidence='verified'",
+        (row["id"],))
 
 
 def _affected_symbols(root: Path, anchor: str, head: str, changed_files: set,

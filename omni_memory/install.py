@@ -6,9 +6,9 @@ so capture/inject fire automatically without touching your global config.
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
 import sys
-import time
 from pathlib import Path
 
 from .store import find_project_root
@@ -22,8 +22,14 @@ def _hook_cmd(event: str) -> str:
 
     `-m omni_memory` runs against the interpreter OmniMemory was installed under,
     so it works whether installed from PyPI, `pip install -e .`, or a source tree
-    on PYTHONPATH."""
-    return f'PYTHONPATH="{PKG_ROOT.parent}" "{sys.executable}" -m omni_memory hook {event}'
+    on PYTHONPATH.
+
+    shlex.quote, not bare double quotes: this string is handed to a shell, so a
+    venv or home directory containing `$` (or a backtick) was variable-expanded
+    and the hook silently no-op'd — with cmd_hook's blanket except guaranteeing
+    you never found out."""
+    return (f"PYTHONPATH={shlex.quote(str(PKG_ROOT.parent))} "
+            f"{shlex.quote(sys.executable)} -m omni_memory hook {event}")
 
 
 def _hooks_block() -> dict:
@@ -139,6 +145,24 @@ def bind(ide: str = "auto") -> int:
     return install(platform=ide)
 
 
+def plugin_hooks_present() -> bool:
+    """Are OmniMemory's hooks wired via the installed Claude Code plugin? The
+    plugin ships its own hooks.json (SessionStart/UserPromptSubmit/SessionEnd),
+    which lives under ~/.claude/plugins/ — the project's .claude/settings.json is
+    never touched, so a project-only grep misses it (the 'hooks not installed'
+    false alarm), and `bind` used to wire a duplicate set on top of it."""
+    base = Path.home() / ".claude" / "plugins"
+    if not base.exists():
+        return False
+    try:
+        for p in base.rglob("hooks.json"):
+            if "omni_memory hook" in p.read_text(encoding="utf-8", errors="ignore"):
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
 def _install_claude_code() -> int:
     # 1) link the skill globally
     skills = Path.home() / ".claude" / "skills"
@@ -153,12 +177,26 @@ def _install_claude_code() -> int:
         print(f"[!] couldn't link skill ({e}); copy {SKILL_SRC} → {dest} manually.")
 
     # 2) write project-scoped hooks (safe, backed up, merged)
+    # ...unless the marketplace plugin already wires the same events. The dedupe
+    # below only looks inside the PROJECT's settings.json and knows nothing about
+    # ~/.claude/plugins/, so binding on top of an installed plugin ran every hook
+    # twice: two capture passes and two injected blocks per event.
     proj = find_project_root()
+    if plugin_hooks_present():
+        print("[i] the omni-memory plugin already wires these hooks "
+              "(~/.claude/plugins/), so the project's settings.json is left alone "
+              "— writing them here too would run every hook twice (two capture "
+              "passes and two injected blocks per event).")
+        _write_agents_md(proj)
+        return 0
     settings = proj / ".claude" / "settings.json"
     settings.parent.mkdir(parents=True, exist_ok=True)
     data = {}
     if settings.exists():
-        shutil.copy2(settings, settings.with_suffix(f".json.bak-{int(time.time())}"))
+        # A single rolling backup. Timestamped copies accumulated forever in
+        # `.claude/`, which is normally committed — this repo already carries one
+        # as evidence.
+        shutil.copy2(settings, settings.with_suffix(".json.omni-bak"))
         try:
             data = json.loads(settings.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001

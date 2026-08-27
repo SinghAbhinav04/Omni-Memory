@@ -192,7 +192,17 @@ def _handler(root: Path, port: int = 0):
                 if u.path == "/api/doc/save":
                     b = self._body()
                     name = b.get("name", "")
-                    if name not in ("MEMORY.md", "api-map.md", "linkup.md"):
+                    # MEMORY.md is fully regenerated from the DB by digest.write_digest
+                    # — which _sync_docs calls after every memory write above, and the
+                    # SessionEnd hook calls too. Accepting an edit here meant the user's
+                    # work was silently discarded the next time they touched a memory.
+                    # (The generated header already says "do not edit by hand".)
+                    if name == "MEMORY.md":
+                        return self._send(409, json.dumps(
+                            {"error": "MEMORY.md is generated from the memory store and "
+                                      "would be overwritten on the next change — edit the "
+                                      "memories themselves in the Memory tab."}))
+                    if name not in ("api-map.md", "linkup.md"):
                         return self._send(400, json.dumps({"error": "bad doc name"}))
                     (store.dir / name).write_text(b.get("content", ""), encoding="utf-8")
                     return self._send(200, json.dumps({"ok": True}))

@@ -120,13 +120,21 @@ def extract_file(path: Path, root: Path) -> Optional[dict]:
     try:
         if path.stat().st_size > _MAX_BYTES:
             return None
-        src = path.read_text(encoding="utf-8", errors="ignore")
+        # utf-8-sig, not utf-8: a BOM survives `errors="ignore"` as U+FEFF, and
+        # ast.parse then raises "invalid non-printable character" — so every
+        # Windows-authored file silently produced a file node and no symbols at
+        # all. No anchor, no citation, nothing for staleness to check.
+        src = path.read_text(encoding="utf-8-sig", errors="ignore")
     except Exception:  # noqa: BLE001
         return None
     # minified/generated files pack everything onto a few enormous lines
     if src and max((len(ln) for ln in src.splitlines()), default=0) > _MAX_LINE:
         return None
-    rel = str(path.relative_to(root))
+    # POSIX separators always: memory anchors come from git (`diff --name-only`),
+    # which emits forward slashes. On Windows str() gave `a\b.py` here, so
+    # proximity's `nid.split("::")[0] in fileset` never matched — the whole
+    # graph-proximity ranking boost was dead — and healthmap counted each file twice.
+    rel = path.relative_to(root).as_posix()
     if available() and lang in _TS_SPEC:
         try:
             return _extract_treesitter(rel, src, lang)
@@ -294,7 +302,23 @@ def _extract_python_ast(rel: str, src: str) -> dict:
             return node.attr
         return None
 
-    def visit(node: ast.AST, parent_id: str, stack: list[str], in_class: bool):
+    def _walk_to_symbol_boundary(node: ast.AST):
+        """ast.walk, but stopping at nested def/class: those bodies belong to the
+        symbol visit() is about to create, not to the enclosing scope."""
+        yield node
+        stack_ = list(ast.iter_child_nodes(node))
+        while stack_:
+            n = stack_.pop()
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            yield n
+            stack_.extend(ast.iter_child_nodes(n))
+
+    def visit(node: ast.AST, parent_id: str, stack: list[str], in_class: bool,
+              collect_calls: bool = True):
+        # collect_calls guards double counting: when we recurse through a
+        # non-symbol node purely to find symbols nested in it, the caller has
+        # already walked that same subtree for calls.
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 nstack = stack + [child.name]
@@ -316,8 +340,20 @@ def _extract_python_ast(rel: str, src: str) -> dict:
                             r["bases"].append({"cls": sid, "name": bn})
                 visit(child, sid, nstack, is_class)
             else:
-                # collect calls made directly inside `node` (attribute them to it)
-                for sub in ast.walk(child):
+                # Recurse through non-symbol nodes (try/if/with/for/…) so symbols
+                # nested inside them are still found. Previously only DIRECT
+                # children were inspected and everything else was flattened by
+                # ast.walk, so `try: def helper()`, `if TYPE_CHECKING: class X`,
+                # and `if sys.version_info >= …: def f()` produced no node at all
+                # — while the tree-sitter backend, which does recurse, produced
+                # one. Two backends, two different graphs for the same file.
+                visit(child, parent_id, stack, in_class, collect_calls=False)
+                if not collect_calls:
+                    continue
+                # collect calls made directly inside `node` (attribute them to it),
+                # NOT descending into nested defs — visit() attributes those to the
+                # symbol they belong to.
+                for sub in _walk_to_symbol_boundary(child):
                     if isinstance(sub, ast.Call):
                         cn = call_name(sub.func)
                         if cn:
@@ -347,23 +383,36 @@ _JS_CLASS = re.compile(
     r"(?:\s+extends\s+([A-Za-z_$][\w$.]*))?")
 _JS_FUNC = re.compile(
     r"\b(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*"
-    r"([A-Za-z_$][\w$]*)\s*(\([^)]*\))")
+    r"([A-Za-z_$][\w$]*)\s*(\((?:[^()]|\([^()]*\))*\))", re.S)
 _JS_ARROW = re.compile(
     r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
     r"(?:async\s+)?(\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>")
 _JS_FUNCEXPR = re.compile(
     r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
     r"(?:async\s+)?function\b\s*(\([^)]*\))?")
+#: A parameter list that tolerates ONE level of nesting. The old `\([^;{]*\)`
+#: excluded `{`, so any object-typed or destructured parameter — `create(dto:
+#: {name: string})`, `f({a, b})`, `g(o = {k: 1})`, the norm in NestJS/TS — failed
+#: to match. The method then vanished from the graph AND `_JS_CALL` matched its
+#: declaration, emitting a phantom call edge to a node that doesn't exist.
+_JS_PARAMS = r"\((?:[^()\[\]{}]|\{[^{}]*\}|\[[^\[\]]*\]|\([^()]*\))*\)"
 _JS_METHOD = re.compile(
     r"^[ \t]*(?:public|private|protected|static|readonly|abstract|override|async|get|set)?"
     r"[ \t]*(?:public|private|protected|static|readonly|abstract|override|async|get|set)?"
-    r"[ \t]*([A-Za-z_$][\w$]*)[ \t]*(\([^;{]*\))[ \t]*(?::[^={;]+)?(?=\{)", re.M)
+    r"[ \t]*([A-Za-z_$][\w$]*)[ \t]*(" + _JS_PARAMS + r")[ \t]*(?::[^={;]+)?(?=\s*\{)", re.M)
 _JS_CALL = re.compile(r"([A-Za-z_$][\w$]*)\s*\(")
 _JS_THROW = re.compile(r"\bthrow\s+(?:new\s+)?([A-Za-z_$][\w$]*)")
 _JS_KEYWORDS = {"if", "for", "while", "switch", "catch", "return", "function",
                 "await", "typeof", "new", "in", "of", "do", "else", "case",
                 "super", "constructor", "require", "import", "class", "yield",
-                "throw", "delete", "void", "with", "as"}
+                "throw", "delete", "void", "with", "as",
+                # `const f = async (x) => …` made _JS_CALL match `async (` and emit
+                # a call named "async" on every arrow function in the repo
+                "async", "get", "set", "static", "public", "private", "protected"}
+
+#: How far below a declaration's name its opening `{` may sit. Generous enough for
+#: a formatted multi-line signature; `;` is what actually ends a bodiless decl.
+_MAX_SIGNATURE_LINES = 12
 
 
 def _js_blank(src: str) -> str:
@@ -405,9 +454,18 @@ def _extract_js_regex(rel: str, src: str) -> dict:
         return n - 1
 
     def next_brace(after: int, limit_line: int) -> int:
-        # the '{' that opens this decl's body, if it's within a couple of lines
+        """The '{' that opens this decl's body, or -1 if it has none.
+
+        The scan used to stop after `limit_line + 2`, so a declaration whose brace
+        landed 3+ lines below the name — any prettier-formatted multi-line
+        signature — was misread as a brace-less arrow body: the symbol collapsed
+        to `line_start == line_end` and its entire body was dropped, taking every
+        call in it with it (no enclosing symbol contained them). `;` before `{`
+        still means no body, which is the real terminator; the line cap was only
+        ever a proxy for it.
+        """
         i, n = after, len(clean)
-        while i < n and line_of(i) <= limit_line + 2:
+        while i < n and line_of(i) <= limit_line + _MAX_SIGNATURE_LINES:
             if clean[i] == "{":
                 return i
             if clean[i] == ";":
@@ -416,6 +474,11 @@ def _extract_js_regex(rel: str, src: str) -> dict:
         return -1
 
     syms = []   # (start_idx, end_idx, dict)
+    # Spans of declaration HEADERS (`name(params)`). _JS_CALL can't tell `foo(a) {`
+    # from `foo(a)`, so every declaration also matched as a call to itself. Edge
+    # assembly drops self-edges, but `raw_calls` is stored on the node and rendered
+    # by symbol_dossier as "downstream calls" — so each symbol listed itself.
+    decl_spans = []
 
     def add_sym(name, kind, decl_idx, params, has_body_at):
         sl = line_of(decl_idx)
@@ -443,14 +506,18 @@ def _extract_js_regex(rel: str, src: str) -> dict:
                                "_clsname": m.group(1)})
     for m in _JS_FUNC.finditer(clean):
         add_sym(m.group(1), "function", m.start(), m.group(2), m.end())
+        decl_spans.append((m.start(1), m.end()))
     for m in _JS_ARROW.finditer(clean):
         add_sym(m.group(1), "function", m.start(),
                 m.group(2) if m.group(2).startswith("(") else "()", m.end())
+        decl_spans.append((m.start(1), m.end()))
     for m in _JS_FUNCEXPR.finditer(clean):
         add_sym(m.group(1), "function", m.start(), m.group(2) or "()", m.end())
+        decl_spans.append((m.start(1), m.end()))
     for m in _JS_METHOD.finditer(clean):
         if m.group(1) not in _JS_KEYWORDS:
             add_sym(m.group(1), "method", m.start(1), m.group(2), m.end())
+            decl_spans.append((m.start(1), m.end()))
 
     # dedup by (name, start_line): the same decl can hit two patterns
     seen, uniq = set(), []
@@ -493,6 +560,8 @@ def _extract_js_regex(rel: str, src: str) -> dict:
         if name in _JS_KEYWORDS:
             continue
         idx = m.start(1)
+        if any(a <= idx < b for a, b in decl_spans):   # this is a decl, not a call
+            continue
         inner = None
         for st, en, d in syms:
             if st <= idx <= en and (inner is None or st > inner[0]):

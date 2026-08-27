@@ -129,6 +129,12 @@ def remember_many(store: Store, root: Path, items: list[dict],
     return n, dropped
 
 
+#: chars of flattened transcript sent to the model in one extraction call. The
+#: caller's cursor (cli._read_transcript) advances only over what it handed us, so
+#: anything past this is picked up by the next hook rather than dropped.
+_LLM_WINDOW = 30_000
+
+
 def capture_from_json(store: Store, root: Path, raw: str,
                       source: str = "session") -> tuple[int, int]:
     """Ingest memory from the agent's JSON, or extract it from a raw transcript.
@@ -143,10 +149,18 @@ def capture_from_json(store: Store, root: Path, raw: str,
             items = items.get("memories") or items.get("items") or []
         if not isinstance(items, list):
             raise ValueError
-    except Exception:  # noqa: BLE001
+    except Exception as parse_err:  # noqa: BLE001
+        # Distinguish "this was meant to be JSON and is malformed" from "this is a
+        # raw transcript". Both used to fall through silently into the heuristic
+        # extractor, which shreds a JSON blob into junk memories and then reports
+        # success — so a trailing comma in the documented `capture` payload looked
+        # like it worked.
+        if raw.lstrip()[:1] in "[{":
+            raise ValueError(
+                f"input starts like JSON but failed to parse: {parse_err}") from parse_err
         if llm.autocapture_ok():                    # real API key / opt-in only
             try:
-                items = llm.extract_memories(EXTRACTION_PROMPT, raw[:30_000])
+                items = llm.extract_memories(EXTRACTION_PROMPT, raw[:_LLM_WINDOW])
                 source = "ai-session"
             except Exception:  # noqa: BLE001
                 items = _heuristic_extract(raw, root)
@@ -226,9 +240,9 @@ def ingest_docs(store: Store, root: Path, max_files: int = 300) -> tuple[int, in
     """Seed memory from existing markdown docs (their kb) via the heuristic pass.
     Returns (memories_added, docs_scanned)."""
     docs = [p for p in root.rglob("*.md")
-            if not (_SKIP_DIRS & set(p.parts))]
+            if not (_SKIP_DIRS & set(p.parts))][:max_files]
     added = 0
-    for f in docs[:max_files]:
+    for f in docs:
         try:
             text = f.read_text(encoding="utf-8", errors="ignore")
         except Exception:  # noqa: BLE001
@@ -246,6 +260,8 @@ def ingest_docs(store: Store, root: Path, max_files: int = 300) -> tuple[int, in
                 it["files"].append(rel)
         a, _dropped = remember_many(store, root, items, source="doc")
         added += a
+    # len(docs) after the cap, not before: `build` reported "docs: N from 812
+    # file(s)" on a repo where only 300 were ever opened.
     return added, len(docs)
 
 

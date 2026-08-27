@@ -83,6 +83,18 @@ def autocapture_ok() -> bool:
     return p is not None and p != "agent"
 
 
+def _require_key(key: str | None, envvar: str) -> str:
+    """provider() honours OMNI_LLM before checking for a key, so forcing a
+    provider with no key configured used to send `Bearer None` / `?key=None` and
+    fail with an opaque 400 instead of the clear error at the bottom of
+    complete()."""
+    if not key:
+        raise RuntimeError(
+            f"OMNI_LLM selects a provider that has no API key — set {envvar} "
+            "(or unset OMNI_LLM to auto-detect).")
+    return key
+
+
 def _post(url: str, headers: dict, payload: dict, timeout: int = 120) -> dict:
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
@@ -102,15 +114,21 @@ def complete(system: str, user: str) -> str:
             raise RuntimeError(f"agent CLI failed: {r.stderr[:200]}")
         return r.stdout
     if p == "gemini":
-        key = _key("GEMINI_API_KEY") or _key("GOOGLE_API_KEY")
+        key = _require_key(_key("GEMINI_API_KEY") or _key("GOOGLE_API_KEY"),
+                           "GEMINI_API_KEY or GOOGLE_API_KEY")
         model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
+        # Key in the HEADER, never the URL: urllib puts the full URL into
+        # HTTPError/URLError messages, and cli.py prints those verbatim on a
+        # failure — so any 400/429 leaked the key into the terminal, CI logs, and
+        # the session transcript this tool then captures.
         url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-               f"{model}:generateContent?key={key}")
-        d = _post(url, {}, {"contents": [{"parts": [{"text": system + "\n\n" + user}]}],
-                            "generationConfig": {"temperature": 0.2}})
+               f"{model}:generateContent")
+        d = _post(url, {"x-goog-api-key": key},
+                  {"contents": [{"parts": [{"text": system + "\n\n" + user}]}],
+                   "generationConfig": {"temperature": 0.2}})
         return d["candidates"][0]["content"]["parts"][0]["text"]
     if p == "openai":
-        key = _key("OPENAI_API_KEY")
+        key = _require_key(_key("OPENAI_API_KEY"), "OPENAI_API_KEY")
         base = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")
         model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
         d = _post(f"{base}/chat/completions", {"Authorization": f"Bearer {key}"},
@@ -119,7 +137,7 @@ def complete(system: str, user: str) -> str:
                       {"role": "user", "content": user}]})
         return d["choices"][0]["message"]["content"]
     if p == "anthropic":
-        key = _key("ANTHROPIC_API_KEY")
+        key = _require_key(_key("ANTHROPIC_API_KEY"), "ANTHROPIC_API_KEY")
         model = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
         d = _post("https://api.anthropic.com/v1/messages",
                   {"x-api-key": key, "anthropic-version": "2023-06-01"},

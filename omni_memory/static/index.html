@@ -534,11 +534,17 @@ async function renderDocs(){
   nav.innerHTML = docs.map(d=>`<span class="chip" data-doc="${d.name}" style="cursor:${d.exists?'pointer':'default'};opacity:${d.exists?1:.4}">${d.name.replace('.md','')}</span>`).join(' ')
     + '<button class="btn sec" id="docedit" style="margin-left:auto;padding:5px 12px">Edit</button>';
   let current = null, editing = false;
+  // MEMORY.md is regenerated from the store on every memory change, so an edit
+  // here would be silently thrown away — don't offer the button at all.
+  const generated = (name) => name === 'MEMORY.md';
   const show = async (name, edit=false) => {
-    current = name; editing = edit;
+    current = name; editing = edit && !generated(name);
+    edit = editing;
     const md = await (await fetch('/api/doc?name='+encodeURIComponent(name))).text();
     const body = document.getElementById('docbody');
-    document.getElementById('docedit').textContent = edit ? 'Cancel' : 'Edit';
+    const eb = document.getElementById('docedit');
+    eb.style.display = generated(name) ? 'none' : '';
+    eb.textContent = edit ? 'Cancel' : 'Edit';
     if(edit){
       body.className = '';
       body.innerHTML = `<textarea class="doc-edit" id="docta"></textarea>

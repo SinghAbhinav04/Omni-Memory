@@ -180,7 +180,7 @@ Most memory tools store text and hope it stays true. The design goal here is tha
 |---|---|
 | **System Map** | `systemmap` renders the *implemented* architecture as an isometric city — buildings for runtime roles, routes for control/data/event paths, steppable flows, a `path:line-line` citation behind every claim. Unlike a generated diagram, **each building carries a verdict re-resolved from the blob SHA its memory was captured against**: drifted sources render degraded, deleted ones orphaned, un-remembered modules as visible blind spots. One self-contained HTML file, no network. |
 | **Dashboard** | `ui` — token savings, browsable memory, the knowledge graph, the repo/branch graph, the system map. Auto-refreshes as you work. |
-| **Team memory over git** | `share` writes a committed per-author shard. Each teammate owns a distinct file, so it merges with **zero conflicts**; a `git pull` syncs at session start, attributed and tagged `↗external`. Blob SHAs are content hashes, so a teammate's memory genuinely re-verifies on *your* clone. |
+| **Team memory over git** | `share` writes a committed per-author shard, scoped to the default branch. Each teammate owns a distinct file, so it merges with **zero conflicts**; a `git pull` syncs at session start, attributed and tagged `↗external`. Shards are treated as untrusted input — the trust tier is capped at `stated` on import, so a committed file can't declare itself `verified`. It earns that locally: blob SHAs are content hashes, so a teammate's memory genuinely re-verifies against *your* clone. |
 
 <details>
 <summary><b>Why the savings number is deliberately pessimistic</b></summary>
@@ -237,7 +237,7 @@ omni-memory history <id>     # supersession lineage: what a memory replaced, and
 # team / sharing / reset
 omni-memory share [--status] # write your committed per-author shard · --status = who contributed
 omni-memory sync             # pull teammates' shared memory (also automatic at session start)
-omni-memory snapshot [--out|--in FILE] [--global]   # portable JSON memory, both directions
+omni-memory snapshot [--out|--in FILE] [--global] [--trust]  # portable JSON memory, both directions
 omni-memory flush [--scope all|memory|graph] [-y]   # wipe to rebuild from scratch
 omni-memory key <gemini|anthropic|openai>    # store a model key for the AI build pass
 ```

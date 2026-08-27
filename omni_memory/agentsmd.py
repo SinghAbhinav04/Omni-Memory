@@ -10,6 +10,7 @@ is the user's and is left untouched.
 """
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -39,7 +40,12 @@ def render_block(store: Store, root: Path) -> str:
         START,
         "## Project memory (OmniMemory)",
         "",
-        f"_Auto-generated {time.strftime('%Y-%m-%d %H:%M')} · {len(mems)} verified "
+        # Date only, no minute: this block is regenerated from the SessionStart
+        # hook, every capture, every dashboard POST and the watcher, so a
+        # minute-resolution stamp made AGENTS.md differ on every single write —
+        # permanent `git diff` noise and a merge conflict on every team pull, for
+        # a file whose content hadn't changed.
+        f"_Auto-generated {time.strftime('%Y-%m-%d')} · {len(mems)} verified "
         f"memories · default branch `{default}`._",
         "",
         "This project has a persistent, branch-aware memory layer that stays fresh "
@@ -90,16 +96,33 @@ def write(store: Store, root: Path) -> Path:
     path = root / AGENTS_NAME
     if path.exists():
         old = path.read_text(encoding="utf-8", errors="ignore")
-        if START in old and END in old:
-            pre = old.split(START, 1)[0]
-            post = old.split(END, 1)[1]
-            new = f"{pre}{block}{post}"
+        # Splice ONLY on a well-formed pair, and find END *after* START. The old
+        # check was `START in old and END in old` with independent splits, which
+        # silently ate the user's prose whenever the markers got out of order:
+        # delete the END line by hand (the START line invites editing around the
+        # block), and run 1 takes the append branch — leaving two STARTs and one
+        # END at the bottom. Run 2 then satisfies the `and` and joins
+        # everything-before-the-first-START to everything-after-the-only-END,
+        # i.e. "". Everything in between is gone, on a file we rewrite unattended
+        # from the SessionStart hook, every capture, and the dashboard watcher.
+        i = old.find(START)
+        j = old.find(END, i + len(START)) if i != -1 else -1
+        if i != -1 and j != -1:
+            new = f"{old[:i]}{block}{old[j + len(END):]}"
+        elif i != -1:                 # START with no END after it → damaged block
+            print(f"omni-memory: {path.name} has an OMNI-MEMORY:START marker with no "
+                  "matching END — leaving the file alone rather than guessing where "
+                  "the block ends. Restore or delete the marker to re-enable updates.",
+                  file=sys.stderr)
+            return path
         else:  # user has an AGENTS.md but no managed block yet → append ours
             sep = "" if old.endswith("\n\n") else ("\n" if old.endswith("\n") else "\n\n")
             new = f"{old}{sep}{block}\n"
     else:
         new = (f"# AGENTS.md\n\n_Standing instructions for AI coding agents in "
                f"this repo._\n\n{block}\n")
+    if path.exists() and new == path.read_text(encoding="utf-8", errors="ignore"):
+        return path                            # no-op write is still a git mtime bump
     from .store import atomic_write            # atomic: several processes write this
     atomic_write(path, new)
     return path

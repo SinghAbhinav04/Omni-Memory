@@ -71,7 +71,11 @@ def sweep(store: Store, root: Path, dry_run: bool = False,
           purge: bool = False) -> dict:
     """Classify branches, quarantine eviction candidates, optionally purge."""
     from . import branch as branchmod
-    branchmod.classify_branches(store, root)
+    # dry_run has to reach classify_branches too: it reanchors memories across
+    # branches, supersedes duplicates, and inserts conflict rows. Calling it
+    # unconditionally meant `gc --dry-run`, documented as a preview, rewrote
+    # branch tags and could permanently supersede memories.
+    branchmod.classify_branches(store, root, dry_run=dry_run)
     bstate = {b["name"]: b["status"] for b in store.branches()}
     now = time.time()
     threshold = float(store.get_meta("quarantine_threshold", QUARANTINE))
@@ -89,8 +93,12 @@ def sweep(store: Store, root: Path, dry_run: bool = False,
         # retro noise: a memory that the (improved) filter now classifies as
         # conversational/thread junk — e.g. captured from a pasted issue thread —
         # is quarantined regardless of score, but only if the agent never cited it.
-        if (m.get("uses") or 0) == 0 and not m.get("protected") and cleanup.is_noise(
-                m["text"], m.get("files"), m.get("symbols"), m.get("source") or "session"):
+        # noise_exempt: the user already pulled this back out of quarantine once.
+        # The filter's verdict on unchanged text never changes, so without honouring
+        # that decision `gc` simply re-quarantines it, forever.
+        if ((m.get("uses") or 0) == 0 and not m.get("protected")
+                and not m.get("noise_exempt") and cleanup.is_noise(
+                m["text"], m.get("files"), m.get("symbols"), m.get("source") or "session")):
             noise.append({"id": m["id"], "branch": m["branch"], "reason": "noise",
                           "text": m["text"][:70]})
             continue

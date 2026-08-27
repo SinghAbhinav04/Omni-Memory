@@ -35,22 +35,51 @@ def full_refresh(store: Store, root: Path) -> dict:
     except Exception:  # noqa: BLE001 — fall back to file-level staleness
         pass
     snap = sync_git(store, root)
+    ok = True
     try:  # flag orphans (deleted source) + earn `verified` for re-fetchable, cited memory
         from . import staleness
         staleness.reconcile(store, root)
         staleness.graduate_verified(store, root)
     except Exception:  # noqa: BLE001
-        pass
+        # reconcile writes set_stale() without committing and commits once at the
+        # end. Swallowing the error left those UPDATEs pending on the connection,
+        # and set_meta below would then COMMIT a half-applied pass — under a
+        # signature claiming success, so refresh_if_stale never retried.
+        ok = False
+        try:
+            store.db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
     try:  # keep the IDE-agnostic AGENTS.md context current for the next session
         from . import agentsmd
         agentsmd.write(store, root)
     except Exception:  # noqa: BLE001
-        pass
-    try:  # remember the state we just built at, so refresh_if_stale can skip
-        store.set_meta("last_refresh_sig", gitmeta.state_signature(root))
-    except Exception:  # noqa: BLE001
-        pass
+        ok = False
+    if ok:  # remember the state we just built at, so refresh_if_stale can skip
+        try:
+            store.set_meta("last_refresh_sig", _refresh_signature(store, root))
+        except Exception:  # noqa: BLE001
+            pass
     return snap
+
+
+def _refresh_signature(store: Store, root: Path) -> str:
+    """Fingerprint of the state we last built at.
+
+    Outside a repo `gitmeta.state_signature` returns "", and refresh_if_stale read
+    that falsy value as "always stale" — so every `inject` in a project with
+    `.omni-memory/` but no `.git` (find_project_root accepts either) re-parsed the
+    entire repo. Fall back to something that still moves when the tree does."""
+    sig = gitmeta.state_signature(root)
+    if sig:
+        return sig
+    try:
+        from .graph import extract
+        files = extract._source_files(root)
+        newest = max((f.stat().st_mtime for f in files), default=0.0)
+        return f"nogit:{len(files)}:{newest:.0f}"
+    except Exception:  # noqa: BLE001
+        return "nogit:unknown"
 
 
 def refresh_if_stale(store: Store, root: Path) -> bool:
@@ -58,14 +87,14 @@ def refresh_if_stale(store: Store, root: Path) -> bool:
     is already persisted in SQLite, so re-parsing the whole repo on every fresh
     process (e.g. a SessionStart hook) is wasted work when nothing moved. Returns
     True if it rebuilt."""
-    sig = gitmeta.state_signature(root)
+    sig = _refresh_signature(store, root)
     if sig and sig == store.get_meta("last_refresh_sig") and store.has_code_graph():
         return False
     full_refresh(store, root)
     return True
 
 
-def classify_branches(store: Store, root: Path) -> list[tuple]:
+def classify_branches(store: Store, root: Path, dry_run: bool = False) -> list[tuple]:
     """Keep branch statuses honest so eviction can act on them:
 
       merged     -> re-anchor its memories onto the base (they're base truth now)
@@ -73,7 +102,10 @@ def classify_branches(store: Store, root: Path) -> list[tuple]:
       dormant    -> still exists but quiet > dormancy_days AND base moved ahead
       active     -> otherwise
 
-    Returns the (name, new_status) transitions this pass.
+    Returns the (name, new_status) transitions this pass. With `dry_run` the
+    transitions are computed and returned but nothing is written — this is called
+    from eviction.sweep, whose --dry-run is documented as a preview and must not
+    reanchor memories or supersede duplicates as a side effect.
     """
     if not gitmeta.is_repo(root):
         return []
@@ -93,14 +125,21 @@ def classify_branches(store: Store, root: Path) -> list[tuple]:
             continue
         st = recorded.get(name, "active")
         if st == "merged":
+            if dry_run:
+                continue
             rec = store.reanchor_branch(name, base)  # idempotent; reconciles on move
             if rec.get("deduped") or rec.get("conflicts"):
                 store.add_event(base, f"merged {name}: {rec['deduped']} duplicate(s) collapsed"
                                 + (f", ⚠ {rec['conflicts']} conflict(s) to resolve"
                                    if rec['conflicts'] else ""))
             continue
-        if name not in live:                    # deleted while unmerged
-            new = "abandoned"
+        if name not in live:
+            # Gone from refs — but "deleted" is not the same as "abandoned". The
+            # normal PR flow squash-merges and then deletes the branch, so by the
+            # time we look it was never recorded `merged`. Ask git whether the work
+            # actually landed, using the commit anchors on the branch's own
+            # memories; guessing "abandoned" quarantined shipped work.
+            new = "merged" if _landed(store, root, name, base) else "abandoned"
         else:
             _, behind = gitmeta.ahead_behind(root, name, base)
             age = now - gitmeta.tip_time(root, name)
@@ -109,12 +148,28 @@ def classify_branches(store: Store, root: Path) -> list[tuple]:
             else:
                 new = "active"
         if new != st:
-            if name in recorded:
-                store.update_branch_status(name, new)
-            else:                                # branch we only knew via a memory
-                store.upsert_branch(name=name, status=new)
+            if not dry_run:
+                if name in recorded:
+                    store.update_branch_status(name, new)
+                else:                            # branch we only knew via a memory
+                    store.upsert_branch(name=name, status=new)
             changed.append((name, new))
     return changed
+
+
+def _landed(store: Store, root: Path, name: str, base: str) -> bool:
+    """Did a now-deleted branch's work reach `base`? True if any commit anchor on
+    its memories is an ancestor of base (squash/rebase merges leave no merge
+    commit and no ref, so this is the only trace left)."""
+    rows = store.db.execute(
+        "SELECT DISTINCT commit_range FROM memory "
+        "WHERE branch=? AND COALESCE(commit_range,'')!=''", (name,)).fetchall()
+    for r in rows:
+        # commit_range is stored as a short sha, or `a..b` for a range
+        sha = str(r["commit_range"]).split("..")[-1].strip()
+        if gitmeta.landed_in(root, sha, base):
+            return True
+    return False
 
 
 def on_branch_change(store: Store, root: Path) -> None:

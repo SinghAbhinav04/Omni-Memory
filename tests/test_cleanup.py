@@ -69,3 +69,29 @@ def test_remember_many_reports_dropped(store, repo):
               "kind": "gotcha"}]                              # kept
     added, dropped = sm.remember_many(store, repo, items, source="session")
     assert added == 1 and dropped == 1
+
+
+def test_dry_run_does_not_mutate_the_store(store, repo):
+    """`gc --dry-run` is documented as a preview, but it called classify_branches
+    unconditionally — which reanchors memories across branches, supersedes
+    duplicates, and inserts conflict rows before the dry_run guard was ever
+    reached."""
+    from omni_memory import eviction, branch as branchmod
+    from omni_memory.store import Memory
+    branchmod.full_refresh(store, repo)
+    store.add_memory(Memory(text="orders insert before the Kafka publish completes",
+                            kind="flow", branch="feature/gone", files=["svc.py"],
+                            source="manual"))
+
+    def snapshot():
+        rows = store.db.execute(
+            "SELECT id,branch,status,supersedes_id FROM memory ORDER BY id").fetchall()
+        brs = store.db.execute(
+            "SELECT name,status FROM branches ORDER BY name").fetchall()
+        return ([tuple(r) for r in rows], [tuple(b) for b in brs],
+                len(store.db.execute("SELECT 1 FROM conflicts").fetchall()))
+
+    before = snapshot()
+    eviction.sweep(store, repo, dry_run=True)
+    eviction.sweep(store, repo, dry_run=True)
+    assert snapshot() == before

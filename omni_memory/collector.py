@@ -24,7 +24,7 @@ below the runtime (kernel-side) would be strictly stronger, at a cost this does 
 from __future__ import annotations
 
 import json
-import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -35,9 +35,27 @@ OBSERVED_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit"}
 
 
 def transcript_dir(root: Path) -> Path:
-    """Where the runtime keeps this project's session transcripts."""
-    slug = str(Path(root).resolve()).replace(os.sep, "-")
+    """Where the runtime keeps this project's session transcripts.
+
+    The runtime slugifies EVERY non-alphanumeric character, not just the path
+    separator: `/Users/me/Builds/.staging` becomes `-Users-me-Builds--staging`.
+    Replacing only os.sep meant any project under a dotted (or spaced) directory
+    pointed at a path that does not exist, so liveness() returned SKIP — "no
+    session transcript" — forever, and its FAIL branch became unreachable. That is
+    exactly the unfalsifiable silence this module exists to eliminate.
+    """
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(Path(root).resolve()))
     return Path.home() / ".claude" / "projects" / slug
+
+
+def _mtime(p: Path) -> float:
+    """0.0 rather than raising: the runtime rotates transcripts, so a file can
+    vanish between the glob and the stat — and `doctor` is the one command that
+    must never crash."""
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def latest_transcript(root: Path) -> Optional[Path]:
@@ -45,7 +63,7 @@ def latest_transcript(root: Path) -> Optional[Path]:
     d = transcript_dir(root)
     if not d.is_dir():
         return None
-    files = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files = sorted(d.glob("*.jsonl"), key=_mtime, reverse=True)
     return files[0] if files else None
 
 
@@ -63,34 +81,41 @@ def count_tool_reads(transcript: Optional[Path], root: Path) -> Optional[dict]:
     reads, paths, session = 0, set(), None
     root = Path(root).resolve()
     try:
-        text = Path(transcript).read_text(encoding="utf-8", errors="ignore")
+        # Stream it. Transcripts routinely run to several MB (tool results are
+        # embedded inline), and read_text().splitlines() held the whole file plus a
+        # list of every line — ~3x the file size — on a hook with a time budget.
+        fh = open(transcript, encoding="utf-8", errors="ignore")
     except OSError:
         return None
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        session = session or e.get("sessionId")
-        content = (e.get("message") or {}).get("content")
-        if not isinstance(content, list):
-            continue
-        for b in content:
-            if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+    with fh:
+        for line in fh:
+            if not line.strip():
                 continue
-            if b.get("name") not in OBSERVED_TOOLS:
+            try:
+                e = json.loads(line)
+            except ValueError:
                 continue
-            fp = (b.get("input") or {}).get("file_path") or ""
-            if not fp:
+            if not isinstance(e, dict):
                 continue
-            try:                                   # only files the ledger would record
-                rel = Path(fp).resolve().relative_to(root)
-            except (ValueError, OSError):
+            session = session or e.get("sessionId")
+            msg = e.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
                 continue
-            reads += 1
-            paths.add(str(rel))
+            for b in content:
+                if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+                    continue
+                if b.get("name") not in OBSERVED_TOOLS:
+                    continue
+                fp = (b.get("input") or {}).get("file_path") or ""
+                if not fp:
+                    continue
+                try:                               # only files the ledger would record
+                    rel = Path(fp).resolve().relative_to(root)
+                except (ValueError, OSError):
+                    continue
+                reads += 1
+                paths.add(str(rel))
     return {"reads": reads, "paths": len(paths), "session": session}
 
 

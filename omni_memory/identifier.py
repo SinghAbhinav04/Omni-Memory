@@ -80,16 +80,25 @@ def fold_cost(keys: Iterable[str], fold: Callable[[str], str]) -> dict:
         keys_lost        — how many keys would actually disappear
     They are equal only when every collision is a plain pair; a single 3-way merge makes
     them differ, which is exactly the fixture a swap-mutant survives without.
+
+    `duplicate_keys` counts keys that were already identical before folding. These used
+    to be swallowed: buckets were sets, so two occurrences of the same key landed in one
+    bucket of size 1 and reported zero loss — a clean bill of health for a population
+    that already contains a duplicate. That matters because import_memories preserves a
+    teammate's id verbatim, so this population is not guaranteed unique just because the
+    shipped columns are primary keys.
     """
-    groups: dict[str, set] = {}
+    groups: dict[str, list] = {}
     n = 0
     for k in keys:
         n += 1
-        groups.setdefault(fold(k), set()).add(k)
-    colliding = [g for g in groups.values() if len(g) > 1]
+        groups.setdefault(fold(k), []).append(k)
+    colliding = [g for g in groups.values() if len(set(g)) > 1]
+    dupes = sum(len(g) - len(set(g)) for g in groups.values())
     return {"keys": n, "buckets": len(groups),
             "groups_colliding": len(colliding),
-            "keys_lost": sum(len(g) - 1 for g in colliding)}
+            "duplicate_keys": dupes,
+            "keys_lost": sum(len(set(g)) - 1 for g in colliding)}
 
 
 def measured_space(keys: list[str], length: int) -> dict:

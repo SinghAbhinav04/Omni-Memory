@@ -116,15 +116,30 @@ def test_human_sources_keep_their_tier(repo):
     assert s.get_memory("bbbbbbbbbbbb")["evidence"] == "verified"
 
 
-def test_import_rejects_offshape_ids(repo):
-    """Ids are interpolated into the dashboard DOM and used as SQL keys."""
+def test_import_drops_ids_carrying_markup(repo):
+    """Ids reach the dashboard DOM and SQL keys. Dropped, not reminted: reminting
+    would give the same shard a new id on every sync, so re-import would stop
+    being idempotent and re-add the record forever."""
     s = Store(repo)
-    s.import_memories({"memories": [
+    payload = {"memories": [
         {"id": "<img src=x onerror=alert(1)>", "kind": "fact",
          "text": "orders are written to the orders table before publishing",
-         "files": ["svc.py"]}]}, source="shared")
-    ids = [m["id"] for m in s.memories(status="active", limit=100)]
-    assert all("<" not in i for i in ids)
+         "files": ["svc.py"]}]}
+    assert s.import_memories(payload, source="shared") == 0
+    assert not [m["id"] for m in s.memories(status="active", limit=100)]
+
+
+def test_legacy_ids_are_preserved_and_reimport_is_idempotent(repo):
+    """A teammate's shard can carry a legacy id; keeping it verbatim is what makes
+    a repeated sync a no-op (identifier_contract is what flags it as off-form)."""
+    s = Store(repo)
+    payload = {"memories": [
+        {"id": "LEGACY-1", "kind": "fact",
+         "text": "orders are written to the orders table before publishing",
+         "files": ["svc.py"]}]}
+    assert s.import_memories(payload, source="shared") == 1
+    assert s.import_memories(payload, source="shared") == 0
+    assert s.get_memory("LEGACY-1") is not None
 
 
 def test_import_survives_malformed_payloads(repo):

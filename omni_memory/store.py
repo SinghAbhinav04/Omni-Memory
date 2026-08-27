@@ -61,10 +61,14 @@ KINDS = ("decision", "concept", "flow", "event", "endpoint", "db",
          "user", "feedback")
 STATUSES = ("active", "merged", "abandoned", "superseded")
 
-#: the id shape this library mints (uuid4().hex[:12]). Imported payloads are
-#: repo-controlled — team shards arrive over git — and ids are interpolated into
-#: the dashboard's DOM, so anything off-shape gets a fresh id instead.
-_VALID_ID = re.compile(r"[0-9a-f]{8,32}")
+#: Ids that are safe to STORE. Deliberately permissive about shape: a teammate's
+#: shard may carry a legacy id like `LEGACY-1`, and import_memories must keep it
+#: verbatim or re-importing stops being idempotent (a new id each sync would
+#: re-add the same memory forever). identifier.identifier_contract is what reports
+#: off-form ids; this only rejects characters no id system emits and that exist
+#: only to break out of a SQL key or an HTML attribute.
+_UNSAFE_ID = re.compile(r"""[<>"'`\\\s\x00-\x1f]""")
+_MAX_ID_LEN = 64
 
 
 def _str_list(v: Any) -> list[str]:
@@ -135,7 +139,8 @@ CREATE TABLE IF NOT EXISTS memory(
   source TEXT, supersedes_id TEXT, evidence TEXT DEFAULT 'stated',
   stale INTEGER DEFAULT 0, stale_since REAL, stale_files TEXT,
   blob_shas TEXT, protected INTEGER DEFAULT 0, author TEXT,
-  observed INTEGER DEFAULT 0, unbound INTEGER DEFAULT 0);
+  observed INTEGER DEFAULT 0, unbound INTEGER DEFAULT 0,
+  noise_exempt INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, branch TEXT, summary TEXT);
 CREATE TABLE IF NOT EXISTS read_ledger(
@@ -174,6 +179,9 @@ CREATE TABLE IF NOT EXISTS code_edges(src TEXT, dst TEXT, rel TEXT);
 CREATE INDEX IF NOT EXISTS idx_mem_branch ON memory(branch);
 CREATE INDEX IF NOT EXISTS idx_mem_status ON memory(status);
 CREATE INDEX IF NOT EXISTS idx_cedge_dst ON code_edges(dst);
+-- three of symbol_dossier's four queries filter on src, and they run on every
+-- node-detail request from the dashboard; without this each was a full scan
+CREATE INDEX IF NOT EXISTS idx_cedge_src ON code_edges(src);
 CREATE INDEX IF NOT EXISTS idx_cnode_file ON code_nodes(file);
 CREATE INDEX IF NOT EXISTS idx_cnode_name ON code_nodes(name);
 """
@@ -231,6 +239,18 @@ class Store:
         self._migrate()
         self.db.commit()
 
+    def _add_column(self, table: str, col: str, decl: str) -> None:
+        """ALTER TABLE ... ADD COLUMN, tolerating the race. Two processes can open
+        the store for the first time after an upgrade (the SessionStart hook and
+        the dashboard watcher is a realistic pairing); both read PRAGMA
+        table_info before either commits, and the loser's ALTER raises
+        "duplicate column name" straight out of Store.__init__, killing it."""
+        try:
+            self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e).lower():
+                raise
+
     def _migrate(self) -> None:
         """Add columns introduced after the first schema (SQLite lacks IF NOT
         EXISTS on ADD COLUMN, so check PRAGMA and add what's missing)."""
@@ -244,13 +264,16 @@ class Store:
                           ("protected", "INTEGER DEFAULT 0"),
                           ("author", "TEXT"),
                           ("observed", "INTEGER DEFAULT 0"),
-                          ("unbound", "INTEGER DEFAULT 0")):
+                          ("unbound", "INTEGER DEFAULT 0"),
+                          # the user restored this from quarantine: don't re-judge
+                          # it as noise on the next sweep (see eviction.sweep)
+                          ("noise_exempt", "INTEGER DEFAULT 0")):
             if col not in have:
-                self.db.execute(f"ALTER TABLE memory ADD COLUMN {col} {decl}")
+                self._add_column("memory", col, decl)
         cn = {r["name"] for r in self.db.execute("PRAGMA table_info(code_nodes)")}
         for col in ("signature", "doc", "raises", "calls"):
             if col not in cn:
-                self.db.execute(f"ALTER TABLE code_nodes ADD COLUMN {col} TEXT")
+                self._add_column("code_nodes", col, "TEXT")
         self._sweep_legacy_noise()
 
     #: bump when the noise filter tightens enough to be worth re-running over
@@ -389,10 +412,16 @@ class Store:
         key = _norm(m.text)
         m_syms, m_files = set(m.symbols or []), set(m.files or [])
         m_rank = _EVIDENCE_RANK.get(getattr(m, "evidence", "stated"), 1)
+        # `protected` is the human pin — documented as "never decays, never
+        # evicted", and honoured by eviction.py and _sweep_legacy_noise. It was
+        # missing here, so an autonomous capture that merely restated a pinned
+        # memory retired it permanently. `id!=?` stops a re-added Memory with an
+        # existing id from superseding itself.
         rows = self.db.execute(
             "SELECT id,text,symbols,files,evidence,COALESCE(uses,0) uses "
-            "FROM memory WHERE branch=? AND kind=? AND status='active'",
-            (m.branch, m.kind)).fetchall()
+            "FROM memory WHERE branch=? AND kind=? AND status='active' "
+            "AND COALESCE(protected,0)=0 AND id!=?",
+            (m.branch, m.kind, m.id)).fetchall()
         for r in rows:
             other = _norm(r["text"])
             r_syms = set(json.loads(r["symbols"] or "[]"))
@@ -608,8 +637,13 @@ class Store:
     def open_conflicts(self) -> list[dict]:
         """Unresolved conflicts joined to both memories, newest first."""
         out = []
+        # fetchall() first: the loop UPDATEs `conflicts` while iterating it, and
+        # SQLite leaves the visibility of rows changed mid-SELECT undefined, so
+        # auto-resolvable conflicts could be skipped or revisited. Every other loop
+        # in this file materialises before mutating.
         for c in self.db.execute(
-                "SELECT id,a,b,anchor,created FROM conflicts WHERE resolved=0 ORDER BY id DESC"):
+                "SELECT id,a,b,anchor,created FROM conflicts WHERE resolved=0 "
+                "ORDER BY id DESC").fetchall():
             ma, mb = self.get_memory(c["a"]), self.get_memory(c["b"])
             if not ma or not mb:                   # a member was deleted → auto-resolve
                 self.db.execute("UPDATE conflicts SET resolved=1 WHERE id=?", (c["id"],))
@@ -665,17 +699,24 @@ class Store:
             "quarantine_reason=? WHERE id=?", (time.time(), reason, mem_id))
         self.db.commit()
 
+    # Restoring records a decision, not just a status: `noise_exempt` is what makes
+    # it stick. The retro-noise loop in eviction.sweep re-runs cleanup.is_noise over
+    # the same unchanged text on every `gc`, so without this the user's restore was
+    # undone by the very next sweep — an unbreakable loop, since `uses` stays 0 for a
+    # memory that keeps getting quarantined.
     def restore(self, mem_id: str) -> int:
         cur = self.db.execute(
             "UPDATE memory SET status='active', quarantined_at=NULL, "
-            "quarantine_reason=NULL WHERE id=? AND status='abandoned'", (mem_id,))
+            "quarantine_reason=NULL, noise_exempt=1 WHERE id=? AND status='abandoned'",
+            (mem_id,))
         self.db.commit()
         return cur.rowcount
 
     def restore_branch(self, branch: str) -> int:
         cur = self.db.execute(
             "UPDATE memory SET status='active', quarantined_at=NULL, "
-            "quarantine_reason=NULL WHERE branch=? AND status='abandoned'", (branch,))
+            "quarantine_reason=NULL, noise_exempt=1 WHERE branch=? AND status='abandoned'",
+            (branch,))
         self.db.commit()
         return cur.rowcount
 
@@ -695,8 +736,16 @@ class Store:
         return cur.rowcount
 
     def forget(self, mem_id: str) -> bool:
-        cur = self.db.execute("UPDATE memory SET status='abandoned',updated=? WHERE id=?",
-                              (time.time(), mem_id))
+        # Stamp quarantined_at like quarantine() does. purgeable() requires it to
+        # be non-NULL, so without it every memory the user deleted from the
+        # dashboard (or that merge_memories archived) was immortal: abandoned but
+        # never collectable by `gc --purge`, at any age.
+        now = time.time()
+        cur = self.db.execute(
+            "UPDATE memory SET status='abandoned',updated=?,"
+            "quarantined_at=COALESCE(quarantined_at,?),"
+            "quarantine_reason=COALESCE(quarantine_reason,'forgotten') WHERE id=?",
+            (now, now, mem_id))
         self.db.commit()
         return cur.rowcount > 0
 
@@ -743,11 +792,12 @@ class Store:
         items, _dropped = cleanup.filter_items(items, source=source)
         added = 0
         for m in items:
-            mid = str(m.get("id") or "")
-            # ids are rendered into the dashboard's DOM and used as SQL keys; only
-            # accept the shape this library actually mints (uuid4().hex[:12]).
-            if not _VALID_ID.fullmatch(mid):
-                mid = uuid.uuid4().hex[:12]
+            mid = str(m.get("id") or "") or uuid.uuid4().hex[:12]
+            # Kept verbatim (idempotency), but an id carrying markup or control
+            # characters is an attack payload, not a legacy id — drop the record
+            # rather than remint it, so a re-sync stays a no-op.
+            if len(mid) > _MAX_ID_LEN or _UNSAFE_ID.search(mid):
+                continue
             if self.db.execute("SELECT 1 FROM memory WHERE id=?", (mid,)).fetchone():
                 continue
             kind = m.get("kind") if m.get("kind") in KINDS else "fact"

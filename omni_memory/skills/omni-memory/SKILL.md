@@ -37,7 +37,7 @@ omni-memory gain [--history]  # tokens SAVED by memory vs re-reading, + footprin
 omni-memory branches          # git topology + per-branch memory
 
 omni-memory share [--status] · sync           # team memory over git
-omni-memory snapshot [--out|--in FILE] [--global]   # portable JSON, both directions
+omni-memory snapshot [--out|--in FILE] [--global] [--trust]  # portable JSON, both directions
 ```
 
 ## Agent-driven extraction (runs INSIDE this agent — no API key)

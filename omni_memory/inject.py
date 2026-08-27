@@ -20,7 +20,14 @@ def _files_in_play(root: Path, query: str, files: Optional[list[str]]) -> list[s
     """What the agent is working on: explicit files + file paths named in the
     prompt + files with uncommitted changes. Drives graph-proximity ranking."""
     fip = set(files or [])
-    fip.update(m for m in _PATH_RE.findall(query or "") if "/" in m or "." in m)
+    # Resolve candidates against the working tree instead of trusting the regex.
+    # `[\w./-]+\.[A-Za-z0-9]{1,5}` plus an `"." in m` test admits `3.11`, `0.9`,
+    # `node.js` and `e.g` — which then fed rank(files=…) and proximity as if they
+    # were real anchors. session_memory._FILE_RE was tightened for exactly this;
+    # inject was doing neither check.
+    for m in _PATH_RE.findall(query or ""):
+        if ("/" in m or "." in m) and (root / m).exists():
+            fip.add(m)
     changed = gitmeta._git(root, "diff", "--name-only", "HEAD")
     fip.update(ln.strip() for ln in changed.splitlines() if ln.strip())
     return [f for f in fip if f]

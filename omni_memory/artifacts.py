@@ -41,16 +41,33 @@ def _generate(root: Path, prompt: str) -> str:
     return llm.complete(prompt, ctx).strip()
 
 
-def generate_apimap(store: Store, root: Path) -> Path:
-    out = store.dir / "api-map.md"
-    out.write_text(_generate(root, APIMAP_PROMPT) + "\n", encoding="utf-8")
+#: A useful artifact is a document. Anything shorter is a refusal, a rate-limit
+#: notice, or an empty completion — llm.complete's agent path returns r.stdout
+#: whenever the CLI exits 0, so all three arrive as "success".
+_MIN_ARTIFACT_CHARS = 40
+
+
+def _write_artifact(store: Store, name: str, prompt: str, root: Path) -> Path:
+    out = store.dir / name
+    text = _generate(root, prompt)
+    if len(text) < _MIN_ARTIFACT_CHARS:
+        # Never let a bad generation destroy a good artifact: this used to
+        # write_text() unconditionally, so one empty response replaced a working
+        # api-map.md with a single newline.
+        raise RuntimeError(
+            f"model returned {len(text)} chars for {name} — keeping the existing "
+            "file rather than overwriting it")
+    from .store import atomic_write        # atomic: two runs can race on this path
+    atomic_write(out, text + "\n")
     return out
+
+
+def generate_apimap(store: Store, root: Path) -> Path:
+    return _write_artifact(store, "api-map.md", APIMAP_PROMPT, root)
 
 
 def generate_linkup(store: Store, root: Path) -> Path:
-    out = store.dir / "linkup.md"
-    out.write_text(_generate(root, LINKUP_PROMPT) + "\n", encoding="utf-8")
-    return out
+    return _write_artifact(store, "linkup.md", LINKUP_PROMPT, root)
 
 
 def generate_all(store: Store, root: Path) -> list[Path]:
