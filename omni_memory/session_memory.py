@@ -247,8 +247,19 @@ def ingest_docs(store: Store, root: Path, max_files: int = 300) -> tuple[int, in
             text = f.read_text(encoding="utf-8", errors="ignore")
         except Exception:  # noqa: BLE001
             continue
-        rel = str(f.relative_to(root))
-        items = _heuristic_extract(text, root)
+        # as_posix: git, the code graph and every AI-written anchor use `/`. A Windows
+        # `pipeline\x.md` never matched any of them, so the memory could not go stale,
+        # bind to a blob, or rank by proximity.
+        rel = f.relative_to(root).as_posix()
+        # Never re-ingest our OWN generated block (AGENTS.md): it is a rendering of
+        # memory plus usage instructions, so scanning it fed memory back into itself
+        # and stored "run `omni-memory remember …`" as a project gotcha.
+        from . import agentsmd
+        while agentsmd.START in text and agentsmd.END in text:
+            a = text.index(agentsmd.START)
+            b = text.index(agentsmd.END, a) + len(agentsmd.END)
+            text = text[:a] + text[b:]
+        items = _heuristic_extract(text, root, prose=True)
         # Filter BEFORE stamping the doc's own path on. The strict noise path waives
         # its concrete-anchor requirement for anything that already names a file, so
         # stamping first made every scanned line self-certifying: `PLAN.md` is where we
@@ -265,13 +276,60 @@ def ingest_docs(store: Store, root: Path, max_files: int = 300) -> tuple[int, in
     return added, len(docs)
 
 
-def _heuristic_extract(text: str, root: Optional[Path] = None) -> list[dict]:
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z`*\[(])")
+_BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|>|\||\[[ xX]\])")
+
+
+def _doc_sentences(text: str) -> str:
+    """Markdown → one candidate per line, each a whole sentence.
+
+    Docs are hard-wrapped, so reading them line by line cut sentences in half ("every
+    member may `Write` a new") and stored the halves. Rejoin each paragraph and list
+    item (continuation lines carry no marker of their own), then split on sentence
+    boundaries. Fences, headings and blank lines stay where they are."""
+    blocks: list[str] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("```", "~~~")):
+            blocks.append(line)                 # boundary (fences are handled later)
+            continue
+        prev = blocks[-1].strip() if blocks else ""
+        joinable = (prev and not prev.startswith(("```", "~~~", "#", "|"))
+                    and not _BLOCK_START.match(line) and not prev.endswith("  "))
+        if joinable:
+            blocks[-1] = blocks[-1].rstrip() + " " + s
+        else:
+            blocks.append(line)
+    out: list[str] = []
+    for b in blocks:
+        out.extend(_SENTENCE_END.split(b) if not b.lstrip().startswith(("```", "~~~"))
+                   else [b])
+    return "\n".join(out)
+
+
+def _heuristic_extract(text: str, root: Optional[Path] = None,
+                       prose: bool = False) -> list[dict]:
     """Scan raw text for candidate memories. Noisy by design — `cleanup.filter_items`
     is the gate — but it must not manufacture evidence: the role prefix is stripped so
     a chat turn isn't stored as a fact, and file anchors are resolved against `root`
-    so a version number can't masquerade as a source."""
+    so a version number can't masquerade as a source.
+
+    `prose=True` (docs) first rejoins hard-wrapped sentences; transcripts are already
+    one turn per line and must not be merged across turns."""
+    if prose:
+        text = _doc_sentences(text)
     out = []
+    fence = None
     for line in text.splitlines():
+        # A fenced block in a doc is an EXAMPLE (a sample config, a template of what a
+        # memory looks like, an ASCII diagram), not a claim about this project. The
+        # scanner used to read straight through them and store the sample as a fact.
+        mark = line.lstrip()[:3]
+        if mark in ("```", "~~~"):
+            fence = None if fence == mark else (fence or mark)
+            continue
+        if fence:
+            continue
         line = _ROLE_PREFIX.sub("", line.strip("-* \t")).strip()
         if len(line) < 12 or len(line) > 240:
             continue

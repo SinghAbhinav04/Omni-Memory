@@ -115,7 +115,7 @@ def count_tool_reads(transcript: Optional[Path], root: Path) -> Optional[dict]:
                 except (ValueError, OSError):
                     continue
                 reads += 1
-                paths.add(str(rel))
+                paths.add(rel.as_posix())
     return {"reads": reads, "paths": len(paths), "session": session}
 
 

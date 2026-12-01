@@ -47,6 +47,29 @@ _MAX_ITEMS = 8           # hard cap on injected memories (was 10)
 _WIDEN_ITEMS = 4         # when nothing matched, only a few top memories
 _TEXT_CAP = 200          # truncate long memory text (at a word boundary)
 _CHAR_BUDGET = 1400      # ~350 tokens for the whole block (was 1800)
+# Relative relevance floor. BM25 keeps anything scoring above zero, so a query whose
+# best hit scores 12 would still drag in a 0.9 that matched one generic word. Those
+# tail items cost the same tokens as the real answer and dilute it. Keep a memory
+# only if it scores >= this fraction of the best hit, or is anchored to the files /
+# symbols in play (proximity is its own evidence of relevance).
+_MIN_RELEVANCE = 0.30
+# What to inject when the request matched NOTHING in memory:
+#   protected — only locked/constitutional memories (standing rules, architecture)
+#   recent    — the few most recent memories (the old behaviour)
+#   none      — nothing; the agent reads the code
+_ON_MISS = "protected"
+
+
+def _relevant(mems: list[dict], floor: float) -> list[dict]:
+    """Drop the weak tail of a ranked list (see _MIN_RELEVANCE). Order preserved."""
+    if not mems or floor <= 0:
+        return mems
+    top = max((m.get("_score") or 0.0) for m in mems)
+    if top <= 0:
+        return mems
+    return [m for m in mems
+            if m.get("_anchored") or m.get("protected")
+            or (m.get("_score") or 0.0) >= floor * top]
 
 
 def _clip(text: str, cap: int) -> str:
@@ -86,10 +109,20 @@ def build_block(store: Store, root: Path, query: str = "",
     context = proximity.context_from_files(store, fip)
     mems = store.memories(branch=branch, base=base, files=fip or None,
                           query=query, context=context, limit=limit)
+    if query:
+        mems = _relevant(mems, float(store.get_meta("inject_min_relevance",
+                                                    _MIN_RELEVANCE)))
     widened = False
-    if not mems and query:  # nothing matched: inject only a FEW top memories,
-        widened = True      # not a full 20-item dump on an unrelated prompt
-        mems = store.memories(branch=branch, base=base, limit=widen)
+    if not mems and query:  # nothing matched the request
+        widened = True
+        on_miss = store.get_meta("inject_on_miss", _ON_MISS)
+        if on_miss == "recent":   # a FEW top memories, never a 20-item dump
+            mems = store.memories(branch=branch, base=base, limit=widen)
+        elif on_miss == "protected":  # only the standing rules: unrelated facts are noise
+            mems = [m for m in store.memories(branch=branch, base=base, limit=200)
+                    if m.get("protected")][:widen]
+        else:
+            mems = []
     # layer in a few cross-project (global) memories from ~/.omni-memory so the
     # user's standing knowledge/preferences travel into every project. Only if a
     # global store already exists — don't materialize one just by injecting.
@@ -124,7 +157,10 @@ def build_block(store: Store, root: Path, query: str = "",
         f"branch '{cur}'" + (f" + base '{base}'" if base else ""))
     lines = [
         "=== VERIFIED PROJECT MEMORY (OmniMemory) ===",
-        f"scope: {scope_label}" + (" · top general memories" if widened else ""),
+        f"scope: {scope_label}" + (
+            (" · top general memories" if store.get_meta("inject_on_miss", _ON_MISS) == "recent"
+             else " · nothing matched this request; standing rules only")
+            if widened else ""),
         ENFORCE_RULES,
         "",
     ]

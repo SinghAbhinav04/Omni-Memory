@@ -140,7 +140,7 @@ def reconcile(store: Store, root: Path) -> dict:
     if not gitmeta.is_repo(root):
         return dict(_EMPTY_RECONCILE)
     from .graph import extract
-    live_files = {str(p.relative_to(root)) for p in extract._source_files(root)
+    live_files = {p.relative_to(root).as_posix() for p in extract._source_files(root)
                   if p.is_file()}
     sym_names = {n["name"] for n in store.code_graph()[0]
                  if n["kind"] in ("function", "method", "class")}

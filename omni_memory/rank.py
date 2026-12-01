@@ -182,4 +182,12 @@ def rank(mems: list[dict], query: str, files: Optional[list[str]] = None,
               for m in mems]
     hits = [(s, m) for s, m in scored if s > 0]
     hits.sort(key=lambda sm: (sm[0], sm[1].get("updated") or 0), reverse=True)
+    for s, m in hits:
+        # Expose the score + whether the memory is anchored to what is being worked
+        # on, so a caller (inject) can cut the weak tail by RELATIVE relevance instead
+        # of filling a fixed item count with whatever scored above zero.
+        m["_score"] = s
+        m["_anchored"] = bool(
+            (fileset and fileset & set(m.get("files", [])))
+            or (context and any(context.get(x, 0.0) for x in (m.get("symbols") or []))))
     return [m for _, m in hits]

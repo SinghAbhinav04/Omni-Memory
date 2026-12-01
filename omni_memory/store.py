@@ -204,7 +204,21 @@ def atomic_write(path: Path, text: str) -> None:
     # watcher + a request handler) must not share a temp path and race on replace.
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    # Windows: os.replace raises PermissionError while another writer (or a reader
+    # such as an IDE) briefly holds the target open. POSIX never does. Retry with a
+    # short backoff instead of failing the regenerate, and never leave the temp file.
+    for attempt in range(40):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 39:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.005 * (attempt + 1))
 
 
 class Store:
