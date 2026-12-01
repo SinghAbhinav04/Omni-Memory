@@ -105,6 +105,21 @@ def test_a_complete_install_reports_nothing_missing(tmp_path):
     assert cli._wired_events(s) == set(install._hooks_block())
 
 
+def test_doctor_sees_hooks_in_settings_local_json(repo, monkeypatch, capsys):
+    """Claude Code merges settings.json and settings.local.json, and the local file is how
+    hooks get wired without committing them. doctor read only settings.json, so a working
+    local install was reported as "not installed"."""
+    import json
+    (repo / ".claude").mkdir()
+    (repo / ".claude" / "settings.local.json").write_text(
+        json.dumps({"hooks": install._hooks_block()}), encoding="utf-8")
+    monkeypatch.chdir(repo)
+    cli.main(["doctor"])
+    hooks_line = next(l for l in capsys.readouterr().out.splitlines() if "Claude Code hooks" in l)
+    assert "not installed" not in hooks_line
+    assert "settings.local.json" in hooks_line and "MISSING" not in hooks_line
+
+
 def test_foreign_hooks_are_not_counted_as_ours(tmp_path):
     """Someone else's PostToolUse hook must not make our integration look installed."""
     import json

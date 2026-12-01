@@ -1284,12 +1284,19 @@ def cmd_doctor(args):
     # (PostToolUse, PreCompact) absent, and `doctor` calling it wired.
     from . import install
     want = set(install._hooks_block())
-    have = _wired_events(root / ".claude" / "settings.json")
+    # Claude Code merges both project files, and settings.local.json is the one a
+    # developer uses to wire hooks without committing them. Reading only settings.json
+    # reported a working local install as "not installed".
+    shared = _wired_events(root / ".claude" / "settings.json")
+    local = _wired_events(root / ".claude" / "settings.local.json")
+    have = shared | local
+    where = " + ".join(n for n, s in (("settings.json", shared),
+                                       ("settings.local.json", local)) if s)
     plugin = _plugin_hooks_present()
     if have:
         missing = sorted(want - have)
         line(not missing, "Claude Code hooks",
-             f"wired (project settings): {len(have)} event(s)"
+             f"wired ({where}): {len(have)} event(s)"
              + (f" · ⚠ {len(missing)} added by a later version are MISSING: "
                 f"{', '.join(missing)}" if missing else ""),
              "re-run `omni-memory bind claude-code` to reconcile the hook block "
