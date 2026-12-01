@@ -411,7 +411,6 @@ _SHELL = """<!doctype html>
     border-left:1px solid var(--border);overflow:auto;transform:translateX(102%%);
     transition:transform .18s;z-index:9;box-shadow:-2px 0 14px var(--shadow)}
   #insp.open{transform:translateX(0)}
-  #insp .ipanel{padding:16px 18px 40px}
   #insp .ihead{display:flex;justify-content:space-between;align-items:center;
     border-bottom:1px solid var(--border);padding-bottom:9px;margin-bottom:10px;font-size:15px}
   #insp .iclose{cursor:pointer;color:var(--fg-2);font-size:16px}

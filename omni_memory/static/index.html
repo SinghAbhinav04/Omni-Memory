@@ -90,6 +90,24 @@
   /* The map is static unless a flow is stepped, so there is no looping motion to stop;
      this keeps any transition we add later honest under a reduced-motion preference. */
   @media (prefers-reduced-motion:reduce){ #sm *{transition:none!important;animation:none!important} }
+  /* System Map side panel: header pinned, body padded and scrolling INSIDE the sidebar */
+  #insp:has(.ipanel){overflow:hidden}
+  #insp .ipanel{display:flex;flex-direction:column;height:100%;min-height:0;padding:0}
+  #insp .ipanel>.ihead{flex:none;position:relative;display:flex;align-items:flex-start;
+    justify-content:space-between;gap:12px;padding:16px 18px 12px;
+    border-bottom:1px solid var(--border);background:var(--panel)}
+  #insp .ipanel>.ihead b{font-size:15px;line-height:1.35;color:var(--fg);overflow-wrap:anywhere}
+  #insp .ipanel>.ihead .iclose{position:static;flex:none;cursor:pointer;color:var(--fg-2);
+    font-size:16px;line-height:1;border:none;background:none;padding:2px 4px}
+  #insp .ibox{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+    padding:14px 18px 32px;overflow-wrap:anywhere}
+  #insp .ibox p{margin:0 0 10px;line-height:1.55}
+  #insp .ibox .irow{display:flex;align-items:center;margin:0 0 4px}
+  #insp .ibox .sec{margin:18px 0 8px;color:var(--fg-2);font-size:10px;text-transform:uppercase;letter-spacing:.09em}
+  #insp .ibox .smrow{padding:8px 10px;margin:0 0 6px;border:1px solid var(--border);border-radius:8px;
+    background:var(--panel-2);font-size:12px;color:var(--fg-2)}
+  #insp .ibox .smrow:last-child{border-bottom:1px solid var(--border)}
+  #insp .ibox .smrow a,#insp .ibox .smrow .mono{font:11px var(--mono);overflow-wrap:anywhere}
   /* SM-CSS:END */
   .brow{border:1px solid var(--border);border-radius:11px;padding:10px 14px;margin-bottom:8px;
     background:var(--panel);display:flex;justify-content:space-between;gap:12px;box-shadow:0 1px 2px var(--shadow)}
@@ -1541,10 +1559,11 @@ function openSystemPanel(n, m){
     const link = c.permalink ? `<a href="${esc(c.permalink)}" target="_blank" rel="noopener"
         style="color:var(--accent-2);text-decoration:none">${esc(label)} ↗</a>`
       : `<span style="font-family:var(--mono)">${esc(label)}</span>`;
-    return `<div class="smrow">${link}<div class="hint" style="margin-top:2px">${esc(c.proves)}</div></div>`;
+    return `<div class="smrow">${link}<div style="margin-top:3px;color:var(--fg-2);font-size:11.5px;line-height:1.5">${esc(c.proves)}</div></div>`;
   }).join('') || '<div class="hint">No citations — nothing here rests on verifiable evidence yet.</div>';
   insp.innerHTML = `<div class="ipanel">
-    <div class="ihead"><b>${esc(n.label)}</b><span class="iclose">✕</span></div>
+    <div class="ihead"><b>${esc(n.label)}</b><button class="iclose" aria-label="Close">✕</button></div>
+    <div class="ibox">
     <div class="irow" style="gap:8px;flex-wrap:wrap">
       <span class="chip">${esc(n.kind)}</span><span class="chip">${esc(n.zone)}</span>
       <span class="chip" style="border-color:${vc};color:${vc}">${esc(n.verdict)}</span>
@@ -1558,7 +1577,7 @@ function openSystemPanel(n, m){
     ${ins.map(route).join('')||'<div class="hint">nothing recorded entering</div>'}
     ${outs.map(route).join('')||'<div class="hint">nothing recorded leaving</div>'}
     <div class="sec">Evidence</div>${cites}
-  </div>`;
+  </div></div>`;
   insp.querySelector('.iclose').onclick = closeInspector;
 }
 
@@ -1566,14 +1585,15 @@ function openEdgePanel(e){
   insp.classList.add('open');
   const sp = SM_EDGE[e.kind];
   insp.innerHTML = `<div class="ipanel">
-    <div class="ihead"><b>${esc(e.from)} → ${esc(e.to)}</b><span class="iclose">✕</span></div>
-    <div class="irow" style="gap:8px"><span class="chip" style="border-color:${sp.c}">${esc(e.kind)}</span>
+    <div class="ihead"><b>${esc(e.from)} → ${esc(e.to)}</b><button class="iclose" aria-label="Close">✕</button></div>
+    <div class="ibox">
+    <div class="irow" style="gap:8px;flex-wrap:wrap"><span class="chip" style="border-color:${sp.c}">${esc(e.kind)}</span>
       <span class="chip">${esc(e.verb)}</span><span class="chip">confidence: ${esc(e.confidence)}</span></div>
     <p style="color:var(--fg);margin-top:10px">${esc(e.explanation)}</p>
     <div class="sec">Why this boundary exists</div>
     <p class="hint">A dependency only means something once you name what crosses it — this
       route is drawn from resolved call edges in the code graph, not from an import list.</p>
-  </div>`;
+  </div></div>`;
   insp.querySelector('.iclose').onclick = closeInspector;
 }
 
