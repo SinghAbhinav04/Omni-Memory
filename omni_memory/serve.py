@@ -11,6 +11,7 @@ The same data is exposed over MCP for agents (P1, see docs). Endpoints:
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import webbrowser
@@ -407,10 +408,13 @@ def run_ui(port: int = 7777) -> int:
     threading.Thread(target=lambda: _watch(root, stop), daemon=True).start()
     url = f"http://127.0.0.1:{port}/"
     print(f"[+] OmniMemory dashboard → {url}  (Ctrl+C to stop)")
-    try:
-        webbrowser.open(url)
-    except Exception:  # noqa: BLE001
-        pass
+    # A host app that opens the dashboard itself (e.g. Dev House's "Open memory
+    # map") sets this, so the user doesn't get the page twice.
+    if not os.environ.get("OMNI_MEMORY_NO_BROWSER"):
+        try:
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -152,6 +152,7 @@ Most memory tools store text and hope it stays true. The design goal here is tha
 |---|---|
 | **Pull-based** | Memory isn't force-fed into every prompt. It's seeded once at session start; after that the agent pulls on demand. Prefer enforcement? `config inject_mode auto`. |
 | **Ranked, not dumped** | A BM25F ranker (symbol ≫ file > prose field weighting) surfaces the few memories matching your prompt, boosts those anchored **near what you're editing** via the call graph, and lifts what the agent has actually cited before. No embeddings, no key. |
+| **Only what's needed** | A relative relevance floor drops the weak tail (anything under 30% of the best match, unless it is anchored to the files in play), and a request that matches nothing gets only your locked standing rules — never a padding of unrelated "recent" facts. |
 | **Chain-complete** | A decision and the gotcha on the *same symbol* travel together. A ranked slice never hands you half a causal chain. |
 | **Measured savings** | `gain` reports tokens saved vs. re-reading the cited sources — conservatively (see below). |
 
@@ -179,7 +180,8 @@ Most memory tools store text and hope it stays true. The design goal here is tha
 | | |
 |---|---|
 | **System Map** | `systemmap` renders the *implemented* architecture as an isometric city — buildings for runtime roles, routes for control/data/event paths, steppable flows, a `path:line-line` citation behind every claim. Unlike a generated diagram, **each building carries a verdict re-resolved from the blob SHA its memory was captured against**: drifted sources render degraded, deleted ones orphaned, un-remembered modules as visible blind spots. One self-contained HTML file, no network. |
-| **Dashboard** | `ui` — token savings, browsable memory, the knowledge graph, the repo/branch graph, the system map. Auto-refreshes as you work. |
+| **Dashboard** | `ui` — token savings, browsable memory, the memory map and code map, the repo/branch graph, the system map. Auto-refreshes as you work. |
+| **Maps you can read** | The memory and code maps fold the repo into at most 9 areas (directory depth picked automatically) instead of drawing every memory or symbol as a bubble. Click an area: each memory or file is a card listing what it connects to — same symbol, same file, calls, called-by — and clicking a connection jumps to that card, across areas. |
 | **Team memory over git** | `share` writes a committed per-author shard, scoped to the default branch. Each teammate owns a distinct file, so it merges with **zero conflicts**; a `git pull` syncs at session start, attributed and tagged `↗external`. Shards are treated as untrusted input — the trust tier is capped at `stated` on import, so a committed file can't declare itself `verified`. It earns that locally: blob SHAs are content hashes, so a teammate's memory genuinely re-verifies against *your* clone. |
 
 <details>
@@ -253,6 +255,8 @@ omni-memory key <gemini|anthropic|openai>    # store a model key for the AI buil
 | `inject_char_budget` | `1400` | Max characters of the block |
 | `inject_global_items` | `3` | Cross-project memories from `~/.omni-memory` |
 | `chain_complete` | `on` | Pull a decision's co-anchored gotchas with it |
+| `inject_min_relevance` | `0.3` | Drop memories scoring below this fraction of the best match (`0` keeps every hit) |
+| `inject_on_miss` | `protected` | When nothing matches: `protected` = locked rules only · `recent` = a few recent memories · `none` |
 | `auto_import_shared` | `on` | Auto-load a committed `omni-memory.json` on a fresh clone |
 </details>
 

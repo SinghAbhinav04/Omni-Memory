@@ -6,6 +6,7 @@ so capture/inject fire automatically without touching your global config.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import sys
@@ -30,6 +31,26 @@ def _hook_cmd(event: str) -> str:
     you never found out."""
     return (f"PYTHONPATH={shlex.quote(str(PKG_ROOT.parent))} "
             f"{shlex.quote(sys.executable)} -m omni_memory hook {event}")
+
+
+def hook_shell_argv(cmd: str) -> list[str]:
+    """argv that runs a hook command the way the IDE does.
+
+    Hook commands use POSIX `VAR=value cmd` syntax. Claude Code runs them through
+    bash — on Windows that is Git Bash — so probing them with `shell=True` hands
+    them to cmd.exe, which can't parse that and made `doctor` report a healthy
+    collector as dead. Use bash wherever it exists; fall back to the system shell."""
+    bash = shutil.which("bash")
+    if os.name == "nt":
+        # System32's bash.exe is the WSL launcher, not Git Bash: it would
+        # run the hook in a Linux VM that can't see this interpreter.
+        git = shutil.which("git")
+        cands = [Path(git).resolve().parent.parent / "bin" / "bash.exe"] if git else []
+        cands += [Path(bash)] if bash and "system32" not in bash.lower() else []
+        bash = next((str(c) for c in cands if c.is_file()), None)
+    if bash:
+        return [bash, "-c", cmd]
+    return ["/bin/sh", "-c", cmd] if os.name != "nt" else ["cmd", "/c", cmd]
 
 
 def _hooks_block() -> dict:

@@ -625,8 +625,10 @@ def _extract_treesitter(rel: str, src: str, lang: str) -> dict:
         for c in body.children:
             if c.type == "comment":
                 return _first_line(text(c).strip("# \t/*"))
-            if c.type in ("expression_statement", "string"):
-                s = c if c.type == "string" else next(
+            if c.type in ("expression_statement", "string", "docstring"):
+                # language-pack >=1.x names it `docstring` (children: string_start /
+                # string_content / string_end) — same shape as `string`.
+                s = c if c.type in ("string", "docstring") else next(
                     (d for d in _descendants(c) if d.type == "string"), None)
                 if s is None:
                     break

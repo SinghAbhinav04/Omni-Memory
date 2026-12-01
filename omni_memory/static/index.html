@@ -90,6 +90,24 @@
   /* The map is static unless a flow is stepped, so there is no looping motion to stop;
      this keeps any transition we add later honest under a reduced-motion preference. */
   @media (prefers-reduced-motion:reduce){ #sm *{transition:none!important;animation:none!important} }
+  /* System Map side panel: header pinned, body padded and scrolling INSIDE the sidebar */
+  #insp:has(.ipanel){overflow:hidden}
+  #insp .ipanel{display:flex;flex-direction:column;height:100%;min-height:0;padding:0}
+  #insp .ipanel>.ihead{flex:none;position:relative;display:flex;align-items:flex-start;
+    justify-content:space-between;gap:12px;padding:16px 18px 12px;
+    border-bottom:1px solid var(--border);background:var(--panel)}
+  #insp .ipanel>.ihead b{font-size:15px;line-height:1.35;color:var(--fg);overflow-wrap:anywhere}
+  #insp .ipanel>.ihead .iclose{position:static;flex:none;cursor:pointer;color:var(--fg-2);
+    font-size:16px;line-height:1;border:none;background:none;padding:2px 4px}
+  #insp .ibox{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+    padding:14px 18px 32px;overflow-wrap:anywhere}
+  #insp .ibox p{margin:0 0 10px;line-height:1.55}
+  #insp .ibox .irow{display:flex;align-items:center;margin:0 0 4px}
+  #insp .ibox .sec{margin:18px 0 8px;color:var(--fg-2);font-size:10px;text-transform:uppercase;letter-spacing:.09em}
+  #insp .ibox .smrow{padding:8px 10px;margin:0 0 6px;border:1px solid var(--border);border-radius:8px;
+    background:var(--panel-2);font-size:12px;color:var(--fg-2)}
+  #insp .ibox .smrow:last-child{border-bottom:1px solid var(--border)}
+  #insp .ibox .smrow a,#insp .ibox .smrow .mono{font:11px var(--mono);overflow-wrap:anywhere}
   /* SM-CSS:END */
   .brow{border:1px solid var(--border);border-radius:11px;padding:10px 14px;margin-bottom:8px;
     background:var(--panel);display:flex;justify-content:space-between;gap:12px;box-shadow:0 1px 2px var(--shadow)}
@@ -196,6 +214,49 @@
   .stale-banner{background:color-mix(in srgb,#ca8a04 14%,var(--panel));border:1px solid color-mix(in srgb,#ca8a04 34%,var(--panel));
     color:color-mix(in srgb,#ca8a04 72%,var(--fg));border-radius:8px;
     padding:10px 12px;margin-bottom:14px;font-size:12px;line-height:1.5}
+  /* ── constellation + cards (Memory Graph / Code Graph) ── */
+  .cv{display:grid;grid-template-columns:minmax(320px,42%) minmax(0,1fr);grid-template-rows:minmax(0,1fr);
+    height:calc(100vh - 54px);margin:-20px -24px}
+  .cv-map{position:relative;border-right:1px solid var(--border);min-height:0;background:var(--bg)}
+  .cv-map svg{height:100%}
+  .cv text.cn{font:700 17px var(--ui)} .cv text.cs{font:500 9.5px var(--ui);letter-spacing:.06em;text-transform:uppercase}
+  .cv text.cl{font:600 12.5px var(--ui)}
+  .cv-legend{position:absolute;left:14px;bottom:12px;right:14px;display:flex;flex-wrap:wrap;gap:6px 12px;
+    font-size:11px;color:var(--fg-2)}
+  .cv-legend span{display:inline-flex;align-items:center;gap:5px}
+  .cv-legend i{width:9px;height:9px;border-radius:50%;display:inline-block}
+  .cv-legend .lg-note{color:var(--fg-3)}
+  .cv-side{overflow:auto;min-height:0;padding:0 22px 40px}
+  .cv-head{position:sticky;top:0;z-index:2;background:var(--bg);padding:16px 0 4px;border-bottom:1px solid var(--border);margin-bottom:12px}
+  .cv-title{font-size:18px;font-weight:650;color:var(--fg);display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .cv-title span{font:11px var(--mono);color:var(--fg-3);font-weight:400}
+  .cv-sub{color:var(--fg-2);font-size:12px;margin:2px 0 8px}
+  .cv-areas{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 10px}
+  .cv-filter{margin:0 0 10px!important;max-width:none!important}
+  .lbl{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--fg-3);margin-right:2px}
+  .cx{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--border-2);
+    background:var(--panel-2);font-size:11.5px;color:var(--fg);cursor:pointer;max-width:100%;line-height:1.5}
+  .cx:hover{border-color:var(--accent);color:var(--accent-2)}
+  .cx i{width:7px;height:7px;border-radius:50%;flex:none}
+  .cx small{color:var(--fg-3);font-size:10px;white-space:nowrap}
+  .cx b{font-weight:600}
+  .cvcard{border:1px solid var(--border);border-radius:11px;padding:12px 14px;margin-bottom:10px;background:var(--panel);
+    box-shadow:0 1px 2px var(--shadow);transition:box-shadow .25s,border-color .25s}
+  .cvcard:hover{border-color:var(--border-2)}
+  .cvcard.flash{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 32%,transparent)}
+  .cvc-h{display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap}
+  .cvc-id{margin-left:auto;font:10.5px var(--mono);color:var(--fg-3);cursor:pointer}
+  .cvc-file{font:600 12.5px var(--mono);color:var(--fg);word-break:break-all}
+  .cvc-file a{color:inherit;text-decoration:none}
+  .cvc-t{color:var(--fg);cursor:pointer}
+  .cvc-f{margin-top:6px}
+  .cvc-syms{display:flex;flex-wrap:wrap;gap:5px}
+  .cvc-x{margin-top:9px;padding-top:8px;border-top:1px dashed var(--border);display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .ev{font-size:10.5px;color:var(--fg-3)} .ev.ok{color:#6e7f2e} .ev.bad{color:#c1522f}
+  .more{color:var(--fg-3);font-size:10.5px}
+  .memlink{color:var(--accent-2);cursor:pointer;text-decoration:underline}
+  @media (max-width:900px){ .cv{grid-template-columns:1fr;grid-template-rows:auto;height:auto;margin:-20px -16px}
+    .cv-map{height:52vh;border-right:none;border-bottom:1px solid var(--border)} .cv-side{padding:0 16px 40px} }
 </style></head>
 <body>
 <div id="app">
@@ -638,85 +699,6 @@ function renderDuplicates(groups){
   });
 }
 
-async function renderGraph(){
-  // d3 is vendored, so "missing" now means a broken install, not a blocked CDN.
-  if(!window.d3){ view.innerHTML='<span class="hint">graph needs d3, which ships with OmniMemory but '+
-    'failed to load from <code>/vendor/d3.min.js</code> — try reinstalling the package.</span>'; return; }
-  let g; try{ g = await api('/api/graph'); }
-  catch(e){ view.innerHTML='<span class="hint">graph API failed: '+esc(e.message)+'</span>'; return; }
-
-  const ids = new Set(g.nodes.map(n=>n.id));
-  const nodes = g.nodes.map(d=>({...d}));
-  // Drop links whose endpoints aren't in the node set — d3.forceLink THROWS on
-  // a missing id and aborts the whole render (that was the "blank graph" bug).
-  const links = g.edges.filter(e=>ids.has(e.from)&&ids.has(e.to))
-                       .map(e=>({source:e.from,target:e.to,rel:e.rel}));
-  hdr.textContent = nodes.length + ' nodes · ' + links.length + ' links · scroll to zoom, drag nodes, hover to focus';
-  if(!nodes.length){ view.innerHTML='<span class="hint">graph is empty — run <code>omni-memory build</code> or <code>omni-memory check --graph</code>.</span>'; return; }
-  view.innerHTML = '<svg id="g"></svg>';
-
-  const svg = d3.select('#g'), gg = svg.append('g');
-  const W = svg.node().clientWidth || window.innerWidth, H = svg.node().clientHeight || window.innerHeight;
-  svg.call(d3.zoom().scaleExtent([.08,4]).on('zoom',e=>gg.attr('transform',e.transform)));
-  const col = {branch:isDark()?'#e8bd57':'#8a5412', memory:'#9c7b3f', file:'#b59a6a'};
-
-  // node size by connectivity so hubs read as hubs
-  const deg = {}; links.forEach(l=>{deg[l.source]=(deg[l.source]||0)+1; deg[l.target]=(deg[l.target]||0)+1;});
-  const rOf = d => d.kind==='branch' ? 12 : d.kind==='file' ? 5 : 6+Math.min(7,(deg[d.id]||0));
-  const short = s => { s=''+s; return s.length>28 ? s.slice(0,27)+'…' : s; };
-
-  // SPACIOUS layout: strong repulsion + long links + a big collision bubble so
-  // interconnected nodes get real breathing room instead of clumping.
-  const sim = d3.forceSimulation(nodes)
-    .force('link', d3.forceLink(links).id(d=>d.id)
-                     .distance(l=>l.rel==='remembers'?90:150).strength(.2))
-    .force('charge', d3.forceManyBody().strength(-900).distanceMax(1200))
-    .force('collide', d3.forceCollide().radius(d=>rOf(d)+62).iterations(2))
-    .force('x', d3.forceX(W/2).strength(.03))
-    .force('y', d3.forceY(H/2).strength(.03));
-
-  const link = gg.append('g').attr('stroke',TC().link).attr('stroke-width',.9)
-    .selectAll('line').data(links).join('line');
-  const node = gg.append('g').selectAll('g').data(nodes).join('g').style('cursor','pointer')
-    .call(d3.drag().on('start',(e,d)=>{if(!e.active)sim.alphaTarget(.3).restart();d.fx=d.x;d.fy=d.y;})
-      .on('drag',(e,d)=>{d.fx=e.x;d.fy=e.y;}).on('end',(e,d)=>{if(!e.active)sim.alphaTarget(0);d.fx=null;d.fy=null;}));
-  node.append('circle').attr('r',rOf).attr('fill',d=>col[d.kind]||'#889')
-    .attr('stroke',TC().stroke).attr('stroke-width',1.5);
-  node.append('title').text(d=>d.label);                 // full text on hover
-  node.append('text').attr('x',d=>rOf(d)+5).attr('y',3).text(d=>short(d.label))
-    .attr('fill',d=>d.kind==='branch'?(isDark()?'#dcdce0':'#1b2330'):TC().text).style('pointer-events','none');
-
-  // hover: spotlight a node + its direct neighbours, fade the rest
-  const adj = {}; links.forEach(l=>{const a=l.source.id||l.source,b=l.target.id||l.target;
-    (adj[a]=adj[a]||new Set()).add(b); (adj[b]=adj[b]||new Set()).add(a);});
-  node.on('mouseenter',(e,d)=>{ const keep=new Set(adj[d.id]||[]); keep.add(d.id);
-      node.style('opacity',n=>keep.has(n.id)?1:.12);
-      link.style('stroke-opacity',l=>(l.source.id===d.id||l.target.id===d.id)?.95:.04); })
-    .on('mouseleave',()=>{ node.style('opacity',1); link.style('stroke-opacity',1); });
-  // click a memory node → open the editable inspector
-  let memIndex=null;
-  node.on('click', async (e,d)=>{
-    if(!(d.id&&d.id.startsWith('mem:'))) return;
-    if(!memIndex){ memIndex={}; (await api('/api/memories')).forEach(m=>memIndex[m.id]=m); }
-    const m = memIndex[d.id.slice(4)]; if(m) openMemoryInspector(m);
-  });
-
-  sim.on('tick',()=>{ link.attr('x1',d=>d.source.x).attr('y1',d=>d.source.y)
-      .attr('x2',d=>d.target.x).attr('y2',d=>d.target.y);
-    node.attr('transform',d=>`translate(${d.x},${d.y})`); });
-
-  // once it settles, zoom-to-fit so the (now spread-out) graph is fully visible
-  sim.on('end',()=>{
-    const xs=nodes.map(n=>n.x), ys=nodes.map(n=>n.y);
-    const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
-    const gw=(x1-x0)||1, gh=(y1-y0)||1, pad=240;   // room for labels extending right
-    const k=Math.min(3,Math.max(.1,Math.min((W-pad)/gw,(H-pad)/gh)));
-    const tx=W/2-k*(x0+x1)/2, ty=H/2-k*(y0+y1)/2;
-    svg.transition().duration(500).call(d3.zoom().on('zoom',ev=>gg.attr('transform',ev.transform)).transform,
-      d3.zoomIdentity.translate(tx,ty).scale(k));
-  });
-}
-
 async function renderBranches(){
   let d = await api('/api/branches');
   let branches = d.branches || [];
@@ -777,63 +759,316 @@ async function renderBranches(){
 
 // ── Code Graph: functions/classes as nodes, click → dossier inspector ──
 const CODE_COL = {class:'#a86a3c', function:'#96852f', method:'#b07a2e', file:'#a3927a'};
+// ══════════════ Constellation + cards: a FEW area bubbles, then the wiring as cards ══════
+// The old graphs drew every memory / symbol as its own bubble — 800+ on a mid-sized
+// repo — which reads as noise, not structure. Here the repo is folded into at most
+// MAX_AREAS areas (the directory depth is picked so the split is meaningful), the map
+// shows only those, and the interconnections live in cards you can actually read.
+const KIND_HEX = {decision:'#c9902e', gotcha:'#c1522f', flow:'#b8791f', fact:'#9c7b3f',
+  endpoint:'#8a7d2b', todo:'#cc9a1f', user:'#c1522f', feedback:'#b5622e', concept:'#a3864f',
+  component:'#8f7a4a', event:'#b0702a', db:'#7d6a3a', assumption:'#a89a7a',
+  function:'#96852f', method:'#b07a2e', class:'#a86a3c'};
+const kindHex = k => KIND_HEX[k] || '#9a865a';
+const MAX_AREAS = 9;
+let cvSel = {graph:null, code:null};          // remembered selection per tab (survives theme toggle)
+
+function areaOf(path, depth){
+  const p = (''+path).replace(/\\/g,'/'), parts = p.split('/');
+  if(parts.length===1) return /\.(md|mdx|txt|rst)$/i.test(p) ? 'docs' : '(root)';
+  return parts.slice(0, Math.min(depth, parts.length-1)).join('/');
+}
+// Pick the directory depth whose split lands nearest ~7 areas without one area
+// swallowing most of the repo, keep the biggest, fold the long tail into "other".
+function areaMapper(paths){
+  if(!paths.length) return ()=>'general';
+  let best=null;
+  for(let d=1; d<=4; d++){
+    const c={}; paths.forEach(p=>{const a=areaOf(p,d); c[a]=(c[a]||0)+1;});
+    const n=Object.keys(c).length, top=Math.max(...Object.values(c))/paths.length;
+    const score=Math.abs(Math.min(n,16)-7) + (top>.5?5:0) + d*.1;
+    if(!best||score<best.score) best={d,score,c};
+  }
+  const ranked=Object.entries(best.c).sort((a,b)=>b[1]-a[1]).map(e=>e[0]);
+  const keep=new Set(ranked.length>MAX_AREAS ? ranked.slice(0,MAX_AREAS-1) : ranked);
+  return p => { const a=areaOf(p,best.d); return keep.has(a)?a:'other'; };
+}
+const areaName = a => a==='(root)'||a==='docs'||a==='other'||a==='general'||a==='unanchored' ? a : a.split('/').pop();
+const clip = (s,n) => { s=''+s; return s.length>n ? s.slice(0,n-1)+'…' : s; };
+
+// areas: [{id, count, kinds:{k:n}, warn}], links: [{a,b,w}] → static, fitted SVG.
+function drawConstellation(svgEl, areas, links, onPick){
+  const svg=d3.select(svgEl); svg.selectAll('*').remove();
+  const W=svgEl.clientWidth||600, H=svgEl.clientHeight||480;
+  const max=Math.max(1,...areas.map(a=>a.count));
+  const rOf=a=>24+40*Math.sqrt(a.count/max);
+  const nodes=areas.map(a=>({...a}));
+  const ls=links.map(l=>({source:l.a,target:l.b,w:l.w}));
+  const maxW=Math.max(1,...ls.map(l=>l.w));
+  // settle the (tiny) layout off-screen, then draw once: no jiggling physics
+  const sim=d3.forceSimulation(nodes)
+    .force('link',d3.forceLink(ls).id(d=>d.id).distance(l=>rOf(l.source)+rOf(l.target)+70)
+                                   .strength(l=>.12+.5*l.w/maxW))
+    .force('charge',d3.forceManyBody().strength(-650))
+    .force('collide',d3.forceCollide(d=>rOf(d)+30))
+    .force('x',d3.forceX(W/2).strength(.07)).force('y',d3.forceY(H/2).strength(.09)).stop();
+  for(let i=0;i<320;i++) sim.tick();
+  const x0=Math.min(...nodes.map(n=>n.x-rOf(n)-10)), x1=Math.max(...nodes.map(n=>n.x+rOf(n)+10));
+  const y0=Math.min(...nodes.map(n=>n.y-rOf(n))), y1=Math.max(...nodes.map(n=>n.y+rOf(n)+30));
+  const k=Math.min(1.5,(W-32)/((x1-x0)||1),(H-32)/((y1-y0)||1));
+  const g=svg.append('g').attr('transform',`translate(${W/2-k*(x0+x1)/2},${H/2-k*(y0+y1)/2}) scale(${k})`);
+
+  const link=g.append('g').selectAll('line').data(ls).join('line')
+    .attr('x1',d=>d.source.x).attr('y1',d=>d.source.y).attr('x2',d=>d.target.x).attr('y2',d=>d.target.y)
+    .attr('stroke-width',d=>1.2+4*d.w/maxW).attr('stroke-linecap','round')
+    .style('stroke','var(--link-strong)').style('opacity',.55);
+  link.append('title').text(d=>`${d.source.id} ↔ ${d.target.id}: ${d.w} connection${d.w===1?'':'s'}`);
+
+  const node=g.append('g').selectAll('g').data(nodes).join('g')
+    .attr('transform',d=>`translate(${d.x},${d.y})`).style('cursor','pointer')
+    .attr('tabindex',0).attr('role','button').attr('aria-label',d=>`${d.id}: ${d.count}`);
+  node.append('circle').attr('class','halo').attr('r',d=>rOf(d)+7)
+    .style('fill','none').style('stroke','var(--accent)').style('stroke-width',2.5).style('opacity',0);
+  node.append('circle').attr('r',d=>rOf(d)).style('fill','var(--panel)')
+    .style('stroke','var(--border-2)').style('stroke-width',1);
+  // composition ring: what KIND of knowledge lives in this area
+  const pie=d3.pie().sort(null).value(d=>d[1]);
+  node.each(function(d){
+    const arc=d3.arc().innerRadius(rOf(d)-6).outerRadius(rOf(d)).padAngle(.03);
+    d3.select(this).append('g').selectAll('path').data(pie(Object.entries(d.kinds||{})))
+      .join('path').attr('d',arc).attr('fill',s=>kindHex(s.data[0]))
+      .append('title').text(s=>`${s.data[1]} ${s.data[0]}`);
+  });
+  node.append('text').attr('class','cn').attr('text-anchor','middle').attr('dy','.05em')
+    .text(d=>d.count).style('fill','var(--fg)');
+  node.append('text').attr('class','cs').attr('text-anchor','middle').attr('dy','1.45em')
+    .text(d=>d.unit||'').style('fill','var(--fg-3)');
+  node.append('text').attr('class','cl').attr('text-anchor','middle').attr('y',d=>rOf(d)+18)
+    .text(d=>clip(areaName(d.id),22)).style('fill','var(--fg-2)');
+  node.filter(d=>d.warn>0).append('circle').attr('cx',d=>rOf(d)*.72).attr('cy',d=>-rOf(d)*.72).attr('r',6)
+    .attr('fill','#c1522f').append('title').text(d=>`${d.warn} stale / drifted`);
+  node.append('title').text(d=>`${d.id} — ${d.count} ${d.unit||''}`);
+
+  node.on('click',(e,d)=>onPick(d.id))
+      .on('keydown',(e,d)=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); onPick(d.id); } });
+  const api={
+    select(id){
+      node.select('.halo').style('opacity',d=>d.id===id?1:0);
+      link.style('opacity',l=>(l.source.id===id||l.target.id===id)?.95:.18)
+          .style('stroke',l=>(l.source.id===id||l.target.id===id)?'var(--accent)':'var(--link-strong)');
+    },
+    hint(ids){   // hovering a card lights the areas its connections live in
+      if(!ids){ node.style('opacity',1); return; }
+      node.style('opacity',d=>ids.has(d.id)?1:.35);
+    }};
+  node.on('mouseenter',(e,d)=>link.style('opacity',l=>(l.source.id===d.id||l.target.id===d.id)?.95:.12))
+      .on('mouseleave',()=>api.select(api._sel));
+  const sel=api.select; api.select=id=>{api._sel=id; sel(id);};
+  return api;
+}
+
+// Shell shared by both tabs: map on the left, cards on the right.
+function cvShell(legend){
+  view.innerHTML = `<div class="cv"><div class="cv-map"><svg id="cvmap"></svg>
+      <div class="cv-legend">${legend}</div></div>
+    <div class="cv-side" id="cvside"></div></div>`;
+  return {svg:document.getElementById('cvmap'), side:document.getElementById('cvside')};
+}
+function kindLegend(kinds){
+  return kinds.map(k=>`<span><i style="background:${kindHex(k)}"></i>${esc(k)}</span>`).join('');
+}
+function flashCard(el){
+  if(!el) return; el.scrollIntoView({behavior:'smooth',block:'center'});
+  el.classList.add('flash'); setTimeout(()=>el.classList.remove('flash'),1400);
+}
+
+// ── Memory Graph: areas of the codebase the memory is about ──
+async function renderGraph(){
+  if(!window.d3){ view.innerHTML='<span class="hint">graph needs d3, which ships with OmniMemory but '+
+    'failed to load from <code>/vendor/d3.min.js</code> — try reinstalling the package.</span>'; return; }
+  let mems; try{ mems = await api('/api/memories'); }
+  catch(e){ view.innerHTML='<span class="hint">memory API failed: '+esc(e.message)+'</span>'; return; }
+  if(!mems.length){ hdr.textContent='no memories yet';
+    view.innerHTML='<span class="hint">no memory yet — run <code>omni-memory build</code>, or work a session with the layer bound.</span>'; return; }
+  let cg=null; try{ cg = await api('/api/codegraph'); }catch(_){ }
+
+  const area = areaMapper(mems.filter(m=>(m.files||[]).length).map(m=>m.files[0]));
+  const home = m => (m.files||[]).length ? area(m.files[0]) : 'unanchored';
+  const byId={}, byArea={}, byFile={}, bySym={};
+  mems.forEach(m=>{ byId[m.id]=m; (byArea[home(m)]=byArea[home(m)]||[]).push(m);
+    (m.files||[]).forEach(f=>(byFile[f]=byFile[f]||[]).push(m));
+    (m.symbols||[]).forEach(s=>(bySym[s]=bySym[s]||[]).push(m)); });
+  // file → file call counts, from the code graph (who actually calls whom)
+  const out={}, inn={};
+  if(cg){ const fileOf={}; cg.nodes.forEach(n=>fileOf[n.id]=n.file);
+    cg.edges.forEach(e=>{ if(e.rel!=='calls') return; const a=fileOf[e.src], b=fileOf[e.dst];
+      if(!a||!b||a===b) return; (out[a]=out[a]||new Set()).add(b); (inn[b]=inn[b]||new Set()).add(a); }); }
+  const RANK={'same symbol':3,'same file':2,'calls':1,'called by':1};
+  // A file most memories cite (ARCHITECTURE.md, a README) connects everything to
+  // everything, which is the same as connecting nothing. Only SPECIFIC files link.
+  const hubCap=Math.max(6, Math.round(mems.length*.08));
+  const specific=f=>(byFile[f]||[]).length<=hubCap;
+  const conns={};
+  function connections(m){
+    if(conns[m.id]) return conns[m.id];
+    const got=new Map();
+    const add=(o,why)=>{ if(o.id===m.id) return;
+      const c=got.get(o.id)||{m:o,why:why,r:0}; if(RANK[why]>c.r){c.why=why;c.r=RANK[why];} got.set(o.id,c); };
+    (m.symbols||[]).forEach(s=>(bySym[s]||[]).forEach(o=>add(o,'same symbol')));
+    (m.files||[]).forEach(f=>{ if(specific(f)) (byFile[f]||[]).forEach(o=>add(o,'same file'));
+      (out[f]||[]).forEach(g=>{ if(specific(g)) (byFile[g]||[]).forEach(o=>add(o,'calls')); });
+      (inn[f]||[]).forEach(g=>{ if(specific(g)) (byFile[g]||[]).forEach(o=>add(o,'called by')); }); });
+    // Direct links (same symbol / same file) always show; code-path links are many
+    // and weaker, so keep only the few that point at the most specific files.
+    const all=[...got.values()], direct=all.filter(c=>c.r>1);
+    const viaCode=all.filter(c=>c.r===1)
+      .sort((a,b)=>(byFile[(a.m.files||[])[0]]||[]).length-(byFile[(b.m.files||[])[0]]||[]).length).slice(0,4);
+    return conns[m.id]=direct.sort((a,b)=>b.r-a.r).concat(viaCode);
+  }
+  // area ↔ area weight = distinct FILE pairs that tie them (a call between two
+  // remembered files, or one memory citing both) — not memory pairs, which grow
+  // quadratically and made every area look tied to every other.
+  const pairs=new Set(), lw={};
+  const tie=(f,g)=>{ const a=area(f), b=area(g); if(a===b||!specific(f)||!specific(g)) return;
+    const k=f<g?f+'\n'+g:g+'\n'+f; if(pairs.has(k)) return; pairs.add(k);
+    const ak=a<b?a+'\n'+b:b+'\n'+a; lw[ak]=(lw[ak]||0)+1; };
+  Object.keys(byFile).forEach(f=>(out[f]||[]).forEach(g=>{ if(byFile[g]) tie(f,g); }));
+  mems.forEach(m=>{ const fs=m.files||[]; for(let i=0;i<fs.length;i++) for(let j=i+1;j<fs.length;j++) tie(fs[i],fs[j]); });
+  const links=Object.entries(lw).map(([k,w])=>{const [a,b]=k.split('\n'); return {a,b,w};});
+  const areas=Object.entries(byArea).map(([id,list])=>{ const kinds={};
+    list.forEach(m=>kinds[m.kind]=(kinds[m.kind]||0)+1);
+    return {id, count:list.length, unit:list.length===1?'memory':'memories', kinds, warn:list.filter(m=>m.stale).length}; })
+    .sort((a,b)=>b.count-a.count);
+
+  hdr.textContent = `${mems.length} memories in ${areas.length} areas · click an area, then follow the connections on each card`;
+  const usedKinds=[...new Set(mems.map(m=>m.kind))].sort((a,b)=>(KIND_HEX[a]?0:1)-(KIND_HEX[b]?0:1));
+  const {svg, side} = cvShell(kindLegend(usedKinds.slice(0,8)));
+  let cur = byArea[cvSel.graph] ? cvSel.graph : areas[0].id;
+  const map = drawConstellation(svg, areas, links, id=>pick(id));
+
+  const evMark = m => m.evidence==='verified'?'<span title="verified by outcome" class="ev ok">✓ verified</span>'
+    : m.evidence==='inferred'?'<span title="inferred — re-verify" class="ev">~ inferred</span>':'';
+  function card(m){
+    const cs=connections(m), shown=cs.slice(0,6);
+    const chips = shown.map(c=>`<span class="cx" data-goto="${esc(c.m.id)}" title="${esc(c.m.text)}">
+        <i style="background:${kindHex(c.m.kind)}"></i>${esc(clip(c.m.text,46))}
+        <small>${esc(c.why)}${home(c.m)!==home(m)?' · '+esc(areaName(home(c.m))):''}</small></span>`).join('');
+    return `<div class="cvcard" id="card-${esc(m.id)}" data-card="${esc(m.id)}">
+      <div class="cvc-h"><span class="badge k-${esc(m.kind)}">${esc(m.kind)}</span>${evMark(m)}
+        ${m.stale?'<span class="ev bad">⚠ stale</span>':''}${m.protected?'<span class="ev">🔒 locked</span>':''}
+        <span class="cvc-id">[${esc(m.id)}] ✎</span></div>
+      <div class="cvc-t" data-edit="${esc(m.id)}">${esc(m.text)}</div>
+      ${(m.files||[]).length?`<div class="cvc-f">${m.files.map(f=>fileLink(f)?`<span class="chip">${fileLink(f)}</span>`:`<span class="chip">${esc(f)}</span>`).join('')}</div>`:''}
+      <div class="cvc-x"><span class="lbl">${cs.length?'connects to':'no connections yet'}</span>${chips}
+        ${cs.length>shown.length?`<small class="more">+${cs.length-shown.length} more</small>`:''}</div>
+    </div>`;
+  }
+  function pick(id, focus){
+    cur=id; cvSel.graph=id; map.select(id);
+    const list=(byArea[id]||[]).slice().sort((a,b)=>connections(b).length-connections(a).length);
+    const nb=links.filter(l=>l.a===id||l.b===id).map(l=>({id:l.a===id?l.b:l.a,w:l.w})).sort((a,b)=>b.w-a.w);
+    side.innerHTML = `<div class="cv-head">
+        <div class="cv-title">${esc(areaName(id))}<span>${esc(id)}</span></div>
+        <div class="cv-sub">${list.length} memor${list.length===1?'y':'ies'}${list.filter(m=>m.stale).length?` · ${list.filter(m=>m.stale).length} stale`:''}</div>
+        ${nb.length?`<div class="cv-areas"><span class="lbl">linked areas</span>${nb.map(n=>`<span class="cx" data-area="${esc(n.id)}"><b>${esc(areaName(n.id))}</b><small>${n.w}</small></span>`).join('')}</div>`:''}
+        <input class="search cv-filter" placeholder="filter these ${list.length} memories…">
+      </div><div class="cv-cards">${list.map(card).join('')}</div>`;
+    const cards=side.querySelector('.cv-cards');
+    side.querySelector('.cv-filter').oninput=e=>{ const f=e.target.value.toLowerCase();
+      cards.querySelectorAll('.cvcard').forEach(el=>{ const m=byId[el.dataset.card];
+        el.style.display=!f||(m.text+' '+(m.files||[]).join(' ')).toLowerCase().includes(f)?'':'none'; }); };
+    side.querySelectorAll('[data-area]').forEach(el=>el.onclick=()=>pick(el.dataset.area));
+    side.querySelectorAll('[data-edit]').forEach(el=>el.onclick=()=>openMemoryInspector(byId[el.dataset.edit]));
+    side.querySelectorAll('.cvc-id').forEach(el=>el.onclick=()=>openMemoryInspector(byId[el.closest('[data-card]').dataset.card]));
+    side.querySelectorAll('[data-goto]').forEach(el=>el.onclick=()=>{ const m=byId[el.dataset.goto]; if(!m) return;
+      if(home(m)!==cur) pick(home(m), m.id); else flashCard(document.getElementById('card-'+m.id)); });
+    side.querySelectorAll('[data-card]').forEach(el=>{
+      el.onmouseenter=()=>{ const s=new Set(connections(byId[el.dataset.card]).map(c=>home(c.m))); s.add(cur); map.hint(s); };
+      el.onmouseleave=()=>map.hint(null); });
+    side.scrollTop=0;
+    if(focus) setTimeout(()=>flashCard(document.getElementById('card-'+focus)),60);
+  }
+  pick(cur);
+}
+
+// ── Code Graph: modules, the calls between them, and each file as a card ──
 async function renderCode(){
   if(!window.d3){ view.innerHTML='<span class="hint">code graph needs d3 (offline/blocked CDN).</span>'; return; }
   let g; try{ g = await api('/api/codegraph'); }
   catch(e){ view.innerHTML='<span class="hint">code graph API failed: '+esc(e.message)+'</span>'; return; }
-  const syms = g.nodes.filter(n=>n.kind!=='file');           // symbols carry the signal
-  hdr.textContent = syms.length+' symbols · '+g.edges.length+' edges · click a node for its dossier';
-  if(!syms.length){ view.innerHTML='<span class="hint">no code graph yet.<br>• Build it: <code>omni-memory build</code> (or <code>omni-memory check --graph</code>).<br>• For <b>non-Python</b> repos (JS/TS/Go/…) the deep graph needs tree-sitter — check <code>omni-memory doctor</code>; if it says “tree-sitter: absent”, install on Python ≥3.10: <code>pip install -U omni-memory-agent</code>.</span>'; return; }
-  view.innerHTML = '<svg id="cg"></svg>';
-  const ids = new Set(g.nodes.map(n=>n.id));
-  const nodes = g.nodes.map(d=>({...d}));
-  const links = g.edges.filter(e=>ids.has(e.src)&&ids.has(e.dst))
-                       .map(e=>({source:e.src,target:e.dst,rel:e.rel}));
-  const svg = d3.select('#cg'), gg = svg.append('g');
-  const W = svg.node().clientWidth||window.innerWidth, H = svg.node().clientHeight||window.innerHeight;
-  svg.call(d3.zoom().scaleExtent([.08,4]).on('zoom',e=>gg.attr('transform',e.transform)));
-  const deg={}; links.forEach(l=>{deg[l.source]=(deg[l.source]||0)+1;deg[l.target]=(deg[l.target]||0)+1;});
-  const rOf = d => d.kind==='file'?4 : d.kind==='class'?9 : 5+Math.min(8,(deg[d.id]||0));
-  const short = s => {s=(''+s).split('::').pop(); return s.length>24?s.slice(0,23)+'…':s;};
-  const sim = d3.forceSimulation(nodes)
-    .force('link', d3.forceLink(links).id(d=>d.id).distance(l=>l.rel==='contains'?42:120).strength(.3))
-    .force('charge', d3.forceManyBody().strength(-560).distanceMax(1000))
-    .force('collide', d3.forceCollide().radius(d=>rOf(d)+38).iterations(2))
-    .force('x', d3.forceX(W/2).strength(.04)).force('y', d3.forceY(H/2).strength(.04));
-  const linkStroke = {contains:TC().link, calls:TC().linkStrong, inherits:isDark()?'#6a4a2a':'#c99a5e'};
-  const link = gg.append('g').selectAll('line').data(links).join('line')
-    .attr('stroke',d=>linkStroke[d.rel]||TC().link).attr('stroke-width',d=>d.rel==='calls'?1.3:.9)
-    .attr('stroke-dasharray',d=>d.rel==='inherits'?'3 3':null);
-  const node = gg.append('g').selectAll('g').data(nodes).join('g').style('cursor','pointer')
-    .call(d3.drag().on('start',(e,d)=>{if(!e.active)sim.alphaTarget(.3).restart();d.fx=d.x;d.fy=d.y;})
-      .on('drag',(e,d)=>{d.fx=e.x;d.fy=e.y;}).on('end',(e,d)=>{if(!e.active)sim.alphaTarget(0);d.fx=null;d.fy=null;}));
-  node.append('circle').attr('r',rOf).attr('fill',d=>CODE_COL[d.kind]||'#889')
-    .attr('stroke',TC().stroke).attr('stroke-width',1.5);
-  node.append('title').text(d=>(d.signature?d.name+d.signature:d.name)+'  ·  '+d.file);
-  node.append('text').attr('x',d=>rOf(d)+5).attr('y',3).text(d=>short(d.name))
-    .attr('fill',TC().text).style('pointer-events','none');
-  // hover: spotlight a node + everything it connects to (calls/callers/contains),
-  // fade the rest — same affordance as the Memory Graph, so you can read the
-  // wiring at a glance. Colour edges by relation so calls vs inheritance read.
-  const adj={}; links.forEach(l=>{const a=l.source.id||l.source,b=l.target.id||l.target;
-    (adj[a]=adj[a]||new Set()).add(b); (adj[b]=adj[b]||new Set()).add(a);});
-  let selected=null;
-  node.on('mouseenter',(e,d)=>{ const keep=new Set(adj[d.id]||[]); keep.add(d.id);
-      node.style('opacity',n=>keep.has(n.id)?1:.10);
-      link.style('stroke-opacity',l=>((l.source.id||l.source)===d.id||(l.target.id||l.target)===d.id)?.95:.05)
-          .attr('stroke-width',l=>((l.source.id||l.source)===d.id||(l.target.id||l.target)===d.id)?2:(l.rel==='calls'?1.3:.9)); })
-    .on('mouseleave',()=>{ node.style('opacity',1);
-      link.style('stroke-opacity',1).attr('stroke-width',l=>l.rel==='calls'?1.3:.9); });
-  node.on('click',(e,d)=>{ selected=d.id; openInspector(d.id);
-    node.select('circle').attr('stroke',n=>n.id===d.id?TC().sel:TC().stroke).attr('stroke-width',n=>n.id===d.id?2.5:1.5); });
-  sim.on('tick',()=>{ link.attr('x1',d=>d.source.x).attr('y1',d=>d.source.y)
-      .attr('x2',d=>d.target.x).attr('y2',d=>d.target.y);
-    node.attr('transform',d=>`translate(${d.x},${d.y})`); });
-  sim.on('end',()=>{ const xs=nodes.map(n=>n.x),ys=nodes.map(n=>n.y);
-    const x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
-    const gw=(x1-x0)||1,gh=(y1-y0)||1,pad=260, k=Math.min(3,Math.max(.1,Math.min((W-pad)/gw,(H-pad)/gh)));
-    svg.transition().duration(500).call(d3.zoom().on('zoom',ev=>gg.attr('transform',ev.transform)).transform,
-      d3.zoomIdentity.translate(W/2-k*(x0+x1)/2,H/2-k*(y0+y1)/2).scale(k)); });
+  const syms = g.nodes.filter(n=>n.kind!=='file');
+  if(!syms.length){ hdr.textContent='no code graph yet';
+    view.innerHTML='<span class="hint">no code graph yet.<br>• Build it: <code>omni-memory build</code> (or <code>omni-memory check --graph</code>).<br>• For <b>non-Python</b> repos (JS/TS/Go/…) the deep graph needs tree-sitter — check <code>omni-memory doctor</code>; if it says “tree-sitter: absent”, install on Python ≥3.10: <code>pip install -U omni-memory-agent</code>.</span>'; return; }
+  let mems=[]; try{ mems = await api('/api/memories'); }catch(_){ }
+  const memByFile={}; mems.forEach(m=>(m.files||[]).forEach(f=>(memByFile[f]=memByFile[f]||[]).push(m)));
+
+  const symsByFile={}; syms.forEach(s=>(symsByFile[s.file]=symsByFile[s.file]||[]).push(s));
+  const files=Object.keys(symsByFile);
+  const area=areaMapper(syms.map(s=>s.file));
+  const fileOf={}; g.nodes.forEach(n=>fileOf[n.id]=n.file);
+  const deg={}, out={}, inn={};
+  g.edges.forEach(e=>{ if(e.rel!=='calls') return; deg[e.src]=(deg[e.src]||0)+1; deg[e.dst]=(deg[e.dst]||0)+1;
+    const a=fileOf[e.src], b=fileOf[e.dst]; if(!a||!b||a===b) return;
+    (out[a]=out[a]||{})[b]=(out[a][b]||0)+1; (inn[b]=inn[b]||{})[a]=(inn[b][a]||0)+1; });
+  const byArea={}; files.forEach(f=>(byArea[area(f)]=byArea[area(f)]||[]).push(f));
+  const lw={};
+  Object.entries(out).forEach(([a,tos])=>Object.entries(tos).forEach(([b,n])=>{ const x=area(a), y=area(b); if(x===y) return;
+    const k=x<y?x+'\n'+y:y+'\n'+x; lw[k]=(lw[k]||0)+n; }));
+  const links=Object.entries(lw).map(([k,w])=>{const [a,b]=k.split('\n'); return {a,b,w};});
+  const areas=Object.entries(byArea).map(([id,fs])=>{ const kinds={}; let n=0;
+    fs.forEach(f=>symsByFile[f].forEach(s=>{kinds[s.kind]=(kinds[s.kind]||0)+1; n++;}));
+    return {id, count:n, unit:'symbols', kinds, files:fs.length}; }).sort((a,b)=>b.count-a.count);
+
+  hdr.textContent = `${syms.length} symbols · ${files.length} files · ${areas.length} modules · click a module; each card shows what a file calls and who calls it`;
+  const {svg, side} = cvShell(kindLegend(['function','method','class']) +
+    '<span class="lg-note">line width = calls between modules</span>');
+  let cur = byArea[cvSel.code] ? cvSel.code : areas[0].id;
+  const map = drawConstellation(svg, areas, links, id=>pick(id));
+  const fileChip = (f,n) => `<span class="cx" data-file="${esc(f)}" title="${esc(f)}"><b>${esc(f.split('/').pop())}</b>
+      <small>${n}×${area(f)!==area(cur)?' · '+esc(areaName(area(f))):''}</small></span>`;
+  function card(f){
+    const ss=symsByFile[f].slice().sort((a,b)=>(deg[b.id]||0)-(deg[a.id]||0));
+    const o=Object.entries(out[f]||{}).sort((a,b)=>b[1]-a[1]), i=Object.entries(inn[f]||{}).sort((a,b)=>b[1]-a[1]);
+    const nm=(memByFile[f]||[]).length;
+    return `<div class="cvcard" id="file-${esc(f)}" data-fcard="${esc(f)}">
+      <div class="cvc-h"><b class="cvc-file">${fileLink(f)||esc(f)}</b>
+        <span class="cvc-id">${ss.length} symbol${ss.length===1?'':'s'}${nm?` · <a class="memlink" data-mems="${esc(f)}">${nm} memor${nm===1?'y':'ies'}</a>`:''}</span></div>
+      <div class="cvc-syms">${ss.slice(0,10).map(s=>`<span class="cx" data-sym="${esc(s.id)}"><i style="background:${kindHex(s.kind)}"></i>${esc(clip(s.name,30))}</span>`).join('')}
+        ${ss.length>10?`<small class="more">+${ss.length-10} more</small>`:''}</div>
+      ${o.length?`<div class="cvc-x"><span class="lbl">calls →</span>${o.slice(0,5).map(([b,n])=>fileChip(b,n)).join('')}${o.length>5?`<small class="more">+${o.length-5}</small>`:''}</div>`:''}
+      ${i.length?`<div class="cvc-x"><span class="lbl">← called by</span>${i.slice(0,5).map(([b,n])=>fileChip(b,n)).join('')}${i.length>5?`<small class="more">+${i.length-5}</small>`:''}</div>`:''}
+    </div>`;
+  }
+  function pick(id, focus){
+    cur=id; cvSel.code=id; map.select(id);
+    const fs=(byArea[id]||[]).slice().sort((a,b)=>
+      (Object.keys(inn[b]||{}).length+Object.keys(out[b]||{}).length)-(Object.keys(inn[a]||{}).length+Object.keys(out[a]||{}).length));
+    const nb=links.filter(l=>l.a===id||l.b===id).map(l=>({id:l.a===id?l.b:l.a,w:l.w})).sort((a,b)=>b.w-a.w);
+    const a=areas.find(x=>x.id===id);
+    side.innerHTML = `<div class="cv-head">
+        <div class="cv-title">${esc(areaName(id))}<span>${esc(id)}</span></div>
+        <div class="cv-sub">${fs.length} file${fs.length===1?'':'s'} · ${a?a.count:0} symbols</div>
+        ${nb.length?`<div class="cv-areas"><span class="lbl">talks to</span>${nb.map(n=>`<span class="cx" data-area="${esc(n.id)}"><b>${esc(areaName(n.id))}</b><small>${n.w} calls</small></span>`).join('')}</div>`:''}
+        <input class="search cv-filter" placeholder="filter files or symbols…">
+      </div><div class="cv-cards">${fs.map(card).join('')}</div>`;
+    const cards=side.querySelector('.cv-cards');
+    side.querySelector('.cv-filter').oninput=e=>{ const q=e.target.value.toLowerCase();
+      cards.querySelectorAll('[data-fcard]').forEach(el=>{ const f=el.dataset.fcard;
+        el.style.display=!q||f.toLowerCase().includes(q)||symsByFile[f].some(s=>s.name.toLowerCase().includes(q))?'':'none'; }); };
+    side.querySelectorAll('[data-area]').forEach(el=>el.onclick=()=>pick(el.dataset.area));
+    side.querySelectorAll('[data-sym]').forEach(el=>el.onclick=()=>openInspector(el.dataset.sym));
+    side.querySelectorAll('[data-file]').forEach(el=>el.onclick=()=>{ const f=el.dataset.file;
+      if(area(f)!==cur) pick(area(f), f); else flashCard(document.getElementById('file-'+f)); });
+    side.querySelectorAll('[data-mems]').forEach(el=>el.onclick=e=>{ e.preventDefault();
+      openHealthPanel({id:el.dataset.mems, verdict:'remembered', mem:(memByFile[el.dataset.mems]||[]).length, score:null},
+                      memByFile[el.dataset.mems]||[]); });
+    side.querySelectorAll('[data-fcard]').forEach(el=>{
+      const f=el.dataset.fcard, s=new Set([cur]);
+      Object.keys(out[f]||{}).concat(Object.keys(inn[f]||{})).forEach(x=>s.add(area(x)));
+      el.onmouseenter=()=>map.hint(s); el.onmouseleave=()=>map.hint(null); });
+    side.scrollTop=0;
+    if(focus) setTimeout(()=>flashCard(document.getElementById('file-'+focus)),60);
+  }
+  pick(cur);
 }
 
 // ── Conflicts: memories that contradict each other after a branch merge ──
@@ -1324,10 +1559,11 @@ function openSystemPanel(n, m){
     const link = c.permalink ? `<a href="${esc(c.permalink)}" target="_blank" rel="noopener"
         style="color:var(--accent-2);text-decoration:none">${esc(label)} ↗</a>`
       : `<span style="font-family:var(--mono)">${esc(label)}</span>`;
-    return `<div class="smrow">${link}<div class="hint" style="margin-top:2px">${esc(c.proves)}</div></div>`;
+    return `<div class="smrow">${link}<div style="margin-top:3px;color:var(--fg-2);font-size:11.5px;line-height:1.5">${esc(c.proves)}</div></div>`;
   }).join('') || '<div class="hint">No citations — nothing here rests on verifiable evidence yet.</div>';
   insp.innerHTML = `<div class="ipanel">
-    <div class="ihead"><b>${esc(n.label)}</b><span class="iclose">✕</span></div>
+    <div class="ihead"><b>${esc(n.label)}</b><button class="iclose" aria-label="Close">✕</button></div>
+    <div class="ibox">
     <div class="irow" style="gap:8px;flex-wrap:wrap">
       <span class="chip">${esc(n.kind)}</span><span class="chip">${esc(n.zone)}</span>
       <span class="chip" style="border-color:${vc};color:${vc}">${esc(n.verdict)}</span>
@@ -1341,7 +1577,7 @@ function openSystemPanel(n, m){
     ${ins.map(route).join('')||'<div class="hint">nothing recorded entering</div>'}
     ${outs.map(route).join('')||'<div class="hint">nothing recorded leaving</div>'}
     <div class="sec">Evidence</div>${cites}
-  </div>`;
+  </div></div>`;
   insp.querySelector('.iclose').onclick = closeInspector;
 }
 
@@ -1349,14 +1585,15 @@ function openEdgePanel(e){
   insp.classList.add('open');
   const sp = SM_EDGE[e.kind];
   insp.innerHTML = `<div class="ipanel">
-    <div class="ihead"><b>${esc(e.from)} → ${esc(e.to)}</b><span class="iclose">✕</span></div>
-    <div class="irow" style="gap:8px"><span class="chip" style="border-color:${sp.c}">${esc(e.kind)}</span>
+    <div class="ihead"><b>${esc(e.from)} → ${esc(e.to)}</b><button class="iclose" aria-label="Close">✕</button></div>
+    <div class="ibox">
+    <div class="irow" style="gap:8px;flex-wrap:wrap"><span class="chip" style="border-color:${sp.c}">${esc(e.kind)}</span>
       <span class="chip">${esc(e.verb)}</span><span class="chip">confidence: ${esc(e.confidence)}</span></div>
     <p style="color:var(--fg);margin-top:10px">${esc(e.explanation)}</p>
     <div class="sec">Why this boundary exists</div>
     <p class="hint">A dependency only means something once you name what crosses it — this
       route is drawn from resolved call edges in the code graph, not from an import list.</p>
-  </div>`;
+  </div></div>`;
   insp.querySelector('.iclose').onclick = closeInspector;
 }
 

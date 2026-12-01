@@ -122,3 +122,70 @@ def test_doc_ingest_does_not_self_certify(store, repo):
     sm.ingest_docs(store, repo)
     texts = [m["text"] for m in store.memories(limit=50)]
     assert not any("important business logic" in t for t in texts)
+
+
+# ── doc scanner: examples, diagrams, headings and plan steps are not facts ──────
+import pytest as _pytest
+from omni_memory import cleanup as _cleanup, session_memory as _sm
+
+
+@_pytest.mark.parametrize("line", [
+    "║   ┌───────────┐       build concept        ┌───────────┐ ║",
+    "### Optional Scoped Fix Pass (per finding the user chose to send)",
+    "[ ] User clicks Deploy. Orchestrator runs the existing deploy block",
+    "- [x] POST /api/orders returns 201 after insert",
+    "Example finding: `[src/api/auth.ts:42] SQL injection` in the login query",
+])
+def test_doc_scaffolding_is_noise_from_every_source(line):
+    assert _cleanup.is_noise(line, source="doc")
+    assert _cleanup.is_noise(line, source="ai-build")
+
+
+def test_heuristic_scan_skips_fenced_examples():
+    doc = ("Real: the gateway chose Redis for the `rate_limit` bucket.\n"
+           "```markdown\n"
+           "Chose JWT over DB sessions because the deploy target has no store.\n"
+           "```\n"
+           "~~~\nwe decided to use Postgres for `orders` in this sample\n~~~\n")
+    texts = [it["text"] for it in _sm._heuristic_extract(doc)]
+    assert any("Redis" in t for t in texts)
+    assert not any("JWT" in t or "Postgres" in t for t in texts)
+
+
+def test_ingest_docs_anchors_use_forward_slashes(store, repo):
+    d = repo / "docs" / "arch"
+    d.mkdir(parents=True)
+    (d / "notes.md").write_text(
+        "The api layer chose `token_bucket` limits for POST /api/orders.\n",
+        encoding="utf-8")
+    _sm.ingest_docs(store, repo)
+    files = [f for m in store.memories(limit=50) for f in m["files"]]
+    assert "docs/arch/notes.md" in files and not any("\\" in f for f in files)
+
+
+def test_ingest_docs_skips_its_own_agents_block(store, repo):
+    from omni_memory import agentsmd
+    (repo / "AGENTS.md").write_text(
+        "# Rules\n\nThe gateway chose Redis for `rate_limit` buckets.\n\n"
+        f"{agentsmd.START}\n- When you learn a durable decision/flow/gotcha, run "
+        "`omni-memory remember \"<one sentence>\"`.\n"
+        "- Auth decided to use `jwt_cookie` in auth/session.py\n"
+        f"{agentsmd.END}\n", encoding="utf-8")
+    _sm.ingest_docs(store, repo)
+    texts = " ".join(m["text"] for m in store.memories(limit=50))
+    assert "Redis" in texts
+    assert "omni-memory remember" not in texts and "jwt_cookie" not in texts
+
+
+def test_hard_wrapped_doc_sentences_are_rejoined():
+    doc = ("The one deliberate widening is the memory inbox: every member may `Write` a new\n"
+           "file under `.squad/memory/inbox/` and nothing else.\n"
+           "- The orchestrator chose `ingestInbox` as the single writer, so the index\n"
+           "  never has two writers.\n"
+           "\n"
+           "```\nwe decided to use a sample here\nacross two lines\n```\n")
+    texts = [it["text"] for it in _sm._heuristic_extract(doc, prose=True)]
+    assert any(t.endswith("and nothing else.") and t.startswith("The one deliberate")
+               for t in texts), texts
+    assert any("never has two writers." in t for t in texts), texts
+    assert not any("sample" in t for t in texts)

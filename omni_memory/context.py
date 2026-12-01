@@ -30,7 +30,7 @@ def _tracked_files(root: Path) -> list[str]:
             return [f for f in r.stdout.splitlines() if f]
     except Exception:  # noqa: BLE001
         pass
-    return [str(p.relative_to(root)) for p in root.rglob("*")
+    return [p.relative_to(root).as_posix() for p in root.rglob("*")
             if p.is_file() and ".git" not in p.parts][:5000]
 
 

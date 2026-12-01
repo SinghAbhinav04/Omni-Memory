@@ -132,6 +132,16 @@ def _is_metrics_dump(t: str) -> bool:
     return numeric >= max(3, int(len(parts) * 0.6))
 
 
+#: Box-drawing / block characters: a row of an ASCII diagram, never a sentence.
+_DIAGRAM = re.compile(r"[─-▟]")
+#: A markdown task-list item is a plan step ("[ ] User clicks Deploy …"), not a fact.
+_CHECKBOX = re.compile(r"^\s*(?:[-*+]\s*)?\[[ xX]\]\s")
+#: Illustrative text in docs/templates: "Example finding: …", "Sample output: …".
+_EXAMPLE = re.compile(r"^\s*(?:\*\*)?(?:example|sample)\b", re.I)
+#: A markdown heading is a label for the facts under it, never a fact itself.
+_HEADING = re.compile(r"^#{1,6}\s")
+
+
 def _has_anchor(text: str) -> bool:
     return any(rx.search(text) for rx in _ANCHORS)
 
@@ -157,6 +167,9 @@ def is_noise(text: str, files=None, symbols=None, source: str = "session") -> bo
     # any length above three words. Fences and rules are never facts; bullets and
     # headings only get the short-line test.
     if t.startswith(("```", "---", "===", "|")):
+        return True
+    if (_HEADING.match(t) or _DIAGRAM.search(t) or _CHECKBOX.match(t)
+            or _EXAMPLE.match(t)):
         return True
     if t[0] in "#>|=" or t.startswith(("* ", "- ")):
         if len(t.split()) < 3:

@@ -80,6 +80,12 @@ _CONFIG = {
     "inject_max_items": (8, int, "max memories in one injected block"),
     "inject_char_budget": (1400, int, "max characters of the injected block"),
     "inject_global_items": (3, int, "cross-project memories layered in from ~/.omni-memory"),
+    "inject_min_relevance": (0.3, float,
+                             "drop memories scoring below this fraction of the best "
+                             "match (0 = keep every hit)"),
+    "inject_on_miss": ("protected", ("protected", "recent", "none"),
+                       "when nothing matches: protected=locked rules only · "
+                       "recent=a few recent memories · none=nothing"),
     "chain_complete": (True, bool,
                        "pull a decision's co-anchored gotchas/constraints with it"),
     "auto_import_shared": (True, bool,
@@ -100,6 +106,11 @@ def _parse_setting(key: str, raw: str):
         if raw.lower() in ("off", "false", "no", "0"):
             return False
         raise ValueError("must be on|off")
+    if kind is float:
+        v = float(raw)
+        if not 0.0 <= v <= 1.0:
+            raise ValueError("must be between 0 and 1")
+        return v
     return int(raw)
 
 
@@ -114,7 +125,7 @@ def cmd_config(args):
         for k, (default, _kind, help_text) in _CONFIG.items():
             cur = s.get_meta(k, default)
             shown = {True: "on", False: "off"}.get(cur, cur)
-            print(f"  {k:<20} {str(shown):<9} {help_text}")
+            print(f"  {k:<21} {str(shown):<9} {help_text}")
         return 0
     if key not in _CONFIG:
         print(f"unknown setting '{key}'. Known: {', '.join(_CONFIG)}")
@@ -888,7 +899,10 @@ def _run_hook(args):
         fp = ti.get("file_path") or ti.get("path") or ""
         if fp:
             try:
-                rel = os.path.relpath(fp, root)
+                # `/`-separated: the ledger is looked up by the same repo-relative
+                # paths memories cite. os.path.relpath gives `src\x.py` on Windows,
+                # so no observation ever matched and nothing could bind `observed`.
+                rel = os.path.relpath(fp, root).replace(os.sep, "/")
                 p = root / rel
                 if (not rel.startswith("..")           # only files inside the repo
                         and p.is_file() and p.stat().st_size <= 2_000_000):  # skip huge files
@@ -1114,8 +1128,8 @@ def _doctor_read_collector(s, root, line):
         s.read_ledger_del(probe)                   # clear it so a pass is the hook's doing
         payload = json.dumps({"tool_name": "Read",
                               "tool_input": {"file_path": str((root / probe).resolve())}})
-        r = subprocess.run(_inst._hook_cmd("read"), shell=True, input=payload, text=True,
-                           cwd=str(root), capture_output=True, timeout=20)
+        r = subprocess.run(_inst.hook_shell_argv(_inst._hook_cmd("read")), input=payload,
+                           text=True, cwd=str(root), capture_output=True, timeout=20)
         alive = s.read_ledger_get(probe) is not None
         out = (r.stdout or "") + (r.stderr or "")
         silent = bool(out.strip()) and not alive   # confessed an error but exited 0-ish
@@ -1270,12 +1284,19 @@ def cmd_doctor(args):
     # (PostToolUse, PreCompact) absent, and `doctor` calling it wired.
     from . import install
     want = set(install._hooks_block())
-    have = _wired_events(root / ".claude" / "settings.json")
+    # Claude Code merges both project files, and settings.local.json is the one a
+    # developer uses to wire hooks without committing them. Reading only settings.json
+    # reported a working local install as "not installed".
+    shared = _wired_events(root / ".claude" / "settings.json")
+    local = _wired_events(root / ".claude" / "settings.local.json")
+    have = shared | local
+    where = " + ".join(n for n, s in (("settings.json", shared),
+                                       ("settings.local.json", local)) if s)
     plugin = _plugin_hooks_present()
     if have:
         missing = sorted(want - have)
         line(not missing, "Claude Code hooks",
-             f"wired (project settings): {len(have)} event(s)"
+             f"wired ({where}): {len(have)} event(s)"
              + (f" · ⚠ {len(missing)} added by a later version are MISSING: "
                 f"{', '.join(missing)}" if missing else ""),
              "re-run `omni-memory bind claude-code` to reconcile the hook block "
