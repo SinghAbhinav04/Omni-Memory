@@ -1657,7 +1657,7 @@ def run_messy_walkthrough_artifacts(tmp: Path, settings_ok: config.Settings) -> 
             "user",
             "Pending holds and confirmed bookings together must never exceed capacity. Staff previews are exempt.",
         )
-        claims.apply_record(
+        rec_cap = claims.apply_record(
             st, sc,
             {
                 "contract": 1, "event_id": "wt.1", "turn_ref": "founder.1",
@@ -1672,8 +1672,9 @@ def run_messy_walkthrough_artifacts(tmp: Path, settings_ok: config.Settings) -> 
             },
             repo_root=repo,
         )
+        assert rec_cap["authority"] == "user_stated" and rec_cap["state"] == "active", rec_cap
         # Companion SQLite resource obligation binding the shared `bookings` table across sql_repo.py & bg_importer.py
-        claims.apply_record(
+        rec_sql = claims.apply_record(
             st, sc,
             {
                 "contract": 1, "event_id": "wt.1.sql", "turn_ref": "founder.1",
@@ -1687,6 +1688,7 @@ def run_messy_walkthrough_artifacts(tmp: Path, settings_ok: config.Settings) -> 
             },
             repo_root=repo,
         )
+        assert rec_sql["authority"] == "user_stated" and rec_sql["state"] == "active", rec_sql
         # Run real TLC on buggy booking_service.py -> 2-Hold witness!
         chk = worker.run_check_command(st, sc, repo, settings, claim_id="booking.capacity", wait=True)
         assert chk["exit_code"] == 4, chk

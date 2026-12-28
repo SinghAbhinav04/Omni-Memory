@@ -724,13 +724,24 @@ def _verify_speaker(
                     )
                 # B-01, B-04, B4-NL, B4-SEM & B6-EXC/MORPH/SEM: Check BIDIRECTIONAL polarity, exceptions & semantic fidelity
                 if op_name != "retire":
-                    # B4-NL-08 & B6-EXC-01..03: Check BOTH dropped AND substituted/fabricated exceptions!
+                    # B4-NL-08, B6-EXC-01..03 & R7-EXC: Check BOTH dropped AND substituted/fabricated exceptions
+                    # (covering explicit `except`/`unless`/`excluding` clauses AND `exempt`/`waive` exception sentences!).
                     m_exc_turn = _EXCEPTION_CLAUSE_RE.search(norm_turn)
+                    m_exempt_turn = None if m_exc_turn else re.search(r"\b(?:exempt\w*|waiv\w*)\b", norm_turn)
                     exc_field_raw = str(payload.get("exception") or "").strip()
                     exc_field_norm = _normalize_whitespace(exc_field_raw).lower() if exc_field_raw else ""
-                    if m_exc_turn:
-                        turn_exc_tail = norm_turn[m_exc_turn.end() :]
-                        exc_in_wording = bool(_EXCEPTION_CLAUSE_RE.search(norm_wording))
+                    if m_exc_turn or m_exempt_turn:
+                        if m_exc_turn:
+                            turn_exc_tail = norm_turn[m_exc_turn.end() :]
+                            exc_in_wording = bool(_EXCEPTION_CLAUSE_RE.search(norm_wording))
+                        else:
+                            # Extract the sentence containing `exempt`/`waive` (e.g. "Staff previews are exempt.")
+                            pos_ex = m_exempt_turn.start()  # type: ignore[union-attr]
+                            s_lo = max(norm_turn.rfind(".", 0, pos_ex), norm_turn.rfind(";", 0, pos_ex), norm_turn.rfind("!", 0, pos_ex)) + 1
+                            s_hi_cands = [i for i in (norm_turn.find(".", pos_ex), norm_turn.find(";", pos_ex), norm_turn.find("!", pos_ex)) if i != -1]
+                            s_hi = min(s_hi_cands) if s_hi_cands else len(norm_turn)
+                            turn_exc_tail = norm_turn[s_lo:s_hi].strip()
+                            exc_in_wording = bool(re.search(r"\b(?:exempt\w*|waiv\w*|except|unless|excluding)\b", norm_wording))
                         if not exc_in_wording and not exc_field_norm:
                             warnings.append("wording_dropped_exception_from_turn_kept_inferred")
                             return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
@@ -738,12 +749,15 @@ def _verify_speaker(
                             if exc_field_norm in ("none", "n/a", "na", "null", "nil", "no exception", "no exceptions"):
                                 warnings.append("exception_mismatch_with_turn_kept_inferred")
                                 return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
-                            exc_kw_stop = _CONTENT_STOPWORDS | {"except", "unless", "excluding", "other", "than", "save", "for"}
+                            exc_kw_stop = _CONTENT_STOPWORDS | {
+                                "except", "unless", "excluding", "other", "than", "save", "for",
+                                "exempt", "exempted", "exemption", "waive", "waived", "waiver",
+                            }
                             t_exc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", turn_exc_tail) if t not in exc_kw_stop}
                             f_exc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", exc_field_norm) if t not in exc_kw_stop}
                             # R7-EXC-01b/02b & H04: Require exception field to preserve >=60% of the turn's
                             # exception tokens (blocking "bulk holiday orders" -> "free trial orders" while
-                            # preserving legitimate paraphrases like "Staff previews (pool 0) are exempt."),
+                            # preserving legitimate paraphrases like "Staff previews use a separate pool."),
                             # AND reject polarity/negation flips (`non-bulk` vs `bulk`) or widening quantifiers!
                             t_has_non = bool(re.search(r"\b(?:non-[a-z]+|not|no|without)\b", turn_exc_tail))
                             f_has_non = bool(re.search(r"\b(?:non-[a-z]+|not|no|without)\b", exc_field_norm))

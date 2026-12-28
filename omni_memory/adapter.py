@@ -1049,8 +1049,9 @@ def _handle_hook_cli_inner(args: argparse.Namespace) -> int:
         out = process_host_event(store, scope, root, decoded, budget_chars=settings.context_chars, invoke_dir=invoke_dir)
         envelope: dict[str, Any] = {"contract": CONTRACT_VERSION, "data": out}
         # Req 14: Emit host-compatible delivery envelope (`hookSpecificOutput.additionalContext` for BOTH Claude & Codex)
+        # ONLY when `additional_ctx` is non-empty (omit empty hookSpecificOutput on non-injecting events!).
         additional_ctx = _render_host_additional_context(out)
-        if host in ("claude", "codex") and event_hint:
+        if host in ("claude", "codex") and event_hint and additional_ctx:
             envelope["hookSpecificOutput"] = {
                 "hookEventName": event_hint,
                 "additionalContext": additional_ctx,
@@ -1072,12 +1073,22 @@ def _render_host_additional_context(out: dict[str, Any]) -> str:
                     exc = f" (Exception: {it['exception']})" if it.get("exception") else (
                         " (Has exception — expand before relying)" if it.get("has_exception") else ""
                     )
-                    lines.append(f"- [{it['claim_id']} v{it['version']}] {it['notice']}{exc}")
+                    cond_flag = " (Has activation conditions — expand before relying)" if it.get("has_conditions") else ""
+                    lines.append(f"- [{it['claim_id']} v{it['version']}] {it['notice']}{exc}{cond_flag}")
                 else:
-                    exc = f" (Exception: {it['exception']})" if it.get("exception") else ""
+                    meta_parts: list[str] = []
+                    if it.get("scope"):
+                        meta_parts.append(f"Scope: {it['scope']}")
+                    if it.get("exception"):
+                        meta_parts.append(f"Exception: {it['exception']}")
+                    conds = it.get("conditions")
+                    if isinstance(conds, dict) and conds:
+                        cond_str = ", ".join(f"{k}={v}" for k, v in sorted(conds.items()))
+                        meta_parts.append(f"Conditions: {cond_str}")
+                    meta_suffix = f" ({'; '.join(meta_parts)})" if meta_parts else ""
                     lines.append(
                         f"- [{it['claim_id']} v{it['version']} {it['authority']}/{it['state']}] "
-                        f"{it['wording']}{exc} — {it['evidence_summary']}"
+                        f"{it['wording']}{meta_suffix} — {it['evidence_summary']}"
                     )
                 # D4-09 & D-R6-06: Always surface counterexample witness steps & active disputes in host
                 # additionalContext — INCLUDING when `expand_before_relying=True`!

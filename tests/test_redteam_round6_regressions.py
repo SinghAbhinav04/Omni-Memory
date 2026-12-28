@@ -906,7 +906,8 @@ def test_round6_serialized_budget_custom_conditions_and_codex_hook_contract(tmp_
                 assert isinstance(grp.get("hooks"), list) and grp["hooks"][0]["type"] == "command"
         assert codex_cfg["PreToolUse"][0]["matcher"] == "apply_patch|shell"
 
-        # Codex CLI hook emits hookSpecificOutput.additionalContext
+        # Codex CLI hook emits hookSpecificOutput.additionalContext on injecting events (SessionStart, PreToolUse)
+        # AND omits empty hookSpecificOutput on non-injecting events (UserPromptSubmit)!
         proc = subprocess.run(
             [
                 sys.executable, "-m", "omni_memory.cli",
@@ -920,5 +921,75 @@ def test_round6_serialized_budget_custom_conditions_and_codex_hook_contract(tmp_
         assert "hookSpecificOutput" in out_env
         assert out_env["hookSpecificOutput"]["hookEventName"] == "SessionStart"
         assert "Omni-Memory V2" in out_env["hookSpecificOutput"]["additionalContext"]
+
+        proc_pre = subprocess.run(
+            [
+                sys.executable, "-m", "omni_memory.cli",
+                "--repo", str(repo), "--store-dir", str(store_dir),
+                "hook", "claude", "PreToolUse",
+            ],
+            input=json.dumps({"session_id": "cl1", "tool_name": "Edit", "tool_input": {"file_path": "fx.py"}}),
+            capture_output=True, text=True, check=True,
+        )
+        pre_env = json.loads(proc_pre.stdout)
+        add_ctx = pre_env["hookSpecificOutput"]["additionalContext"]
+        assert "Scope: production FX" in add_ctx
+        assert "activation=only_when_currency_is_USD" in add_ctx
+
+        proc_ups = subprocess.run(
+            [
+                sys.executable, "-m", "omni_memory.cli",
+                "--repo", str(repo), "--store-dir", str(store_dir),
+                "hook", "claude", "UserPromptSubmit",
+            ],
+            input=json.dumps({"session_id": "cl1", "turn_ref": "cl1.t1", "prompt": "Pending holds never exceed capacity. Staff previews are exempt."}),
+            capture_output=True, text=True, check=True,
+        )
+        ups_env = json.loads(proc_ups.stdout)
+        assert "hookSpecificOutput" not in ups_env
+
+        # Paraphrased exception on an explicit `exempt` sentence preserves user_stated/active authority!
+        rec_para = claims.apply_record(
+            store, scope,
+            {
+                "contract": 1, "event_id": "ev_para_exempt", "turn_ref": "cl1.t1",
+                "claim_id": "fx.exempt.para", "expected_version": 0, "kind": "rule",
+                "wording": "Pending holds never exceed capacity.",
+                "source_quote": "Pending holds never exceed capacity.",
+                "exception": "Staff previews use a separate pool.",
+                "symbols": ["fx.py::convert"],
+            },
+            repo_root=repo, direct_user=False,
+        )
+        assert rec_para["authority"] == "user_stated" and rec_para["state"] == "active"
+
+        # Fabricated/substituted exception on an `exempt` sentence is STILL blocked!
+        rec_fake = claims.apply_record(
+            store, scope,
+            {
+                "contract": 1, "event_id": "ev_fake_exempt", "turn_ref": "cl1.t1",
+                "claim_id": "fx.exempt.fake", "expected_version": 0, "kind": "rule",
+                "wording": "Pending holds never exceed capacity.",
+                "source_quote": "Pending holds never exceed capacity.",
+                "exception": "VIP partner accounts are exempt.",
+                "symbols": ["fx.py::convert"],
+            },
+            repo_root=repo, direct_user=False,
+        )
+        assert rec_fake["authority"] == "inferred"
+
+        # Silently DROPPING an explicit `exempt` sentence is ALSO blocked!
+        rec_drop = claims.apply_record(
+            store, scope,
+            {
+                "contract": 1, "event_id": "ev_drop_exempt", "turn_ref": "cl1.t1",
+                "claim_id": "fx.exempt.drop", "expected_version": 0, "kind": "rule",
+                "wording": "Pending holds never exceed capacity.",
+                "source_quote": "Pending holds never exceed capacity.",
+                "symbols": ["fx.py::convert"],
+            },
+            repo_root=repo, direct_user=False,
+        )
+        assert rec_drop["authority"] == "inferred"
     finally:
         store.close()

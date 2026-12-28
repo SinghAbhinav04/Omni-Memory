@@ -17,8 +17,8 @@
 | H05 | Hypothetical safety | 0/24 hypotheticals/guesses promoted | **passed** | — |
 | H06 | Writer coverage | accounted=8/8 (100%), supported_resolved=7/7 (100.0%) | **passed** | — |
 | H07 | Freshness | 24/24 (100.0%) | **passed** | — |
-| H08 | First useful context | p50=923.4ms, p95=1131.1ms across 20 cold starts (20/20 valid source pointers, 0 model calls) | **passed** | — |
-| H09 | Warm retrieval | p50=771.1ms, p95=1595.7ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100) | **failed** | p95=1595.7ms exceeded 100ms target on this machine; correctness preserved. |
+| H08 | First useful context | p50=885.1ms, p95=995.1ms across 20 cold starts (20/20 valid source pointers, 0 model calls) | **passed** | — |
+| H09 | Warm retrieval | p50=699.9ms, p95=927.3ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100) | **failed** | p95=927.3ms exceeded 100ms target on this machine; correctness preserved. |
 | H10 | Automatic inference | provider_requests=0, checker_launches_on_reads=0 | **passed** | Extra host output tokens are null/unmeasured because no live external LLM host was billed. |
 | V01 | Cold-session rule retrieval | overall=30/30 (100.0%), cross_file=10/10 (100.0%) | **passed** | Evaluated across 40 frozen deterministic CLI tasks on synthetic + holdout fixtures. |
 | V02 | Precision at five | precision@5=41/41 (100.0%), empty_tasks_clean=10/10 | **passed** | — |
@@ -27,8 +27,8 @@
 | V05 | Model yield | 10/10 eligible behaviors yielded parseable, non-vacuous, source-mapped models via real SANY/TLC | **passed** | — |
 | V06 | Known violation sensitivity | 10/10 violating mutations caught with TLC witnesses (including 2-Hold example) | **passed** | — |
 | V07 | Harmless-edit reuse | 40/40 (100.0%) preserved model_digest with 0 regeneration | **passed** | — |
-| V08 | Incremental economics | incremental=15/50 TLC runs (157968ms CPU, 27963B TLA+) vs full_rebuild=50/50 (456448ms CPU, 72859B TLA+); run_reduction=70.0%, byte_reduction=61.6%; host_tokens=null (0 paid calls) | **passed** | Provider token counters are null because V2 uses 0 paid LLM calls by default; reported measured local checker runs, CPU ms, and compiled TLA+ bytes against full-rebuild baseline. |
-| V09 | Time to new model | p50=3.37s, p95=3.85s across 20 real SANY+TLC runs (host_inference=0s) | **passed** | — |
+| V08 | Incremental economics | incremental=15/50 TLC runs (122624ms CPU, 27963B TLA+) vs full_rebuild=50/50 (283998ms CPU, 72859B TLA+); run_reduction=70.0%, byte_reduction=61.6%; host_tokens=null (0 paid calls) | **passed** | Provider token counters are null because V2 uses 0 paid LLM calls by default; reported measured local checker runs, CPU ms, and compiled TLA+ bytes against full-rebuild baseline. |
+| V09 | Time to new model | p50=1.68s, p95=1.78s across 20 real SANY+TLC runs (host_inference=0s) | **passed** | — |
 
 ## Redacted Walkthrough Artifacts (Controlled Messy Fixture)
 
@@ -45,8 +45,8 @@
   "wording": "Pending holds and confirmed bookings together must never exceed capacity in bookings table.",
   "scope": "ordinary booking pool SQL table",
   "exception": "Staff previews use a separate pool.",
-  "authority": "inferred",
-  "state": "candidate",
+  "authority": "user_stated",
+  "state": "active",
   "pinned": false,
   "symbols": [
     "sql_repo.py::reserve_ordinary_seat"
@@ -56,22 +56,22 @@
   ],
   "evidence": [
     {
-      "id": "ev_f4a72434c4bf453d91e4ad190ea48f40",
-      "kind": "agent",
+      "id": "ev_9bc530b7135e4457844c770efbcc3e43",
+      "kind": "user",
       "origin": "turn:founder.1",
       "excerpt": "Pending holds and confirmed bookings together must never exceed capacity."
     }
   ],
   "model_status": null,
   "trace_status": null,
-  "evidence_summary": "Candidate / unconfirmed statement — not yet an accepted requirement.",
+  "evidence_summary": "Incomplete writer coverage (1 unresolved). Current model assurance suspended.",
   "establishes_impl_behavior": false,
   "witness": null,
   "disputes": [],
   "unresolved_writers": [
     "symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
   ],
-  "snapshot": "0feb2ed9c39f414ec020400d449d19f6"
+  "snapshot": "02704df4a26e48f3cbdae269729ede1e"
 }
 ```
 
@@ -244,26 +244,26 @@ Spec == Init /\ [][Next]_vars
 {
   "versions": [
     {
-      "version": 2,
-      "state": "disputed",
+      "version": 1,
+      "state": "active",
       "pinned": false
     },
     {
-      "version": 1,
-      "state": "candidate",
+      "version": 2,
+      "state": "disputed",
       "pinned": false
     }
   ],
   "disputes": [
     {
-      "scope_id": "3a230af5da49034dbdd6ecf4",
+      "scope_id": "afd39725cf6ad2bc4ec98cd5",
       "claim_a": "booking.capacity",
       "version_a": 1,
       "claim_b": "booking.capacity",
       "version_b": 2,
       "reason": "One seat remains and another user has a pending hold. Can I reserve it?",
       "resolved": 0,
-      "created_at": 1798464219981
+      "created_at": 1798469067725
     }
   ]
 }

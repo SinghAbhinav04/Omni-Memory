@@ -115,11 +115,11 @@
       "id": "H08",
       "metric": "First useful context",
       "scope": "Time from init to the first correct source-backed pointer for an active-file query on the declared reference system",
-      "numerator": 1131.1,
+      "numerator": 995.1,
       "denominator": 5000,
       "unit": "ms_p95",
       "target": "p95 under 5 seconds. No up-front model calls.",
-      "observed": "p50=923.4ms, p95=1131.1ms across 20 cold starts (20/20 valid source pointers, 0 model calls)",
+      "observed": "p50=885.1ms, p95=995.1ms across 20 cold starts (20/20 valid source pointers, 0 model calls)",
       "status": "passed",
       "evidence_path": "reports/v2-acceptance.md",
       "limitation": null
@@ -128,14 +128,14 @@
       "id": "H09",
       "metric": "Warm retrieval",
       "scope": "End-to-end CLI wall time after index readiness including process launch, 100 pulls on a local SSD with 10,000 indexed files, 1,000 claims and a small dirty set",
-      "numerator": 1595.7,
+      "numerator": 927.3,
       "denominator": 100,
       "unit": "ms_p95",
       "target": "p95 under 100 ms. Report slower cases and never sacrifice correctness.",
-      "observed": "p50=771.1ms, p95=1595.7ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100)",
+      "observed": "p50=699.9ms, p95=927.3ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100)",
       "status": "failed",
       "evidence_path": "reports/v2-acceptance.md",
-      "limitation": "p95=1595.7ms exceeded 100ms target on this machine; correctness preserved."
+      "limitation": "p95=927.3ms exceeded 100ms target on this machine; correctness preserved."
     },
     {
       "id": "H10",
@@ -249,7 +249,7 @@
       "denominator": 100,
       "unit": "percent_checker_reduction",
       "target": "At least 70% lower across a fixed 50-change replay. Report worker CPU and host tokens separately. A disabled checker or narrower coverage is not a saving.",
-      "observed": "incremental=15/50 TLC runs (157968ms CPU, 27963B TLA+) vs full_rebuild=50/50 (456448ms CPU, 72859B TLA+); run_reduction=70.0%, byte_reduction=61.6%; host_tokens=null (0 paid calls)",
+      "observed": "incremental=15/50 TLC runs (122624ms CPU, 27963B TLA+) vs full_rebuild=50/50 (283998ms CPU, 72859B TLA+); run_reduction=70.0%, byte_reduction=61.6%; host_tokens=null (0 paid calls)",
       "status": "passed",
       "evidence_path": "reports/v2-acceptance.md",
       "limitation": "Provider token counters are null because V2 uses 0 paid LLM calls by default; reported measured local checker runs, CPU ms, and compiled TLA+ bytes against full-rebuild baseline."
@@ -258,11 +258,11 @@
       "id": "V09",
       "metric": "Time to new model",
       "scope": "From accepted supported IR to first scoped result for the small reference fixture on the reference machine",
-      "numerator": 3.85,
+      "numerator": 1.78,
       "denominator": 30,
       "unit": "seconds_p95",
       "target": "p95 within 30 seconds across 20 runs with local tools installed. Separate wait, host inference and checker durations.",
-      "observed": "p50=3.37s, p95=3.85s across 20 real SANY+TLC runs (host_inference=0s)",
+      "observed": "p50=1.68s, p95=1.78s across 20 real SANY+TLC runs (host_inference=0s)",
       "status": "passed",
       "evidence_path": "reports/v2-acceptance.md",
       "limitation": null
@@ -280,8 +280,8 @@
       "wording": "Pending holds and confirmed bookings together must never exceed capacity in bookings table.",
       "scope": "ordinary booking pool SQL table",
       "exception": "Staff previews use a separate pool.",
-      "authority": "inferred",
-      "state": "candidate",
+      "authority": "user_stated",
+      "state": "active",
       "pinned": false,
       "symbols": [
         "sql_repo.py::reserve_ordinary_seat"
@@ -291,22 +291,22 @@
       ],
       "evidence": [
         {
-          "id": "ev_f4a72434c4bf453d91e4ad190ea48f40",
-          "kind": "agent",
+          "id": "ev_9bc530b7135e4457844c770efbcc3e43",
+          "kind": "user",
           "origin": "turn:founder.1",
           "excerpt": "Pending holds and confirmed bookings together must never exceed capacity."
         }
       ],
       "model_status": null,
       "trace_status": null,
-      "evidence_summary": "Candidate / unconfirmed statement — not yet an accepted requirement.",
+      "evidence_summary": "Incomplete writer coverage (1 unresolved). Current model assurance suspended.",
       "establishes_impl_behavior": false,
       "witness": null,
       "disputes": [],
       "unresolved_writers": [
         "symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
       ],
-      "snapshot": "0feb2ed9c39f414ec020400d449d19f6"
+      "snapshot": "02704df4a26e48f3cbdae269729ede1e"
     },
     "cold_session_gaps": [
       "unresolved_writer:symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
@@ -416,26 +416,26 @@
     },
     "version_diff_versions": [
       {
-        "version": 2,
-        "state": "disputed",
+        "version": 1,
+        "state": "active",
         "pinned": false
       },
       {
-        "version": 1,
-        "state": "candidate",
+        "version": 2,
+        "state": "disputed",
         "pinned": false
       }
     ],
     "disputes": [
       {
-        "scope_id": "3a230af5da49034dbdd6ecf4",
+        "scope_id": "afd39725cf6ad2bc4ec98cd5",
         "claim_a": "booking.capacity",
         "version_a": 1,
         "claim_b": "booking.capacity",
         "version_b": 2,
         "reason": "One seat remains and another user has a pending hold. Can I reserve it?",
         "resolved": 0,
-        "created_at": 1798464219981
+        "created_at": 1798469067725
       }
     ]
   }
