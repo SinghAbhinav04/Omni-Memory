@@ -1,6 +1,5 @@
-"""OmniMemory — the memory & context layer for coding agents.
+"""Omni-Memory V2 — behavioral memory for existing repositories."""
+from __future__ import annotations
 
-Local-first, branch-aware, git-anchored, enforced.
-"""
-
-__version__ = "0.11.0"
+__version__ = "2.0.0"
+CONTRACT_VERSION = 1

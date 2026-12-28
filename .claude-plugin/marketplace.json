@@ -9,13 +9,13 @@
     {
       "name": "omni-memory",
       "source": "./",
-      "description": "Persistent, branch-aware, git-anchored memory & context layer for coding agents. Stops the agent forgetting between sessions and hallucinating unverified architecture. Zero-dependency engine rides along — no pip install required.",
-      "version": "0.11.0",
+      "description": "Behavioral memory with incremental source indexing and on-demand TLA+ verification for coding agents. Pure stdlib core — no server, no API keys, no mandatory Java.",
+      "version": "2.0.0",
       "license": "Proprietary",
       "author": { "name": "Abhinav Singh", "url": "https://github.com/SinghAbhinav04" },
       "homepage": "https://github.com/SinghAbhinav04/Omni-Memory",
       "repository": "https://github.com/SinghAbhinav04/Omni-Memory",
-      "keywords": ["memory", "context", "branch-aware", "knowledge-graph", "claude-code"],
+      "keywords": ["memory", "context", "behavioral-memory", "formal-verification", "claude-code"],
       "category": "productivity"
     }
   ]

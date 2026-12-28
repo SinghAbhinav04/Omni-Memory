@@ -1,6 +1,7 @@
-import sys
+"""Allow `python3 -m omni_memory` invocation."""
+from __future__ import annotations
 
 from .cli import main
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

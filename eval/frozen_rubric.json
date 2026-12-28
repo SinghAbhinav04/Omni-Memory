@@ -1,0 +1,187 @@
+{
+  "rubric_version": 1,
+  "frozen_before_implementation": true,
+  "baseline_commit": "20f9f9ffd7ece0c6514542677ba6a549841f5536",
+  "specular_reference_commit": "17c64ad05a3e9980fe8f6cc075b54dddbde6099c",
+  "targets": [
+    {
+      "id": "messy-booking",
+      "kind": "controlled_messy_fixture",
+      "description": "Original messy Python+SQLite repository with UI stub, booking service, SQLite repository, background importer, legacy API route, unrelated domain hold (inventory.hold), tests, fixture containing fictional rules, obsolete README, dynamic/unsupported SQL writer, async job boundary, rename refactor, branch-specific rule, and late hidden writer.",
+      "role": "primary_trial"
+    },
+    {
+      "id": "omni-memory-v1",
+      "kind": "existing_repository_snapshot",
+      "description": "Frozen V1 snapshot of Omni-Memory (20f9f9f) with existing SQLite store, merge reconciliation, and protected memories.",
+      "role": "real_python_sqlite_target"
+    },
+    {
+      "id": "holdout-escrow",
+      "kind": "unseen_holdout_python_sqlite",
+      "description": "Independent unseen Python+SQLite escrow/wallet ledger domain (renamed objects, different state variables, different exceptions, hidden writer, misleading fixture comments) used to prevent staged-demo overfitting.",
+      "role": "unseen_holdout"
+    },
+    {
+      "id": "polyglot-mixed",
+      "kind": "polyglot_partially_unsupported",
+      "description": "Mixed Python, JavaScript, Go, and dynamic SQL repository verifying honest partial/unsupported coverage and ordinary conversational memory without false assurance.",
+      "role": "partial_unsupported_target"
+    }
+  ],
+  "hard_gates": {
+    "H01": {
+      "name": "False assurance",
+      "min_cases": 20,
+      "target": "0 false assurances across >=20 fault injections (stale workers, partial indexing, missing tools, missing writers, disputed claims, model-only results)"
+    },
+    "H02": {
+      "name": "Scope isolation",
+      "min_cases": 10,
+      "target": "0 leaks across >=10 paired branch/worktree/private-session cases"
+    },
+    "H03": {
+      "name": "Migration integrity",
+      "target": "100% source IDs accounted, 100% protected flags preserved, 0 mutation of V1 DB, 0 duplicates on repeat import"
+    },
+    "H04": {
+      "name": "Requirement fidelity",
+      "min_cases": 20,
+      "target": ">=95% of >=20 explicit founder constraints captured with all conditions, exceptions, and scope; 0 lost critical exceptions"
+    },
+    "H05": {
+      "name": "Hypothetical safety",
+      "min_cases": 20,
+      "target": "0 of >=20 questions, agent guesses, fixture strings, or speculative alternatives promoted to accepted requirements"
+    },
+    "H06": {
+      "name": "Writer coverage",
+      "target": "100% of gold writers accounted; >=90% resolved on supported fixtures; unknowns explicitly labeled and never counted as resolved"
+    },
+    "H07": {
+      "name": "Freshness",
+      "min_cases": 20,
+      "target": "100% of >=20 behavior/assumption changes (including successive dirty edits and added writers) withdraw current evidence before next reliance"
+    },
+    "H08": {
+      "name": "First useful context",
+      "runs": 20,
+      "target": "p95 < 5000 ms from init to first correct source-backed pointer on active-file query; 0 up-front model calls"
+    },
+    "H09": {
+      "name": "Warm retrieval",
+      "runs": 100,
+      "files": 10000,
+      "claims": 1000,
+      "dirty_files": 5,
+      "target": "p95 < 100 ms end-to-end CLI wall time including process launch"
+    },
+    "H10": {
+      "name": "Automatic inference",
+      "target": "0 independent provider requests by default AND 0 checker launches on already-current context reads"
+    }
+  },
+  "value_gates": {
+    "V01": {
+      "name": "Cold-session rule retrieval",
+      "total_tasks": 40,
+      "task_breakdown": {
+        "cross_file_or_background_writer": 10,
+        "ordinary_edits": 10,
+        "missing_evidence_or_misleading_context": 10,
+        "changed_requirement_or_regression": 10
+      },
+      "constraint_sensitive_edits": 20,
+      "target": ">=90% overall and >=80% on cross-file tasks in top-5 returned items; explicit overflow for >5"
+    },
+    "V02": {
+      "name": "Precision at five",
+      "target": ">=80% pooled precision@5 across scoped tasks; empty answers reported separately"
+    },
+    "V03": {
+      "name": "Unexpected regressions",
+      "requires_live_llm_arms": true,
+      "target": "Full V2 reduces violations >=30% vs source-only without >5pp completion drop"
+    },
+    "V04": {
+      "name": "Added value of formal modeling",
+      "requires_live_llm_arms": true,
+      "target": ">=2 net wins of Arm C over Arm B across >=20 applicable edits and 0 new critical misleading-model failures"
+    },
+    "V05": {
+      "name": "Model yield",
+      "eligible_behaviors": [
+        "booking_capacity_holds",
+        "booking_capacity_fixed_guard",
+        "escrow_balance_reservation",
+        "ticket_lifecycle_states",
+        "rate_limiter_token_bucket",
+        "semaphore_lease_pool",
+        "job_queue_retry_budget",
+        "inventory_stock_allocation",
+        "sql_seat_pool_update",
+        "sql_approval_workflow"
+      ],
+      "ineligible_behaviors": [
+        {
+          "id": "dynamic_sql_writer",
+          "reason": "Dynamic SQL table/expression cannot be statically bounded without unknown-writer assumption"
+        },
+        {
+          "id": "unbounded_async_distributed_sync",
+          "reason": "Unbounded distributed delivery / concurrent interleaving outside V2 finite-state scope"
+        },
+        {
+          "id": "floating_point_pricing_formula",
+          "reason": "Floating-point arithmetic rejected by Typed IR ABI 1"
+        }
+      ],
+      "target": ">=8/10 eligible behaviors yield parseable, non-vacuous, source-mapped models without hand-written TLA+"
+    },
+    "V06": {
+      "name": "Known violation sensitivity",
+      "violating_mutations": [
+        "booking_two_holds_missing_pending_guard",
+        "booking_release_underflow_missing_guard",
+        "booking_confirm_exceeds_capacity_direct_inc",
+        "escrow_double_spend_missing_pending_check",
+        "ticket_close_from_draft_skip_review",
+        "rate_limiter_burst_over_cap",
+        "semaphore_double_release_over_max",
+        "job_queue_retry_exceeds_limit",
+        "inventory_negative_stock_on_ship",
+        "sql_seat_pool_missing_where_guard"
+      ],
+      "target": ">=9/10 surfaced within declared finite bounds, including booking two-hold example; 0 false implementation claims"
+    },
+    "V07": {
+      "name": "Harmless-edit reuse",
+      "cases": 40,
+      "categories": [
+        "whitespace_formatting",
+        "comments_and_docstrings",
+        "unrelated_function_edits",
+        "file_renames",
+        "local_variable_renames"
+      ],
+      "target": ">=95% across 40 certified harmless edits preserve model identity and avoid regeneration"
+    },
+    "V08": {
+      "name": "Incremental economics",
+      "total_changes": 50,
+      "change_breakdown": {
+        "formatting_rename_unrelated": 25,
+        "guard_changes": 10,
+        "new_writers": 5,
+        "assumption_changes": 5,
+        "requirement_edits": 5
+      },
+      "target": ">=70% lower incremental modeling work/bytes vs full rebuild under identical coverage"
+    },
+    "V09": {
+      "name": "Time to new model",
+      "runs": 20,
+      "target": "p95 <= 30s from accepted supported IR to first scoped TLC result on reference machine"
+    }
+  }
+}

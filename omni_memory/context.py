@@ -1,71 +1,823 @@
-"""Assemble a compact, high-signal repo snapshot to feed the model on `build`.
+"""Context retrieval, evidence rendering, overflow cursors, and receipts.
 
-Prioritizes the files that reveal architecture: manifests, docs, entrypoints,
-controllers/routes/services/models/config. Truncated to a char budget (a later
-phase adds per-area chunking via the AST code graph for big monorepos).
+Enforces Section 5.4 & Section 7 rules:
+- Exact file, symbol, and shared-resource bindings first, plus exceptions,
+  disputes, and active counterexamples.
+- Remaining budget filled with lexical matches for rationale/observations.
+- Drop unrelated results (never widen to unrelated recent memories).
+- Never truncate negation or exceptions: if a mandatory rule exceeds the
+  remaining character budget, return its ID with `expand_before_relying=True`
+  and an explicit overflow cursor.
+- Never render stale, unsupported, disputed, partial, or model-only results as
+  currently established implementation behavior.
+- Never start a JVM or scan the entire repository on a context pull.
 """
 from __future__ import annotations
 
-import subprocess
+import json
 from pathlib import Path
+from typing import Any, Optional
 
-_PRIORITY = (
-    "readme", "package.json", "pom.xml", "build.gradle", "requirements",
-    "pyproject", "go.mod", "cargo.toml", "dockerfile", "docker-compose",
-    "application.yml", "application.properties", ".env.example",
-)
-_DIR_HINTS = ("controller", "route", "service", "handler", "model", "entity",
-              "repository", "schema", "config", "kafka", "consumer", "producer",
-              "api", "endpoint", "main", "app", "index")
-_CODE_EXT = (".py", ".ts", ".js", ".java", ".go", ".rb", ".kt", ".rs", ".md",
-             ".yml", ".yaml", ".sql")
+from . import config, gitmeta, rank
+from .store import Scope, V2Store, canonical_json, sha256_text
 
 
-def _tracked_files(root: Path) -> list[str]:
-    try:
-        r = subprocess.run(["git", "-C", str(root), "ls-files"],
-                           capture_output=True, text=True, timeout=20,
-                           encoding="utf-8", errors="replace")
-        if r.returncode == 0:
-            return [f for f in r.stdout.splitlines() if f]
-    except Exception:  # noqa: BLE001
-        pass
-    return [str(p.relative_to(root)) for p in root.rglob("*")
-            if p.is_file() and ".git" not in p.parts][:5000]
+def render_evidence_summary(
+    model_status: Optional[dict[str, Any]],
+    trace_status: Optional[dict[str, Any]],
+    *,
+    claim_state: str,
+    index_state: str,
+    unresolved_writers: list[str],
+) -> tuple[str, bool]:
+    """Return `(honest_rendering, establishes_impl_behavior)`.
+
+    Implements the Section 5.4 rendering matrix strictly so false assurance is
+    structurally impossible (H01).
+    """
+    if claim_state == "disputed":
+        return ("Disputed interpretation — multiple versions conflict; resolve before relying.", False)
+    if claim_state == "candidate":
+        return ("Candidate / unconfirmed statement — not yet an accepted requirement.", False)
+    if index_state in ("dirty", "partial", "unsupported"):
+        suffix = f" (index={index_state})"
+    else:
+        suffix = ""
+    if unresolved_writers:
+        return (
+            f"Incomplete writer coverage ({len(unresolved_writers)} unresolved){suffix}. Current model assurance suspended.",
+            False,
+        )
+
+    m_verdict = (model_status or {}).get("verdict") if (model_status or {}).get("current") else None
+    t_verdict = (trace_status or {}).get("verdict") if (trace_status or {}).get("current") else None
+
+    if t_verdict == "mismatch":
+        return ("Implementation and model disagree (trace mismatch).", False)
+    if m_verdict is None:
+        return (f"Requirement recorded. Current model unchecked{suffix}.", False)
+    if m_verdict == "counterexample":
+        if t_verdict == "counterexample":
+            return ("Observed violation with trace provenance and scope.", False)
+        return ("Model permits this sequence. Check these code bindings (unconfirmed in runtime).", False)
+    if m_verdict in ("partial", "unknown", "error"):
+        return (f"Model check incomplete ({m_verdict}){suffix}. Historical evidence shown separately.", False)
+    if m_verdict == "complete":
+        if t_verdict == "fits":
+            cov = (trace_status or {}).get("coverage_note") or "sampled subset"
+            return (f"Model passed. Observed executions fit ({cov}).", True)
+        return ("Model passed under declared bounds. Implementation unobserved.", False)
+    return ("Requirement recorded. Current model unchecked.", False)
 
 
-def _score(path: str) -> int:
-    low = path.lower()
-    s = 0
-    if any(k in low for k in _PRIORITY):
-        s += 100
-    if low.endswith(".md"):
-        s += 40
-    if any(h in low for h in _DIR_HINTS):
-        s += 20
-    if low.endswith(_CODE_EXT):
-        s += 5
-    s -= low.count("/") * 2          # prefer shallower files
-    return s
+def _load_claim_record(
+    store: V2Store,
+    scope: Scope,
+    claim_id: str,
+    version: int,
+    state: str,
+    pinned: int,
+) -> dict[str, Any]:
+    row = store.conn.execute(
+        "SELECT * FROM claim WHERE id = ? AND version = ?",
+        (claim_id, version),
+    ).fetchone()
+    if row is None:
+        return {}
+    conditions = json.loads(row["conditions_json"])
+    predicate = json.loads(row["predicate_json"]) if row["predicate_json"] else None
+
+    # Load supporting evidence
+    ev_rows = store.conn.execute(
+        "SELECT e.id, e.kind, e.origin, e.source_digest, e.excerpt, e.observed_at, s.relation "
+        "FROM support s JOIN evidence e ON e.id = s.evidence_id "
+        "WHERE s.claim_id = ? AND s.version = ? ORDER BY e.observed_at ASC",
+        (claim_id, version),
+    ).fetchall()
+    evidence = [
+        {
+            "id": r["id"],
+            "kind": r["kind"],
+            "origin": r["origin"],
+            "source_digest": r["source_digest"],
+            "excerpt": r["excerpt"],
+            "relation": r["relation"],
+        }
+        for r in ev_rows
+    ]
+
+    # Load bindings from dep table
+    rule_key = f"rule:{claim_id}@{version}"
+    dep_rows = store.conn.execute(
+        "SELECT dependency, role, resolution, provenance FROM dep "
+        "WHERE scope_id = ? AND dependent = ?",
+        (scope.id, rule_key),
+    ).fetchall()
+    symbols: list[str] = []
+    files: list[str] = []
+    resources: list[str] = []
+    unresolved_writers: list[str] = []
+    for d in dep_rows:
+        dep_key = d["dependency"]
+        if dep_key.startswith("symbol:"):
+            sym = dep_key.removeprefix("symbol:")
+            symbols.append(sym)
+            if "::" in sym:
+                files.append(sym.split("::", 1)[0])
+        elif dep_key.startswith("file:"):
+            files.append(dep_key.removeprefix("file:"))
+        elif dep_key.startswith("field:") or dep_key.startswith("resource:"):
+            resources.append(dep_key)
+        if d["resolution"] == "unknown" or d["role"] == "unresolved_writer":
+            unresolved_writers.append(dep_key)
+
+    for s in conditions.get("symbols") or []:
+        if s not in symbols:
+            symbols.append(s)
+            if "::" in s:
+                fpart = s.split("::", 1)[0]
+                if fpart not in files:
+                    files.append(fpart)
+
+    # Load current target + published result for model and trace stages
+    stage_info: dict[str, Optional[dict[str, Any]]] = {"model": None, "trace": None}
+    historical_witnesses: list[dict[str, Any]] = []
+    for stage in ("model", "trace"):
+        trow = store.conn.execute(
+            "SELECT * FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = ?",
+            (scope.id, claim_id, version, stage),
+        ).fetchone()
+        if trow is not None:
+            info: dict[str, Any] = {
+                "stage": stage,
+                "generation": trow["generation"],
+                "input_key": trow["input_key"],
+                "model_digest": trow["model_digest"],
+                "published": trow["published"],
+                "current": False,
+                "verdict": None,
+                "witness": None,
+                "detail": None,
+            }
+            if trow["published"]:
+                rrow = store.conn.execute(
+                    "SELECT * FROM result WHERE id = ? AND input_key = ? AND stage = ?",
+                    (trow["published"], trow["input_key"], stage),
+                ).fetchone()
+                if rrow is not None:
+                    detail = json.loads(rrow["detail_json"])
+                    witness = json.loads(rrow["witness_json"]) if rrow["witness_json"] else None
+                    info["current"] = (scope.index_state == "current")
+                    info["verdict"] = rrow["verdict"]
+                    info["detail"] = detail
+                    info["witness"] = witness
+                    info["coverage_note"] = detail.get("coverage_note")
+                    info["created_at"] = rrow["created_at"]
+            stage_info[stage] = info
+            # Also find latest historical counterexample if current result is absent or now passing
+            if info["verdict"] != "counterexample" and trow["model_digest"]:
+                hrow = store.conn.execute(
+                    "SELECT id, verdict, witness_json, created_at FROM result "
+                    "WHERE stage = ? AND verdict = 'counterexample' "
+                    "AND (manifest_json LIKE ?) ORDER BY created_at DESC LIMIT 1",
+                    (stage, f'%"{claim_id}"%'),
+                ).fetchone()
+                if hrow and hrow["witness_json"]:
+                    historical_witnesses.append({
+                        "result_id": hrow["id"],
+                        "stage": stage,
+                        "verdict": hrow["verdict"],
+                        "historical": True,
+                        "witness": json.loads(hrow["witness_json"]),
+                    })
+
+    # Load disputes / conflicts involving this claim
+    crows = store.conn.execute(
+        "SELECT * FROM conflict_pair WHERE scope_id = ? AND resolved = 0 "
+        "AND ((claim_a = ? AND version_a = ?) OR (claim_b = ? AND version_b = ?))",
+        (scope.id, claim_id, version, claim_id, version),
+    ).fetchall()
+    disputes = [dict(r) for r in crows]
+
+    rendering, impl_established = render_evidence_summary(
+        stage_info["model"],
+        stage_info["trace"],
+        claim_state=state,
+        index_state=scope.index_state,
+        unresolved_writers=unresolved_writers,
+    )
+
+    witness = None
+    if stage_info["model"] and stage_info["model"].get("witness"):
+        witness = stage_info["model"]["witness"]
+    elif stage_info["trace"] and stage_info["trace"].get("witness"):
+        witness = stage_info["trace"]["witness"]
+
+    return {
+        "claim_id": claim_id,
+        "version": version,
+        "kind": row["kind"],
+        "wording": row["wording"],
+        "predicate": predicate,
+        "scope": conditions.get("scope") or "",
+        "exception": conditions.get("exception"),
+        "conditions": conditions,
+        "authority": row["authority"],
+        "state": state,
+        "pinned": bool(pinned),
+        "prior_version": row["prior_version"],
+        "created_at": row["created_at"],
+        "symbols": sorted(set(symbols)),
+        "files": sorted(set(files)),
+        "resources": sorted(set(resources)),
+        "evidence": evidence,
+        "model_status": stage_info["model"],
+        "trace_status": stage_info["trace"],
+        "evidence_summary": rendering,
+        "establishes_impl_behavior": impl_established,
+        "witness": witness,
+        "historical_witnesses": historical_witnesses[:1],
+        "disputes": disputes,
+        "unresolved_writers": unresolved_writers,
+        "snapshot": scope.snapshot,
+    }
 
 
-def gather(root: Path, max_chars: int = 140_000, per_file: int = 6_000) -> str:
-    files = _tracked_files(root)
-    tree = "\n".join(files[:1000])
-    parts = [f"# REPO: {root.name}\n# FILE TREE ({len(files)} files)\n{tree}\n"]
-    budget = max_chars - len(parts[0])
-    for f in sorted(files, key=_score, reverse=True):
-        if budget <= 0:
-            break
-        if not f.lower().endswith(_CODE_EXT):
+def _find_related_keys(
+    store: V2Store,
+    scope: Scope,
+    target_file: Optional[str],
+    target_symbol: Optional[str],
+) -> tuple[set[str], set[str], list[dict[str, Any]]]:
+    """Traverse exact file, symbol, and shared-resource dependency edges.
+
+    Returns `(direct_keys, resource_linked_keys, shared_writers)`.
+    A writer to the same resource (e.g. SQL table or state field) links claims
+    even without a direct call edge!
+    """
+    direct_keys: set[str] = set()
+    if target_file:
+        direct_keys.add(f"file:{target_file}")
+        # Include all symbols defined in target_file
+        rows = store.conn.execute(
+            "SELECT key FROM node WHERE scope_id = ? AND path = ?",
+            (scope.id, target_file),
+        ).fetchall()
+        for r in rows:
+            direct_keys.add(r["key"])
+    if target_symbol:
+        key = target_symbol if target_symbol.startswith("symbol:") else f"symbol:{target_symbol}"
+        direct_keys.add(key)
+
+    # Expand through shared resources (field:/resource: nodes read or written by direct symbols)
+    resources: set[str] = set()
+    if direct_keys:
+        placeholders = ",".join("?" * len(direct_keys))
+        # Direct keys depend on resources, OR resources depend on writers (direct keys)
+        dep_rows = store.conn.execute(
+            f"SELECT dependent, dependency, role FROM dep WHERE scope_id = ? "
+            f"AND (dependent IN ({placeholders}) OR dependency IN ({placeholders}))",
+            (scope.id, *direct_keys, *direct_keys),
+        ).fetchall()
+        for r in dep_rows:
+            for endpoint in (r["dependent"], r["dependency"]):
+                if endpoint.startswith("field:") or endpoint.startswith("resource:"):
+                    resources.add(endpoint)
+
+    resource_linked_keys: set[str] = set(resources)
+    shared_writers: list[dict[str, Any]] = []
+    if resources:
+        placeholders = ",".join("?" * len(resources))
+        w_rows = store.conn.execute(
+            f"SELECT dependent, dependency, role, resolution, provenance FROM dep "
+            f"WHERE scope_id = ? AND (dependent IN ({placeholders}) OR dependency IN ({placeholders}))",
+            (scope.id, *resources, *resources),
+        ).fetchall()
+        for r in w_rows:
+            for ep in (r["dependent"], r["dependency"]):
+                resource_linked_keys.add(ep)
+                if ep.startswith("symbol:") and "::" in ep:
+                    resource_linked_keys.add(f"file:{ep.removeprefix('symbol:').split('::', 1)[0]}")
+            if r["role"] in ("writes", "mutates", "unresolved_writer", "reads"):
+                shared_writers.append({
+                    "resource": r["dependent"] if r["dependent"].startswith(("field:", "resource:")) else r["dependency"],
+                    "actor": r["dependency"] if r["dependent"].startswith(("field:", "resource:")) else r["dependent"],
+                    "role": r["role"],
+                    "resolution": r["resolution"],
+                    "provenance": r["provenance"],
+                })
+
+    return direct_keys, resource_linked_keys, shared_writers
+
+
+def _item_char_cost(item: dict[str, Any]) -> int:
+    parts = [
+        item.get("claim_id", ""),
+        item.get("wording", ""),
+        item.get("scope", ""),
+        str(item.get("exception") or ""),
+        item.get("evidence_summary", ""),
+    ]
+    if item.get("witness"):
+        parts.append(canonical_json(item["witness"])[:300])
+    return sum(len(p) for p in parts) + 48
+
+
+def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dict[str, Any]:
+    """Never truncate negation or exceptions. If over budget, return ID + expand flag."""
+    if expand_required:
+        return {
+            "claim_id": item["claim_id"],
+            "version": item["version"],
+            "kind": item["kind"],
+            "authority": item["authority"],
+            "state": item["state"],
+            "pinned": item["pinned"],
+            "expand_before_relying": True,
+            "notice": "Mandatory rule exceeds context budget; run `omni-memory context --claim "
+            f"{item['claim_id']} --json` before relying.",
+            "evidence_summary": item["evidence_summary"],
+            "snapshot": item["snapshot"],
+        }
+    return {
+        "claim_id": item["claim_id"],
+        "version": item["version"],
+        "kind": item["kind"],
+        "wording": item["wording"],
+        "scope": item["scope"],
+        "exception": item["exception"],
+        "authority": item["authority"],
+        "state": item["state"],
+        "pinned": item["pinned"],
+        "symbols": item["symbols"],
+        "files": item["files"],
+        "evidence": item["evidence"][:3],
+        "model_status": _slim_stage(item["model_status"]),
+        "trace_status": _slim_stage(item["trace_status"]),
+        "evidence_summary": item["evidence_summary"],
+        "establishes_impl_behavior": item["establishes_impl_behavior"],
+        "witness": item["witness"],
+        "disputes": item["disputes"],
+        "unresolved_writers": item["unresolved_writers"],
+        "snapshot": item["snapshot"],
+    }
+
+
+def _slim_stage(st: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    if not st:
+        return None
+    return {
+        "stage": st["stage"],
+        "generation": st["generation"],
+        "current": st["current"],
+        "verdict": st["verdict"],
+        "model_digest": st["model_digest"],
+    }
+
+
+def _input_digests_for_receipt(
+    store: V2Store,
+    scope: Scope,
+    items: list[dict[str, Any]],
+    target_file: Optional[str],
+    repo_root: Optional[Path],
+) -> dict[str, str]:
+    files: set[str] = set()
+    if target_file:
+        files.add(target_file)
+    for it in items:
+        for f in it.get("files") or []:
+            files.add(f)
+    digests: dict[str, str] = {}
+    if repo_root:
+        for f in sorted(files):
+            p = repo_root / f
+            digests[f] = gitmeta.file_sha256(p) if p.is_file() else "MISSING"
+    else:
+        for f in sorted(files):
+            node = store.get_node(scope.id, f"file:{f}")
+            digests[f] = node["digest"] if node else "UNINDEXED"
+    return digests
+
+
+def query_context(
+    store: V2Store,
+    scope: Scope,
+    *,
+    repo_root: Optional[Path] = None,
+    file_path: Optional[str] = None,
+    symbol: Optional[str] = None,
+    query: Optional[str] = None,
+    budget_chars: int = config.DEFAULT_CONTEXT_CHARS,
+    max_items: int = 5,
+) -> dict[str, Any]:
+    """Select applicable obligations, exceptions, disputes, witnesses, and rationale."""
+    norm_file = gitmeta.normalize_rel_path(file_path, repo_root) if (file_path and repo_root) else file_path
+    norm_symbol = symbol.strip() if symbol else None
+    if norm_symbol and "::" in norm_symbol and repo_root:
+        fp, qn = norm_symbol.split("::", 1)
+        nfp = gitmeta.normalize_rel_path(fp, repo_root)
+        if nfp:
+            norm_symbol = f"{nfp}::{qn}"
+
+    direct_keys, resource_keys, shared_writers = _find_related_keys(store, scope, norm_file, norm_symbol)
+
+    def _rule_keys_for_deps(keys: set[str]) -> set[tuple[str, int]]:
+        if not keys:
+            return set()
+        ph = ",".join("?" * len(keys))
+        r_rows = store.conn.execute(
+            f"SELECT DISTINCT dependent FROM dep WHERE scope_id = ? "
+            f"AND dependency IN ({ph}) AND dependent LIKE 'rule:%'",
+            (scope.id, *keys),
+        ).fetchall()
+        out: set[tuple[str, int]] = set()
+        for rr in r_rows:
+            dep_k = rr["dependent"].removeprefix("rule:")
+            if "@" in dep_k:
+                cid, vs = dep_k.rsplit("@", 1)
+                try:
+                    out.add((cid, int(vs)))
+                except ValueError:
+                    pass
+        return out
+
+    direct_pairs = _rule_keys_for_deps(direct_keys)
+    resource_pairs = _rule_keys_for_deps(resource_keys) - direct_pairs
+
+    def _load_active_pairs(pairs: set[tuple[str, int]], tier: str) -> list[dict[str, Any]]:
+        if not pairs:
+            return []
+        loaded_list: list[dict[str, Any]] = []
+        for cid, ver in sorted(pairs):
+            arow = store.conn.execute(
+                "SELECT state, pinned FROM active WHERE scope_id = ? AND claim_id = ? AND version = ? "
+                "AND state IN ('active','disputed','candidate')",
+                (scope.id, cid, ver),
+            ).fetchone()
+            if arow is None:
+                continue
+            item = _load_claim_record(store, scope, cid, ver, arow["state"], int(arow["pinned"]))
+            if item:
+                item["_match_tier"] = tier
+                loaded_list.append(item)
+        return loaded_list
+
+    # Tier 1 & Tier 2: O(bound claims) via reverse_dep index — avoids O(N) full scan on 1,000+ claims!
+    direct_hits: list[dict[str, Any]] = _load_active_pairs(direct_pairs, "direct")
+    resource_hits: list[dict[str, Any]] = _load_active_pairs(resource_pairs, "resource")
+    already_seen = {(it["claim_id"], it["version"]) for it in direct_hits + resource_hits}
+
+    def _priority_key(it: dict[str, Any]) -> tuple:
+        # Broken requirement / counterexample first, then disputed, then active rule with exception/pin, then others
+        is_violation = 0 if (it.get("model_status") or {}).get("verdict") == "counterexample" else 1
+        is_disputed = 0 if it["state"] == "disputed" or it["disputes"] else 1
+        is_rule = 0 if it["kind"] == "rule" else 1
+        is_pinned = 0 if it["pinned"] else 1
+        is_user = 0 if it["authority"] in ("user_stated", "project_contract") else 1
+        return (is_violation, is_disputed, is_rule, is_pinned, is_user, it["claim_id"], -it["version"])
+
+    direct_hits.sort(key=_priority_key)
+    resource_hits.sort(key=_priority_key)
+
+    # Tier 3: Lexical fallback ONLY when query is given and space remains, OR when unfocused.
+    # Uses ONE lightweight SQL JOIN and loads full claim records ONLY for top winners!
+    lexical_hits: list[dict[str, Any]] = []
+    need_lexical = (
+        (bool(query) and (not norm_file or len(direct_hits) + len(resource_hits) < max_items))
+        or (not norm_file and not norm_symbol and not query)
+    )
+    if need_lexical:
+        light_rows = store.conn.execute(
+            "SELECT a.claim_id, a.version, a.state, a.pinned, c.kind, c.wording, c.conditions_json "
+            "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
+            "WHERE a.scope_id = ? AND a.state IN ('active','disputed','candidate') "
+            "ORDER BY a.pinned DESC, a.claim_id ASC, a.version DESC",
+            (scope.id,),
+        ).fetchall()
+        light_candidates: list[dict[str, Any]] = []
+        for lr in light_rows:
+            pair = (lr["claim_id"], int(lr["version"]))
+            if pair in already_seen:
+                continue
+            cond = json.loads(lr["conditions_json"])
+            syms = cond.get("symbols") or []
+            files_list = list(cond.get("files") or [])
+            for s in syms:
+                if "::" in s:
+                    files_list.append(s.split("::", 1)[0])
+            light_candidates.append({
+                "claim_id": lr["claim_id"],
+                "version": int(lr["version"]),
+                "state": lr["state"],
+                "pinned": int(lr["pinned"]),
+                "kind": lr["kind"],
+                "wording": lr["wording"],
+                "scope": cond.get("scope") or "",
+                "exception": cond.get("exception"),
+                "symbols": syms,
+                "files": files_list,
+            })
+
+        if query and light_candidates:
+            # When focused on a specific file/symbol, only include lexical hits that don't belong to
+            # a DIFFERENT bound file/symbol (prevents cross-domain noise on e.g. unrelated `inventory.hold`!)
+            if norm_file or norm_symbol:
+                unanchored = [
+                    c for c in light_candidates
+                    if not c["symbols"] and not c["files"]
+                ]
+                scored = rank.rank_lexical(unanchored, query)
+            else:
+                scored = rank.rank_lexical(light_candidates, query)
+            for score, cand in scored[: max_items * 3]:
+                full = _load_claim_record(store, scope, cand["claim_id"], cand["version"], cand["state"], cand["pinned"])
+                if full:
+                    full["_match_tier"] = "lexical"
+                    full["_lexical_score"] = round(score, 4)
+                    lexical_hits.append(full)
+        elif not norm_file and not norm_symbol and not query:
+            for cand in light_candidates[: max_items * 4]:
+                full = _load_claim_record(store, scope, cand["claim_id"], cand["version"], cand["state"], cand["pinned"])
+                if full:
+                    full["_match_tier"] = "scope"
+                    lexical_hits.append(full)
+            lexical_hits.sort(key=_priority_key)
+
+    ordered = direct_hits + resource_hits + lexical_hits
+
+    # Apply budget and max_items with mandatory overflow cursor (never silently drop or truncate!)
+    selected: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    used_chars = 0
+
+    for idx, it in enumerate(ordered):
+        is_mandatory = (
+            it.get("_match_tier") in ("direct", "resource")
+            and it["kind"] == "rule"
+            and it["state"] in ("active", "disputed")
+        )
+        cost = _item_char_cost(it)
+        if len(selected) >= max_items:
+            overflow.append(it)
             continue
-        try:
-            text = (root / f).read_text(encoding="utf-8", errors="ignore")[:per_file]
-        except Exception:  # noqa: BLE001
+        if used_chars + cost > budget_chars:
+            if is_mandatory:
+                # Never truncate negation or exceptions: emit expand-before-relying pointer
+                selected.append(_compact_item(it, expand_required=True))
+                overflow.append(it)
+                used_chars += 120
+            else:
+                overflow.append(it)
             continue
-        chunk = f"\n\n# FILE: {f}\n{text}"
-        if len(chunk) > budget:
-            chunk = chunk[:budget]
-        parts.append(chunk)
-        budget -= len(chunk)
-    return "".join(parts)
+        selected.append(_compact_item(it, expand_required=False))
+        used_chars += cost
+
+    cursor_token = None
+    if overflow:
+        cursor_token = store.put_receipt(
+            scope.id,
+            "cursor",
+            {
+                "snapshot": scope.snapshot,
+                "remaining": [
+                    {"claim_id": it["claim_id"], "version": it["version"], "state": it["state"], "pinned": int(it["pinned"])}
+                    for it in overflow
+                ],
+                "budget_chars": budget_chars,
+                "max_items": max_items,
+            },
+        )
+
+    # Identify source-backed pointers for the active file even when no claims exist yet (H08!)
+    source_pointers: list[dict[str, Any]] = []
+    if norm_file:
+        f_rows = store.conn.execute(
+            "SELECT key, digest, path, facts_json FROM node WHERE scope_id = ? AND path = ? ORDER BY key",
+            (scope.id, norm_file),
+        ).fetchall()
+        for r in f_rows[:20]:
+            facts = json.loads(r["facts_json"])
+            source_pointers.append({
+                "key": r["key"],
+                "path": r["path"],
+                "digest": r["digest"],
+                "kind": facts.get("kind"),
+                "line_start": facts.get("line_start"),
+                "line_end": facts.get("line_end"),
+                "file_role": facts.get("file_role"),
+            })
+
+    # Coverage gaps & modeling requests
+    gaps: list[str] = []
+    if scope.index_state != "current":
+        gaps.append(f"index_state:{scope.index_state}")
+    unresolved_edges = [w for w in shared_writers if w.get("resolution") == "unknown"]
+    for uw in unresolved_edges:
+        gaps.append(f"unresolved_writer:{uw['actor']}->{uw['resource']}")
+    modeling_requests = [
+        {"claim_id": it["claim_id"], "version": it["version"], "wording": it["wording"]}
+        for it in ordered
+        if (it.get("conditions") or {}).get("modeling_requested") and not (it.get("model_status") or {}).get("published")
+    ]
+
+    # Issue an opaque session-scoped receipt referencing immutable input keys & versions
+    input_digests = _input_digests_for_receipt(store, scope, ordered[: len(selected)], norm_file, repo_root)
+    receipt_payload = {
+        "scope_id": scope.id,
+        "worktree": scope.worktree,
+        "ref": scope.ref,
+        "snapshot": scope.snapshot,
+        "index_state": scope.index_state,
+        "file": norm_file,
+        "symbol": norm_symbol,
+        "claim_versions": [
+            {
+                "claim_id": it["claim_id"],
+                "version": it["version"],
+                "state": it["state"],
+                "model_published": (it.get("model_status") or {}).get("published") if isinstance(it.get("model_status"), dict) else None,
+            }
+            for it in ordered[: len(selected)]
+        ],
+        "file_digests": input_digests,
+    }
+    receipt_token = store.put_receipt(scope.id, "receipt", receipt_payload)
+
+    return {
+        "items": selected,
+        "total_matched": len(ordered),
+        "overflow_count": len(overflow),
+        "cursor": cursor_token,
+        "receipt": receipt_token,
+        "focus": {"file": norm_file, "symbol": norm_symbol, "query": query},
+        "source_pointers": source_pointers,
+        "shared_writers": shared_writers[:20],
+        "modeling_requests": modeling_requests[:5],
+        "gaps": gaps,
+        "budget": {"limit_chars": budget_chars, "used_chars": used_chars},
+    }
+
+
+def resume_cursor(store: V2Store, scope: Scope, cursor_token: str) -> dict[str, Any]:
+    """Resume an overflow cursor on the same snapshot or report staleness."""
+    rec = store.get_receipt(cursor_token, kind="cursor")
+    if rec is None or rec["scope_id"] != scope.id:
+        return {"valid": False, "reason": "cursor_expired_or_unknown", "items": [], "overflow_count": 0, "cursor": None}
+    payload = rec["payload"]
+    if payload["snapshot"] != scope.snapshot:
+        return {
+            "valid": False,
+            "reason": "snapshot_changed_pull_fresh_context",
+            "expected_snapshot": payload["snapshot"],
+            "current_snapshot": scope.snapshot,
+            "items": [],
+            "overflow_count": len(payload["remaining"]),
+            "cursor": None,
+        }
+    remaining = payload["remaining"]
+    max_items = int(payload.get("max_items", 5))
+    page = remaining[:max_items]
+    rest = remaining[max_items:]
+    items = []
+    for entry in page:
+        full = _load_claim_record(
+            store, scope, entry["claim_id"], int(entry["version"]), entry["state"], int(entry["pinned"])
+        )
+        if full:
+            items.append(_compact_item(full, expand_required=False))
+    next_cursor = None
+    if rest:
+        next_cursor = store.put_receipt(
+            scope.id,
+            "cursor",
+            {**payload, "remaining": rest},
+        )
+    return {
+        "valid": True,
+        "items": items,
+        "overflow_count": len(rest),
+        "cursor": next_cursor,
+        "snapshot": scope.snapshot,
+    }
+
+
+def revalidate_receipt(
+    store: V2Store,
+    scope: Scope,
+    receipt_token: str,
+    *,
+    repo_root: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Revalidate a previously issued receipt before applying a consequential edit."""
+    rec = store.get_receipt(receipt_token, kind="receipt")
+    if rec is None:
+        return {"valid": False, "reason": "receipt_expired_or_unknown", "mismatches": ["receipt_not_found"]}
+    if rec["scope_id"] != scope.id:
+        return {"valid": False, "reason": "scope_mismatch", "mismatches": ["different_scope"]}
+    payload = rec["payload"]
+    mismatches: list[str] = []
+
+    # Check live file bytes (catches successive dirty edits!)
+    if repo_root:
+        for rel, old_digest in (payload.get("file_digests") or {}).items():
+            p = repo_root / rel
+            cur_digest = gitmeta.file_sha256(p) if p.is_file() else "MISSING"
+            if cur_digest != old_digest:
+                mismatches.append(f"file_changed:{rel}")
+
+    if payload.get("snapshot") != scope.snapshot:
+        mismatches.append("snapshot_changed")
+
+    # Check active claim versions and published evidence pointers
+    for cv in payload.get("claim_versions") or []:
+        row = store.conn.execute(
+            "SELECT version, state FROM active WHERE scope_id = ? AND claim_id = ? AND version = ?",
+            (scope.id, cv["claim_id"], cv["version"]),
+        ).fetchone()
+        if row is None or row["state"] != cv["state"]:
+            mismatches.append(f"claim_state_changed:{cv['claim_id']}@{cv['version']}")
+        trow = store.conn.execute(
+            "SELECT published FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
+            (scope.id, cv["claim_id"], cv["version"]),
+        ).fetchone()
+        cur_pub = trow["published"] if trow else None
+        if cur_pub != cv.get("model_published"):
+            mismatches.append(f"model_evidence_changed:{cv['claim_id']}@{cv['version']}")
+
+    return {
+        "valid": len(mismatches) == 0,
+        "receipt": receipt_token,
+        "snapshot": scope.snapshot,
+        "expected_snapshot": payload.get("snapshot"),
+        "mismatches": mismatches,
+        "action": "proceed" if not mismatches else "pull_fresh_context",
+    }
+
+
+def get_claim_detail(store: V2Store, scope: Scope, claim_id: str) -> Optional[dict[str, Any]]:
+    """Return full detail for `context --claim ID --json`, including readable TLA+ and config."""
+    rows = store.conn.execute(
+        "SELECT version, state, pinned FROM active WHERE scope_id = ? AND claim_id = ? "
+        "ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'disputed' THEN 1 WHEN 'candidate' THEN 2 ELSE 3 END, version DESC",
+        (scope.id, claim_id),
+    ).fetchall()
+    if not rows:
+        return None
+    primary = rows[0]
+    detail = _load_claim_record(
+        store, scope, claim_id, int(primary["version"]), primary["state"], int(primary["pinned"])
+    )
+    detail["all_versions"] = [
+        {"version": int(r["version"]), "state": r["state"], "pinned": bool(r["pinned"])}
+        for r in rows
+    ]
+    # Include readable TLA+ and configuration if a model is linked
+    model_digest = (detail.get("model_status") or {}).get("model_digest")
+    if model_digest:
+        mrow = store.conn.execute("SELECT * FROM model WHERE digest = ?", (model_digest,)).fetchone()
+        if mrow is not None:
+            ir = json.loads(mrow["ir_json"])
+            detail["model_ir"] = ir
+            detail["model_bounds"] = json.loads(mrow["bounds_json"])
+            try:
+                from . import tla
+                compiled = tla.compile_ir(ir)
+                detail["tla_source"] = compiled.tla_source
+                detail["tla_cfg"] = compiled.cfg_source
+                detail["source_map"] = compiled.source_map
+            except Exception:
+                pass
+    return detail
+
+
+def export_scope_claims(store: V2Store, scope: Scope) -> dict[str, Any]:
+    """Export scoped claims excluding raw prompts for rollback/portability (Section 9)."""
+    rows = store.conn.execute(
+        "SELECT claim_id, version, state, pinned FROM active WHERE scope_id = ? "
+        "ORDER BY claim_id ASC, version ASC",
+        (scope.id,),
+    ).fetchall()
+    claims = []
+    for r in rows:
+        full = _load_claim_record(
+            store, scope, r["claim_id"], int(r["version"]), r["state"], int(r["pinned"])
+        )
+        if full:
+            # Strip any excerpt longer than 240 chars and never include raw prompts
+            full["evidence"] = [
+                {k: v for k, v in ev.items() if k != "raw_prompt"}
+                for ev in full["evidence"]
+            ]
+            claims.append(full)
+    return {
+        "scope": {
+            "id": scope.id,
+            "worktree": scope.worktree,
+            "ref": scope.ref,
+            "snapshot": scope.snapshot,
+            "index_state": scope.index_state,
+        },
+        "claims": claims,
+        "count": len(claims),
+    }

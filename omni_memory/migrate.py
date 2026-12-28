@@ -1,0 +1,506 @@
+"""Read-only V1 SQLite store migration, verification, and rollback support.
+
+Enforces Section 9 & H03 strictly:
+- Accesses V1 `.omni-memory/omni.db` strictly read-only via SQLite URI
+  `?mode=ro` and takes a consistent SQLite backup snapshot including committed
+  WAL state. Never constructs V1 `Store` (whose startup mutates/sweeps data).
+- Never modifies V1 database bytes (verified by before/after SHA-256).
+- Deterministic source-store namespace + legacy ID aliases -> zero duplicates
+  on repeated import.
+- Preserves protected flags (`pinned=1`), unresolved conflict pairs, author,
+  branch, supersession links, and timestamps without granting formal authority.
+- Maps active decisions/gotchas to legacy observations or candidate rules;
+  abandoned/superseded rows stay inactive (`retired`), never resurrected.
+- Excludes API keys, unrelated global memories, and raw session text.
+- Atomic publish of validated database + migration receipt + AGENTS.md single
+  managed-block removal preview.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+from . import claims, gitmeta
+from .store import Scope, V2Store, canonical_json, new_id, now_ms, sha256_text
+
+
+MANAGED_START = "<!-- OMNI-MEMORY:START"
+MANAGED_END = "<!-- OMNI-MEMORY:END -->"
+
+V1_CANDIDATE_RULE_KINDS = frozenset({"decision", "gotcha", "feedback"})
+V1_OBSERVATION_KINDS = frozenset({"concept", "flow", "event", "endpoint", "db", "component", "fact", "user"})
+V1_SKIP_SENSITIVE_KINDS = frozenset()
+
+
+class MigrationError(RuntimeError):
+    pass
+
+
+def _file_digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _consistent_readonly_snapshot(v1_db: Path, dst_path: Path) -> None:
+    """Take a consistent SQLite backup of V1 (including committed WAL) without mutating V1."""
+    if not v1_db.is_file():
+        raise MigrationError(f"V1 database not found: {v1_db}")
+    # Open strictly read-only. If -wal exists, SQLite reads committed WAL frames cleanly
+    # when immutable is NOT set; if directory is read-only without shm, fallback to immutable.
+    uri = f"file:{v1_db.resolve().as_posix()}?mode=ro"
+    src_conn: Optional[sqlite3.Connection] = None
+    dst_conn: Optional[sqlite3.Connection] = None
+    try:
+        try:
+            src_conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        except sqlite3.OperationalError:
+            src_conn = sqlite3.connect(f"{uri}&immutable=1", uri=True, timeout=5.0)
+        dst_conn = sqlite3.connect(str(dst_path))
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+    except sqlite3.Error as exc:
+        raise MigrationError(f"Failed to take safe read-only SQLite snapshot of {v1_db}: {exc}") from exc
+    finally:
+        if dst_conn is not None:
+            dst_conn.close()
+        if src_conn is not None:
+            src_conn.close()
+
+
+def _parse_json_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    try:
+        parsed = json.loads(str(raw))
+        return [str(x) for x in parsed] if isinstance(parsed, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def preview_v1(v1_db: Path) -> dict[str, Any]:
+    """Read-only preview of a V1 store grouped by branch, status, kind, and protection."""
+    with tempfile.TemporaryDirectory(prefix="omni-v1-preview-") as tmp:
+        snap = Path(tmp) / "v1_snapshot.db"
+        _consistent_readonly_snapshot(v1_db, snap)
+        conn = sqlite3.connect(str(snap))
+        conn.row_factory = sqlite3.Row
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "memory" not in tables:
+                raise MigrationError(f"File {v1_db} does not contain a V1 'memory' table.")
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(memory)")}
+            rows = conn.execute("SELECT * FROM memory").fetchall()
+            by_branch: dict[str, int] = {}
+            by_status: dict[str, int] = {}
+            by_kind: dict[str, int] = {}
+            protected_count = 0
+            secret_rows = 0
+            malformed_protected = 0
+
+            for r in rows:
+                rd = dict(r)
+                br = str(rd.get("branch") or "main")
+                st = str(rd.get("status") or "active")
+                kd = str(rd.get("kind") or "fact")
+                prot = bool(rd.get("protected", 0))
+                text = str(rd.get("text") or "")
+                by_branch[br] = by_branch.get(br, 0) + 1
+                by_status[st] = by_status.get(st, 0) + 1
+                by_kind[kd] = by_kind.get(kd, 0) + 1
+                if prot:
+                    protected_count += 1
+                    if not text.strip():
+                        malformed_protected += 1
+                if claims.contains_secret(text):
+                    secret_rows += 1
+
+            conflict_count = 0
+            if "conflicts" in tables:
+                conflict_count = int(
+                    conn.execute("SELECT COUNT(*) FROM conflicts WHERE COALESCE(resolved,0)=0").fetchone()[0]
+                )
+
+            return {
+                "v1_path": str(v1_db.resolve()),
+                "total_rows": len(rows),
+                "by_branch": by_branch,
+                "by_status": by_status,
+                "by_kind": by_kind,
+                "protected_count": protected_count,
+                "unresolved_conflicts": conflict_count,
+                "secret_rows_flagged": secret_rows,
+                "malformed_protected": malformed_protected,
+                "columns": sorted(cols),
+            }
+        finally:
+            conn.close()
+
+
+def preview_agents_md_cleanup(repo_root: Path) -> dict[str, Any]:
+    """Read-only preview of removing a single well-formed V1 managed block from AGENTS.md.
+
+    Section 1.4 & 9: Keep human-authored content. If markers are malformed or
+    duplicated, leave the file alone.
+    """
+    path = repo_root / "AGENTS.md"
+    if not path.is_file():
+        return {"exists": False, "action": "none", "reason": "AGENTS.md not found"}
+    text = path.read_text(encoding="utf-8", errors="replace")
+    starts = [m.start() for m in re.finditer(re.escape(MANAGED_START), text)]
+    ends = [m.end() for m in re.finditer(re.escape(MANAGED_END), text)]
+    if not starts and not ends:
+        return {"exists": True, "action": "none", "reason": "No V1 managed block present"}
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        return {
+            "exists": True,
+            "action": "leave_untouched",
+            "reason": f"Malformed V1 markers (starts={len(starts)}, ends={len(ends)}); refusing automatic edit.",
+        }
+    before = text[: starts[0]].rstrip()
+    after = text[ends[0] :].lstrip()
+    cleaned = "\n\n".join(part for part in (before, after) if part) + ("\n" if (before or after) else "")
+    return {
+        "exists": True,
+        "action": "preview_remove_v1_block",
+        "removed_chars": ends[0] - starts[0],
+        "preserved_human_chars": len(cleaned),
+        "preview_after": cleaned,
+    }
+
+
+def _map_v1_row(row: dict[str, Any]) -> tuple[str, str, Optional[str]]:
+    """Map V1 `(kind, status)` -> `(v2_kind, v2_active_state, skip_reason)`."""
+    text = str(row.get("text") or "").strip()
+    prot = bool(row.get("protected", 0))
+    if not text:
+        if prot:
+            raise MigrationError(f"Malformed protected V1 row id={row.get('id')!r}: empty text.")
+        return ("observation", "retired", "empty_text")
+    if claims.contains_secret(text) and not prot:
+        return ("observation", "retired", "excluded_secret_payload")
+
+    v1_status = str(row.get("status") or "active").lower()
+    v1_kind = str(row.get("kind") or "fact").lower()
+
+    if v1_kind in V1_CANDIDATE_RULE_KINDS:
+        v2_kind = "rule"
+    elif v1_kind == "assumption":
+        v2_kind = "hypothesis"
+    elif v1_kind in V1_OBSERVATION_KINDS:
+        v2_kind = "observation"
+    else:
+        v2_kind = "observation"
+
+    if v1_status in ("abandoned", "superseded"):
+        v2_state = "retired"
+    elif v1_status in ("active", "merged"):
+        # Legacy rules import as candidate rules (no unearned formal authority),
+        # observations import as active legacy observations.
+        v2_state = "candidate" if v2_kind in ("rule", "hypothesis") else "active"
+    else:
+        v2_state = "retired"
+
+    return (v2_kind, v2_state, None)
+
+
+def import_v1_store(
+    target_db_path: Path,
+    v1_db: Path,
+    repo_root: Path,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Import a V1 store into V2 atomically via temporary validated database.
+
+    Repeating the import on the same V1 snapshot creates ZERO duplicate claims.
+    """
+    v1_resolved = v1_db.resolve()
+    v1_sha_before = _file_digest(v1_resolved)
+    preview = preview_v1(v1_resolved)
+
+    if preview["malformed_protected"] > 0:
+        raise MigrationError(
+            f"Blocked cutover: {preview['malformed_protected']} malformed protected row(s) in {v1_resolved}."
+        )
+
+    agents_preview = preview_agents_md_cleanup(repo_root)
+    if dry_run:
+        return {
+            "dry_run": True,
+            "preview": preview,
+            "agents_md_preview": agents_preview,
+            "v1_sha256": v1_sha_before,
+        }
+
+    source_store_ns = hashlib.sha256(f"v1:{v1_resolved.as_posix()}".encode("utf-8")).hexdigest()[:16]
+    target_db_path = target_db_path.resolve()
+    target_db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="omni-v2-migrate-") as tmp:
+        tmp_dir = Path(tmp)
+        v1_snap = tmp_dir / "v1_snap.db"
+        _consistent_readonly_snapshot(v1_resolved, v1_snap)
+
+        # Build into a temporary copy of existing target V2 DB (if any), validate, then atomically replace!
+        staging_db = tmp_dir / "staging_v2.db"
+        if target_db_path.is_file():
+            # Consistent backup of existing V2 DB into staging
+            src_v2 = sqlite3.connect(str(target_db_path))
+            dst_v2 = sqlite3.connect(str(staging_db))
+            try:
+                src_v2.backup(dst_v2)
+            finally:
+                dst_v2.close()
+                src_v2.close()
+
+        v1_conn = sqlite3.connect(str(v1_snap))
+        v1_conn.row_factory = sqlite3.Row
+        v2_store = V2Store(staging_db, repo_root=repo_root)
+        try:
+            v1_rows = [dict(r) for r in v1_conn.execute("SELECT * FROM memory ORDER BY created ASC, id ASC").fetchall()]
+            tables = {r[0] for r in v1_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            v1_conflicts = (
+                [dict(r) for r in v1_conn.execute("SELECT * FROM conflicts WHERE COALESCE(resolved,0)=0").fetchall()]
+                if "conflicts" in tables
+                else []
+            )
+
+            snap_tok = gitmeta.snapshot_token(repo_root)
+            worktree = str(repo_root.resolve())
+            imported_new = 0
+            already_imported = 0
+            skipped: list[dict[str, Any]] = []
+            protected_preserved = 0
+            legacy_to_v2: dict[str, tuple[str, int, str]] = {}  # legacy_id -> (claim_id, version, scope_id)
+
+            with v2_store.transaction():
+                for row in v1_rows:
+                    legacy_id = str(row.get("id") or "")
+                    if not legacy_id:
+                        if row.get("protected"):
+                            raise MigrationError("Malformed protected V1 row with missing id.")
+                        skipped.append({"legacy_id": None, "reason": "missing_id"})
+                        continue
+
+                    branch = str(row.get("branch") or "main")
+                    scope = v2_store.ensure_scope(worktree, branch, snap_tok, index_state="partial")
+                    claim_id = f"legacy.{source_store_ns}.{legacy_id}"
+
+                    # Check idempotency via legacy_alias
+                    existing_alias = v2_store.conn.execute(
+                        "SELECT claim_id, version FROM legacy_alias WHERE source_store = ? AND legacy_id = ?",
+                        (source_store_ns, legacy_id),
+                    ).fetchone()
+                    if existing_alias is not None:
+                        already_imported += 1
+                        if row.get("protected"):
+                            protected_preserved += 1
+                        legacy_to_v2[legacy_id] = (existing_alias["claim_id"], int(existing_alias["version"]), scope.id)
+                        continue
+
+                    v2_kind, v2_state, skip_reason = _map_v1_row(row)
+                    if skip_reason is not None:
+                        skipped.append({"legacy_id": legacy_id, "reason": skip_reason})
+                        continue
+
+                    raw_text = str(row.get("text") or "").strip()
+                    clean_text, had_sec = claims.redact_secrets(raw_text)
+                    files_list = _parse_json_list(row.get("files"))
+                    symbols_list = _parse_json_list(row.get("symbols"))
+                    blob_shas = _parse_json_dict(row.get("blob_shas"))
+                    pinned = 1 if row.get("protected") else 0
+                    if pinned:
+                        protected_preserved += 1
+
+                    # Resolve file/symbol anchors against current repo without inventing matches
+                    resolved_files: list[str] = []
+                    unbound_anchors: list[str] = []
+                    for f in files_list:
+                        norm = gitmeta.normalize_rel_path(f, repo_root)
+                        if norm and (repo_root / norm).is_file():
+                            resolved_files.append(norm)
+                        else:
+                            unbound_anchors.append(f)
+
+                    created_ms = int(float(row.get("created") or 0) * 1000) or now_ms()
+                    legacy_meta = {
+                        "legacy_id": legacy_id,
+                        "source_store": source_store_ns,
+                        "v1_kind": row.get("kind"),
+                        "v1_status": row.get("status"),
+                        "v1_branch": branch,
+                        "v1_author": row.get("author") or "",
+                        "v1_source": row.get("source") or "",
+                        "v1_evidence": row.get("evidence") or "stated",
+                        "v1_uses": row.get("uses") or 0,
+                        "v1_supersedes_id": row.get("supersedes_id"),
+                        "v1_blob_shas": blob_shas,
+                        "v1_protected": bool(pinned),
+                        "had_secret_redacted": had_sec,
+                    }
+                    conditions = {
+                        "scope": f"migrated from V1 branch:{branch}",
+                        "exception": None,
+                        "symbols": symbols_list,
+                        "files": resolved_files,
+                        "unbound_anchors": unbound_anchors,
+                        "legacy_note": f"v1_kind={row.get('kind')}",
+                        "legacy_meta": legacy_meta,
+                    }
+
+                    ev_id = f"ev_leg_{source_store_ns}_{legacy_id}"
+                    ev_origin = f"v1:{source_store_ns}:{legacy_id}:{row.get('author') or 'unknown'}"
+                    v2_store.conn.execute(
+                        "INSERT OR IGNORE INTO evidence(id, kind, origin, source_digest, excerpt, observed_at) "
+                        "VALUES (?, 'legacy', ?, ?, ?, ?)",
+                        (ev_id, ev_origin, sha256_text(clean_text), clean_text[:240], created_ms),
+                    )
+                    v2_store.conn.execute(
+                        "INSERT INTO claim(id, version, kind, wording, predicate_json, conditions_json, "
+                        "authority, prior_version, created_at) VALUES (?, 1, ?, ?, NULL, ?, 'legacy', NULL, ?)",
+                        (claim_id, v2_kind, clean_text, canonical_json(conditions), created_ms),
+                    )
+                    v2_store.conn.execute(
+                        "INSERT INTO support(claim_id, version, evidence_id, relation) VALUES (?, 1, ?, 'supports')",
+                        (claim_id, ev_id),
+                    )
+                    v2_store.conn.execute(
+                        "INSERT INTO active(scope_id, claim_id, version, state, pinned) VALUES (?, ?, 1, ?, ?)",
+                        (scope.id, claim_id, v2_state, pinned),
+                    )
+                    v2_store.conn.execute(
+                        "INSERT INTO legacy_alias(source_store, legacy_id, claim_id, version, meta_json) "
+                        "VALUES (?, ?, ?, 1, ?)",
+                        (source_store_ns, legacy_id, claim_id, canonical_json(legacy_meta)),
+                    )
+
+                    # Bind resolved files in dep graph
+                    rule_key = f"rule:{claim_id}@1"
+                    v2_store.conn.execute(
+                        "INSERT OR REPLACE INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, NULL, ?)",
+                        (scope.id, rule_key, sha256_text(clean_text), canonical_json({"claim_id": claim_id, "version": 1, "legacy": True})),
+                    )
+                    for rf in resolved_files:
+                        v2_store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
+                            (scope.id, rule_key, f"file:{rf}", f"legacy:{legacy_id}"),
+                        )
+                    for ua in unbound_anchors:
+                        v2_store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'binds_file', 'unknown', ?)",
+                            (scope.id, rule_key, f"file:{ua}", f"legacy_unbound:{legacy_id}"),
+                        )
+
+                    legacy_to_v2[legacy_id] = (claim_id, 1, scope.id)
+                    imported_new += 1
+
+                # Preserve unresolved conflict pairs from V1
+                conflicts_imported = 0
+                for c in v1_conflicts:
+                    a_id = str(c.get("a") or "")
+                    b_id = str(c.get("b") or "")
+                    if a_id in legacy_to_v2 and b_id in legacy_to_v2:
+                        ca, va, sa = legacy_to_v2[a_id]
+                        cb, vb, _ = legacy_to_v2[b_id]
+                        v2_store.conn.execute(
+                            "INSERT OR IGNORE INTO conflict_pair("
+                            "scope_id, claim_a, version_a, claim_b, version_b, reason, resolved, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                            (sa, ca, va, cb, vb, f"v1_conflict:{c.get('anchor') or ''}", now_ms()),
+                        )
+                        conflicts_imported += 1
+
+            # Verify integrity before atomic publish (Section 9 step 5)
+            accounted = imported_new + already_imported + len(skipped)
+            if accounted != len(v1_rows):
+                raise MigrationError(
+                    f"Migration count mismatch: accounted={accounted} != source={len(v1_rows)}"
+                )
+            if protected_preserved != preview["protected_count"]:
+                raise MigrationError(
+                    f"Protected preservation mismatch: preserved={protected_preserved} != source={preview['protected_count']}"
+                )
+            fk_issues = v2_store.conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_issues:
+                raise MigrationError(f"Foreign key check failed after migration: {len(fk_issues)} violations")
+
+            receipt = {
+                "dry_run": False,
+                "source_v1_path": str(v1_resolved),
+                "source_store_ns": source_store_ns,
+                "source_v1_sha256": v1_sha_before,
+                "source_rows": len(v1_rows),
+                "imported_new": imported_new,
+                "already_imported": already_imported,
+                "skipped_count": len(skipped),
+                "skipped": skipped,
+                "accounted_rows": accounted,
+                "protected_source": preview["protected_count"],
+                "protected_preserved": protected_preserved,
+                "unresolved_conflicts_source": len(v1_conflicts),
+                "unresolved_conflicts_preserved": conflicts_imported,
+                "agents_md_preview": agents_preview,
+                "rollback": {
+                    "v1_store_untouched": True,
+                    "v1_store_path": str(v1_resolved),
+                    "instructions": [
+                        "Run `omni-memory init --host <host> --remove` to deactivate V2 hooks.",
+                        "Reinstall Omni-Memory V1 package if rolling back.",
+                        "Original V1 store remains untouched at source_v1_path.",
+                        "Use `omni-memory context --export --json` before downgrade to preserve post-cutover V2 claims.",
+                    ],
+                },
+                "migrated_at": now_ms(),
+            }
+            v2_store.set_meta(f"migration:{source_store_ns}", receipt)
+            # Checkpoint WAL before atomic file replace
+            v2_store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            v2_store.close()
+            v1_conn.close()
+
+        # Verify V1 DB was NOT mutated
+        v1_sha_after = _file_digest(v1_resolved)
+        if v1_sha_after != v1_sha_before:
+            raise MigrationError("V1 database digest changed during read-only import!")
+
+        # Atomic publish into target_db_path
+        tmp_pub = target_db_path.parent / f".{target_db_path.name}.pub.{os.getpid()}.{new_id()[:8]}"
+        shutil.copy2(staging_db, tmp_pub)
+        os.replace(tmp_pub, target_db_path)
+        # Remove stale WAL/SHM sidecars of prior target if present
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(target_db_path) + suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.unlink()
+                except OSError:
+                    pass
+
+    return receipt

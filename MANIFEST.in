@@ -1,3 +1,6 @@
-include LICENSE README.md PLAN.md
-recursive-include omni_memory/static *.html *.js *.txt
-recursive-include omni_memory/skills *
+include LICENSE README.md ARCHITECTURE.md
+recursive-include omni_memory/skills SKILL.md
+prune eval
+prune reports
+prune tests
+exclude V2-BUILD-STATUS.md

@@ -1,0 +1,228 @@
+"""Deterministic Typed IR ABI 1 -> TLA+ & TLC configuration compiler.
+
+Implements Section 5.3:
+- Deterministic emission of variables, Init, one operator per action, Next with
+  step bound, TypeOK, separate properties, and separate reachability/non-vacuity
+  check config (`NoStepReached`).
+- Reversible source map linking every TLA+ action operator back to its qualified
+  symbol binding.
+- Never silently suppresses out-of-range successors; `TypeOK` detects domain
+  overflow explicitly.
+- Never accepts raw TLA+ fragments from chat.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from . import model
+
+
+@dataclass(frozen=True)
+class CompiledTLA:
+    module_name: str
+    tla_source: str
+    cfg_source: str
+    reachability_cfg_source: str
+    canary_cfgs: dict[str, str]
+    source_map: dict[str, dict[str, Any]]
+    property_names: list[str]
+    model_digest: str
+
+
+def _emit_expr(expr: Any) -> str:
+    if isinstance(expr, bool):
+        return "TRUE" if expr else "FALSE"
+    if isinstance(expr, int):
+        return str(expr)
+    if isinstance(expr, str):
+        return expr
+    op = expr[0]
+    if op == "enum":
+        return f'"{expr[1]}"'
+    if op == "not":
+        return f"~({_emit_expr(expr[1])})"
+    if op == "and":
+        return "(" + " /\\ ".join(_emit_expr(a) for a in expr[1:]) + ")"
+    if op == "or":
+        return "(" + " \\/ ".join(_emit_expr(a) for a in expr[1:]) + ")"
+    if op == "add":
+        return f"({_emit_expr(expr[1])} + {_emit_expr(expr[2])})"
+    if op == "sub":
+        return f"({_emit_expr(expr[1])} - {_emit_expr(expr[2])})"
+    if op == "eq":
+        return f"({_emit_expr(expr[1])} = {_emit_expr(expr[2])})"
+    if op == "ne":
+        return f"({_emit_expr(expr[1])} # {_emit_expr(expr[2])})"
+    if op == "lt":
+        return f"({_emit_expr(expr[1])} < {_emit_expr(expr[2])})"
+    if op == "le":
+        return f"({_emit_expr(expr[1])} <= {_emit_expr(expr[2])})"
+    if op == "gt":
+        return f"({_emit_expr(expr[1])} > {_emit_expr(expr[2])})"
+    if op == "ge":
+        return f"({_emit_expr(expr[1])} >= {_emit_expr(expr[2])})"
+    if op == "if":
+        return f"(IF {_emit_expr(expr[1])} THEN {_emit_expr(expr[2])} ELSE {_emit_expr(expr[3])})"
+    raise model.IRValidationError("unsupported_operator", f"Cannot emit operator {op!r}")
+
+
+def _emit_init_val(val: Any, dom: dict[str, Any]) -> str:
+    if dom["type"] == "bool":
+        return "TRUE" if val else "FALSE"
+    if dom["type"] == "int":
+        return str(val)
+    if dom["type"] == "enum":
+        raw = val[1] if (isinstance(val, list) and len(val) == 2 and val[0] == "enum") else val
+        return f'"{raw}"'
+    raise model.IRValidationError("unsupported_domain", f"Cannot emit init value for {dom}")
+
+
+def _emit_const_val(val: Any) -> str:
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, list) and len(val) == 2 and val[0] == "enum":
+        return f'"{val[1]}"'
+    raise model.IRValidationError("invalid_constant_value", f"Cannot emit constant {val!r}")
+
+
+def _emit_domain(dom: dict[str, Any]) -> str:
+    if dom["type"] == "bool":
+        return "BOOLEAN"
+    if dom["type"] == "int":
+        return f"{dom['lo']}..{dom['hi']}"
+    if dom["type"] == "enum":
+        items = ", ".join(f'"{v}"' for v in dom["values"])
+        return "{" + items + "}"
+    raise model.IRValidationError("unsupported_domain", f"Cannot emit domain {dom}")
+
+
+def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
+    """Validate and deterministically compile Typed IR ABI 1 into TLA+ and TLC configs."""
+    checked = model.validate_ir(ir)
+    nir = checked["normalized_ir"]
+    domains: dict[str, dict[str, Any]] = checked["domains"]
+    max_steps: int = checked["max_steps"]
+
+    mod = nir["module"]
+    constants: dict[str, Any] = nir.get("constants") or {}
+    var_names = list(nir["variables"].keys())
+    all_vars = [*var_names, "steps"]
+
+    uses_neg = any(
+        (d["type"] == "int" and d["lo"] < 0) for d in domains.values()
+    ) or any(
+        isinstance(v, int) and not isinstance(v, bool) and v < 0 for v in constants.values()
+    )
+    extends_mod = "Integers" if uses_neg else "Naturals"
+
+    lines: list[str] = []
+    header = f"---------------------------- MODULE {mod} ----------------------------"
+    lines.append(header)
+    lines.append(f"EXTENDS {extends_mod}")
+    if constants:
+        lines.append("CONSTANTS " + ", ".join(constants.keys()))
+    lines.append("VARIABLES " + ", ".join(all_vars))
+    lines.append("vars == <<" + ", ".join(all_vars) + ">>")
+    lines.append("")
+
+    # Init
+    init_conj = [f"{v} = {_emit_init_val(nir['init'][v], domains[v])}" for v in var_names]
+    init_conj.append("steps = 0")
+    lines.append("Init ==")
+    for c in init_conj:
+        lines.append(f"    /\\ {c}")
+    lines.append("")
+
+    # Action operators + reversible source map
+    source_map: dict[str, dict[str, Any]] = {}
+    action_names: list[str] = []
+    for act in nir["actions"]:
+        aname = act["name"]
+        action_names.append(aname)
+        source_map[aname] = {
+            "action": aname,
+            "binding": act["binding"],
+            "path": act["binding"].split("::", 1)[0] if "::" in act["binding"] else act["binding"],
+        }
+        lines.append(f"\\* binding: {act['binding']}")
+        lines.append(f"{aname} ==")
+        lines.append(f"    /\\ {_emit_expr(act['guard'])}")
+        for v in var_names:
+            if v in act["updates"]:
+                lines.append(f"    /\\ {v}' = {_emit_expr(act['updates'][v])}")
+        if act["frame"]:
+            if len(act["frame"]) == 1:
+                lines.append(f"    /\\ UNCHANGED {act['frame'][0]}")
+            else:
+                lines.append("    /\\ UNCHANGED <<" + ", ".join(act["frame"]) + ">>")
+        lines.append("")
+
+    # Next with step bound (never suppresses out-of-range successors; TypeOK checks domain!)
+    act_disj = " \\/ ".join(action_names)
+    lines.append("Next ==")
+    lines.append(f"    \\/ /\\ steps < {max_steps}")
+    lines.append(f"       /\\ ({act_disj})")
+    lines.append("       /\\ steps' = steps + 1")
+    lines.append("    \\/ UNCHANGED vars")
+    lines.append("")
+
+    # TypeOK
+    lines.append("TypeOK ==")
+    for v in var_names:
+        lines.append(f"    /\\ {v} \\in {_emit_domain(domains[v])}")
+    lines.append(f"    /\\ steps \\in 0..{max_steps}")
+    lines.append("")
+
+    # Properties (kept strictly separate from action definitions!)
+    prop_names: list[str] = []
+    for prop in nir["properties"]:
+        pname = prop["name"]
+        prop_names.append(pname)
+        lines.append(f"\\* claim: {prop.get('claim_id', '')} v{prop.get('version', 1)}")
+        lines.append(f"{pname} == {_emit_expr(prop['expr'])}")
+    lines.append("")
+
+    # Positive-control non-vacuity predicate: if TLC does NOT violate NoStepReached,
+    # zero actions were enabled from Init -> vacuous model!
+    lines.append("StepTaken == steps > 0")
+    lines.append("NoStepReached == ~StepTaken")
+    lines.append("")
+
+    # Optional canaries declared in IR
+    canary_cfgs: dict[str, str] = {}
+    for canary in nir.get("canaries") or []:
+        cname = canary.get("name")
+        cexpr = canary.get("expr")
+        if cname and cexpr is not None:
+            lines.append(f"{cname} == ~({_emit_expr(cexpr)})")
+            canary_cfgs[cname] = _emit_cfg(constants, ["TypeOK", cname])
+
+    lines.append("Spec == Init /\\ [][Next]_vars")
+    lines.append("=" * len(header))
+    tla_source = "\n".join(lines) + "\n"
+
+    cfg_source = _emit_cfg(constants, ["TypeOK", *prop_names])
+    reach_cfg = _emit_cfg(constants, ["TypeOK", "NoStepReached"])
+
+    return CompiledTLA(
+        module_name=mod,
+        tla_source=tla_source,
+        cfg_source=cfg_source,
+        reachability_cfg_source=reach_cfg,
+        canary_cfgs=canary_cfgs,
+        source_map=source_map,
+        property_names=prop_names,
+        model_digest=model.semantic_model_digest(nir),
+    )
+
+
+def _emit_cfg(constants: dict[str, Any], invariants: list[str]) -> str:
+    cfg_lines: list[str] = []
+    for k, v in constants.items():
+        cfg_lines.append(f"CONSTANT {k} = {_emit_const_val(v)}")
+    cfg_lines.append("SPECIFICATION Spec")
+    cfg_lines.append("INVARIANTS " + " ".join(invariants))
+    return "\n".join(cfg_lines) + "\n"

@@ -1,12 +1,12 @@
 {
   "name": "omni-memory",
-  "description": "Persistent, branch-aware, git-anchored memory & context layer for coding agents.",
-  "version": "0.11.0",
+  "description": "Behavioral memory with incremental indexing and on-demand TLA+ verification for coding agents.",
+  "version": "2.0.0",
   "author": { "name": "Abhinav Singh", "url": "https://github.com/SinghAbhinav04" },
   "homepage": "https://github.com/SinghAbhinav04/Omni-Memory",
   "repository": "https://github.com/SinghAbhinav04/Omni-Memory",
   "license": "Proprietary",
-  "keywords": ["memory", "context", "branch-aware", "knowledge-graph", "claude-code"],
+  "keywords": ["memory", "context", "behavioral-memory", "formal-verification", "claude-code", "codex"],
   "skills": "./omni_memory/skills/",
   "hooks": "./hooks/hooks.json"
 }

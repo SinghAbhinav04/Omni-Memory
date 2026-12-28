@@ -1,31 +1,10 @@
 # AGENTS.md
 
-_Standing instructions for AI coding agents in this repo._
+Standing instructions for coding agents working on this repository.
 
-<!-- OMNI-MEMORY:START — auto-generated; edit outside this block only -->
-## Project memory (OmniMemory)
+## Omni-Memory V2 Workflow
 
-_Auto-generated 2026-08-27 19:43 · 6 verified memories · default branch `main`._
-
-This project has a persistent, branch-aware memory layer that stays fresh automatically (rebuilt at session start and after commits). **It is a reliable source of truth — pull it instead of guessing.** It is NOT force-fed into every prompt (that wastes tokens); fetch it when relevant.
-
-- **Pull on demand:** before assuming any architecture — or when you need a decision, flow, gotcha, endpoint, or DB schema — run `omni-memory inject "<what you need>"` for the ranked **VERIFIED PROJECT MEMORY** block, and cite the `[id]`s you rely on. (`omni-memory recall "<q>"` is a lighter search.)
-- The snapshot below orients you; treat it and pulled memory as verified truth. If something isn't in memory or the code, say "not in memory" — do not invent endpoints, params, DB tables, or flows.
-- When you learn a durable decision/flow/gotcha, run `omni-memory remember "<one sentence>" --kind <decision|flow|gotcha|fact>`.
-- Full knowledge base: `.omni-memory/MEMORY.md` · dashboard: `omni-memory ui`.
-
-**Key decisions**
-- Auth uses JWT in access_token cookie, refresh in httpOnly cookie  `[c40d73061ef8]`
-
-**Gotchas**
-- Additive kinds (gotcha/flow/…) are excluded so it doesn't cry wolf. 7 new tests + the full suite green on 3.9 and 3.11.  `[56399d6d0a2c]`
-- never call payments.charge() before order row is committed  `[a6ce537e978b]`
-
-**Flows**
-- queue-operation: /resume  `[ecf4fdab432f]`
-- POST /orders -> validate -> insert orders table -> publish order.created to Kafka -> 201  `[354c8701cd14]`
-
-**API map**
-- `omni_memory/serve.py` — the `/api/healthmap` endpoint  `[018767c2d466]` — `omni_memory/serve.py`
-
-<!-- OMNI-MEMORY:END -->
+1. Before a nontrivial edit, run `omni-memory context --file PATH --query TASK --json` (adding `--symbol QUALIFIED` when known). Inspect direct rules, exceptions, disputes, shared-resource writers, and coverage gaps. Do not assume unverified or model-only results establish runtime behavior.
+2. When the user states a durable rule, exception, or correction, record it with `omni-memory record --stdin` using contract-1 JSON. Never record questions, hypotheticals, secrets, or test-fixture strings as production requirements, and never set reserved fields (`authority`, `verified`, `result`, `protected`).
+3. Revalidate your context receipt (`omni-memory context --receipt TOKEN --json`) before consequential edits and run `omni-memory check` after modifying stateful logic.
+4. Keep `omni_memory` pure Python stdlib with zero mandatory external services or API keys.

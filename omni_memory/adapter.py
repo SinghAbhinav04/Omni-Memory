@@ -1,0 +1,690 @@
+"""Host adapters for Claude Code and Codex, event decoders, and reversible local install.
+
+Implements Section 4, Section 8, and HOST-CONTRACT.md:
+- Shared internal event model with host-specific payload decoders for Claude
+  Code and Codex (including safe `apply_patch` path extraction without execution).
+- Authenticated user turn registration (`UserPromptSubmit`) using digest +
+  bounded excerpt (never storing raw full transcripts) so `record --stdin` can
+  verify speaker provenance without letting an agent self-elevate authority.
+- Pre-edit bounded context lookup (`PreToolUse`) with per-session delivery
+  deduplication.
+- Immediate evidence invalidation on `PostToolUse` writes and ambiguous shell
+  commands.
+- Stale V1 hook arguments (`start`, `inject`, `precompact`, `capture`, `read`)
+  emit a short one-time upgrade notice and exit 0 without reinterpreting V1
+  transcript bytes.
+- Reversible project-local adapter registration (`init --host claude|codex
+  [--dry-run] [--remove]`) that NEVER modifies global user settings.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+from . import CONTRACT_VERSION, claims, config, context, gitmeta, index
+from .store import Scope, V2Store, canonical_json, new_id, now_ms, sha256_text, store_path_for_repo
+
+
+V2_HOOK_MARKER = "omni-memory hook"
+STALE_V1_HOOK_EVENTS = frozenset({"start", "inject", "precompact", "capture", "read"})
+
+# Concise static host instruction distilled directly from HOST-CONTRACT.md
+HOST_CONTRACT_INSTRUCTION = """\
+<!-- OMNI-MEMORY-V2:START -->
+# Omni-Memory V2 Host Contract
+
+1. Before a nontrivial edit, run `omni-memory context --file PATH --query TASK --json` (add `--symbol QUALIFIED` when known). Read direct constraints, exceptions, disputes, and coverage gaps. Resolve any mandatory overflow before relying on the result.
+2. After a durable user requirement or correction, emit one `omni-memory record --stdin` contract-1 JSON object. Do not record brainstorming, questions, code excerpts, secrets, or speculative alternatives as requirements. Preserve negation, units, conditions, reasons, and exceptions. Never save full transcripts.
+3. Distinguish the author's statement, your interpretation, and the current code. Supply the original `turn_ref` only when available. Never set `authority`, `verified`, `result`, or `protected`. Label agent reasoning as an inference or hypothesis.
+4. For stateful behavior, inspect actual writers and shared resources. Propose a small typed IR when deterministic extraction is insufficient. Preserve the implementation's actual guard even when it contradicts the user. Never emit executable scripts or raw TLA+ in proposals.
+5. Ask at most one decisive clarification at a time when ambiguity materially changes the task; otherwise preserve ambiguity. A lack of reply is not a decision.
+6. Revalidate the context receipt before consequential edits (`omni-memory context --receipt TOKEN --json`). After editing, refresh changed inputs and check affected claims (`omni-memory check`). Model-only results do not establish production behavior.
+<!-- OMNI-MEMORY-V2:END -->
+"""
+
+_PATCH_FILE_PATTERNS = [
+    re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$", re.MULTILINE),
+    re.compile(r"^\*\*\*\s+Move\s+to:\s*(.+?)\s*$", re.MULTILINE),
+    re.compile(r"^\+\+\+\s+(?:b/)?([^\s\t]+)", re.MULTILINE),
+    re.compile(r"^---\s+(?:a/)?([^\s\t]+)", re.MULTILINE),
+]
+
+
+def parse_apply_patch_paths(command_text: str) -> list[str]:
+    """Extract affected relative file paths from Codex `apply_patch` text without executing it."""
+    if not command_text:
+        return []
+    found: list[str] = []
+    for pat in _PATCH_FILE_PATTERNS:
+        for m in pat.finditer(command_text):
+            raw = m.group(1).strip().strip("'\"")
+            if not raw or raw == "/dev/null":
+                continue
+            if raw not in found:
+                found.append(raw)
+    return found
+
+
+def decode_claude_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Decode a Claude Code hook JSON payload into the shared internal event format."""
+    ev_name = (raw.get("hook_event_name") or event_hint or "").strip()
+    ev_low = ev_name.lower()
+    session_id = str(raw.get("session_id") or "claude-default")
+    tool_name = str(raw.get("tool_name") or "")
+    tool_input = raw.get("tool_input") if isinstance(raw.get("tool_input"), dict) else {}
+
+    paths: list[str] = []
+    for key in ("file_path", "path", "target_file", "notebook_path"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+    if isinstance(tool_input.get("edits"), list):
+        for ed in tool_input["edits"]:
+            if isinstance(ed, dict) and isinstance(ed.get("file_path"), str):
+                paths.append(ed["file_path"])
+
+    ambiguous_shell = tool_name.lower() in ("bash", "shell", "terminal")
+    if ev_low in ("sessionstart", "session_start"):
+        kind = "session_start"
+    elif ev_low in ("userpromptsubmit", "user_prompt_submit", "user_prompt"):
+        kind = "user_prompt"
+    elif ev_low in ("pretooluse", "pre_tool_use", "pre_edit"):
+        kind = "pre_edit"
+    elif ev_low in ("posttooluse", "post_tool_use", "post_tool"):
+        kind = "post_tool"
+    elif ev_low in ("precompact", "pre_compact", "stop", "sessionend", "session_end"):
+        kind = "flush"
+    else:
+        kind = "unknown"
+
+    is_read = tool_name.lower() in ("read", "view", "glob", "grep")
+    is_write = tool_name.lower() in ("edit", "write", "multiedit", "notebookedit") or ambiguous_shell
+
+    return {
+        "host": "claude",
+        "kind": kind,
+        "session_id": session_id,
+        "turn_ref": str(raw.get("turn_ref") or raw.get("turn_id") or f"{session_id}.{now_ms()}"),
+        "prompt": str(raw.get("prompt") or raw.get("user_prompt") or ""),
+        "tool_name": tool_name,
+        "paths": list(dict.fromkeys(paths)),
+        "is_read": is_read,
+        "is_write": is_write,
+        "ambiguous_shell": ambiguous_shell,
+        "line_start": tool_input.get("offset") or tool_input.get("line_start"),
+        "line_end": tool_input.get("limit") or tool_input.get("line_end"),
+        "staged_records": raw.get("records") if isinstance(raw.get("records"), list) else [],
+    }
+
+
+def decode_codex_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Decode a Codex hook JSON payload (including `apply_patch` commands) without executing it."""
+    ev_name = (raw.get("event") or raw.get("hook_event_name") or event_hint or "").strip()
+    ev_low = ev_name.lower()
+    session_id = str(raw.get("session_id") or raw.get("thread_id") or "codex-default")
+    tool_name = str(raw.get("tool_name") or raw.get("tool") or "")
+    tool_input = raw.get("tool_input") if isinstance(raw.get("tool_input"), dict) else {}
+
+    paths: list[str] = []
+    for key in ("file_path", "path"):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+
+    cmd_text = str(tool_input.get("command") or tool_input.get("patch") or raw.get("patch") or "")
+    is_apply_patch = tool_name.lower() == "apply_patch" or "*** Begin Patch" in cmd_text
+    if is_apply_patch:
+        for p in parse_apply_patch_paths(cmd_text):
+            if p not in paths:
+                paths.append(p)
+
+    ambiguous_shell = (tool_name.lower() in ("shell", "bash", "exec", "command") and not is_apply_patch)
+
+    if ev_low in ("sessionstart", "session_start", "start"):
+        kind = "session_start"
+    elif ev_low in ("userpromptsubmit", "user_prompt_submit", "user_prompt", "prompt"):
+        kind = "user_prompt"
+    elif ev_low in ("pretooluse", "pre_tool_use", "pre_edit"):
+        kind = "pre_edit"
+    elif ev_low in ("posttooluse", "post_tool_use", "post_tool"):
+        kind = "post_tool"
+    elif ev_low in ("stop", "precompact", "pre_compact", "sessionend", "session_end"):
+        kind = "flush"
+    else:
+        kind = "unknown"
+
+    is_read = tool_name.lower() in ("read_file", "read", "view_file")
+    is_write = is_apply_patch or tool_name.lower() in ("write_file", "edit_file", "patch") or ambiguous_shell
+
+    return {
+        "host": "codex",
+        "kind": kind,
+        "session_id": session_id,
+        "turn_ref": str(raw.get("turn_ref") or raw.get("turn_id") or f"{session_id}.{now_ms()}"),
+        "prompt": str(raw.get("prompt") or raw.get("input") or ""),
+        "tool_name": tool_name,
+        "paths": list(dict.fromkeys(paths)),
+        "is_read": is_read,
+        "is_write": is_write,
+        "ambiguous_shell": ambiguous_shell,
+        "line_start": tool_input.get("start_line"),
+        "line_end": tool_input.get("end_line"),
+        "staged_records": raw.get("records") if isinstance(raw.get("records"), list) else [],
+    }
+
+
+def process_host_event(
+    store: V2Store,
+    scope: Scope,
+    repo_root: Path,
+    event: dict[str, Any],
+    *,
+    budget_chars: int = config.DEFAULT_CONTEXT_CHARS,
+) -> dict[str, Any]:
+    """Handle one decoded host event without ever launching a model check or paid LLM."""
+    kind = event["kind"]
+    session_id = event["session_id"]
+
+    if kind == "session_start":
+        delta = gitmeta.working_tree_delta(repo_root)
+        if delta.all_touched:
+            _invalidate_paths(store, scope, repo_root, sorted(delta.all_touched))
+            scope = store.get_scope(scope.id) or scope
+        return {
+            "event": "session_start",
+            "host": event["host"],
+            "scope_id": scope.id,
+            "ref": scope.ref,
+            "snapshot": scope.snapshot,
+            "index_state": scope.index_state,
+            "capabilities": {
+                "pre_edit_context": True,
+                "authenticated_user_turns": True,
+                "sync_checker_on_prompt": False,
+                "provider_budget": 0,
+            },
+            "instruction": HOST_CONTRACT_INSTRUCTION.strip(),
+        }
+
+    if kind == "user_prompt":
+        prompt_text = event.get("prompt", "")
+        turn_ref = event["turn_ref"]
+        clean_prompt, had_secret = claims.redact_secrets(prompt_text)
+        digest = store.register_turn(scope.id, turn_ref, "user", clean_prompt)
+        return {
+            "event": "user_prompt",
+            "host": event["host"],
+            "turn_ref": turn_ref,
+            "turn_digest": digest,
+            "secret_redacted": had_secret,
+            "checker_launched": False,
+        }
+
+    if kind == "pre_edit":
+        norm_paths = [
+            p for p in (gitmeta.normalize_rel_path(x, repo_root) for x in event.get("paths") or [])
+            if p
+        ]
+        if not norm_paths:
+            return {
+                "event": "pre_edit",
+                "host": event["host"],
+                "delivered": False,
+                "reason": "no_target_files_resolved",
+                "ambiguous_shell": event.get("ambiguous_shell", False),
+            }
+        delivered_blocks: list[dict[str, Any]] = []
+        skipped_dedup: list[str] = []
+        for rel in norm_paths:
+            if (repo_root / rel).is_file():
+                index.ensure_file_indexed(store, scope, repo_root, rel)
+            ctx = context.query_context(
+                store,
+                scope,
+                repo_root=repo_root,
+                file_path=rel,
+                query=event.get("prompt") or None,
+                budget_chars=budget_chars,
+            )
+            item_sig = sha256_text(
+                canonical_json({
+                    "snapshot": scope.snapshot,
+                    "items": [(it["claim_id"], it["version"], it["state"], it["evidence_summary"]) for it in ctx["items"]],
+                    "gaps": ctx["gaps"],
+                })
+            )
+            prev = store.conn.execute(
+                "SELECT delivery_digest FROM hook_delivery WHERE scope_id = ? AND session_id = ? AND target_key = ?",
+                (scope.id, session_id, f"file:{rel}"),
+            ).fetchone()
+            if prev is not None and prev["delivery_digest"] == item_sig:
+                skipped_dedup.append(rel)
+                continue
+            with store.transaction():
+                store.conn.execute(
+                    "INSERT INTO hook_delivery(scope_id, session_id, target_key, delivery_digest, delivered_at) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(scope_id, session_id, target_key) DO UPDATE SET "
+                    "delivery_digest=excluded.delivery_digest, delivered_at=excluded.delivered_at",
+                    (scope.id, session_id, f"file:{rel}", item_sig, now_ms()),
+                )
+            delivered_blocks.append({"file": rel, "context": ctx})
+
+        return {
+            "event": "pre_edit",
+            "host": event["host"],
+            "delivered": bool(delivered_blocks),
+            "blocks": delivered_blocks,
+            "deduplicated_files": skipped_dedup,
+            "checker_launched": False,
+        }
+
+    if kind == "post_tool":
+        norm_paths = [
+            p for p in (gitmeta.normalize_rel_path(x, repo_root) for x in event.get("paths") or [])
+            if p
+        ]
+        if event.get("is_read") and norm_paths:
+            observations = []
+            for rel in norm_paths:
+                obs = index.record_read_observation(
+                    store,
+                    scope,
+                    repo_root,
+                    session_id=session_id,
+                    rel_path=rel,
+                    line_start=event.get("line_start"),
+                    line_end=event.get("line_end"),
+                    attested=False,
+                )
+                if obs:
+                    observations.append(obs)
+            return {
+                "event": "post_tool",
+                "action": "read_observed",
+                "observations": observations,
+            }
+
+        if event.get("is_write") or event.get("ambiguous_shell"):
+            touched = set(norm_paths)
+            if event.get("ambiguous_shell") or not touched:
+                delta = gitmeta.working_tree_delta(repo_root)
+                touched |= delta.all_touched
+            inv_res = _invalidate_paths(store, scope, repo_root, sorted(touched))
+            return {
+                "event": "post_tool",
+                "action": "invalidated",
+                "touched_paths": sorted(touched),
+                "invalidation": inv_res,
+            }
+
+        return {"event": "post_tool", "action": "noop"}
+
+    if kind == "flush":
+        staged = event.get("staged_records") or []
+        receipts = []
+        errors = []
+        for rec in staged:
+            try:
+                receipts.append(claims.apply_record(store, scope, rec, repo_root=repo_root, direct_user=False))
+            except claims.ClaimError as exc:
+                errors.append({"code": exc.code, "message": exc.message})
+        return {
+            "event": "flush",
+            "applied": len(receipts),
+            "receipts": receipts,
+            "errors": errors,
+        }
+
+    return {"event": "unknown", "action": "noop"}
+
+
+def _invalidate_paths(
+    store: V2Store,
+    scope: Scope,
+    repo_root: Path,
+    rel_paths: list[str],
+) -> dict[str, Any]:
+    """Immediately withdraw stale current evidence pointers and refresh touched paths."""
+    try:
+        from . import worker as worker_mod
+        return worker_mod.on_paths_changed(store, scope, repo_root, rel_paths)
+    except ImportError:
+        pass
+
+    # Fallback before M5 worker is added: mark scope dirty, revoke published targets on touched files, reindex
+    with store.transaction():
+        store.conn.execute(
+            "UPDATE scope SET index_state = 'dirty', snapshot = ? WHERE id = ?",
+            (gitmeta.snapshot_token(repo_root), scope.id),
+        )
+        for rel in rel_paths:
+            store.conn.execute(
+                "UPDATE target SET published = NULL, generation = generation + 1 "
+                "WHERE scope_id = ? AND claim_id IN ("
+                "  SELECT substr(dependent, 6, instr(dependent, '@') - 6) FROM dep "
+                "  WHERE scope_id = ? AND dependency = ? AND dependent LIKE 'rule:%'"
+                ")",
+                (scope.id, scope.id, f"file:{rel}"),
+            )
+    for rel in rel_paths:
+        index.index_single_file(store, scope, repo_root, rel)
+    return {"revoked_paths": rel_paths, "scope_marked_dirty": True}
+
+
+# ── Reversible project-local host adapter installation (Section 8) ──────────
+
+
+def _claude_hooks_config() -> dict[str, Any]:
+    return {
+        "SessionStart": [{"hooks": [{"type": "command", "command": "omni-memory hook claude SessionStart"}]}],
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "omni-memory hook claude UserPromptSubmit"}]}],
+        "PreToolUse": [
+            {
+                "matcher": "Edit|Write|MultiEdit|Bash",
+                "hooks": [{"type": "command", "command": "omni-memory hook claude PreToolUse"}],
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "Read|Edit|Write|MultiEdit|Bash",
+                "hooks": [{"type": "command", "command": "omni-memory hook claude PostToolUse"}],
+            }
+        ],
+        "PreCompact": [{"hooks": [{"type": "command", "command": "omni-memory hook claude PreCompact"}]}],
+        "Stop": [{"hooks": [{"type": "command", "command": "omni-memory hook claude Stop"}]}],
+    }
+
+
+def _codex_hooks_config() -> dict[str, Any]:
+    return {
+        "hooks": {
+            "SessionStart": [{"type": "command", "command": "omni-memory hook codex SessionStart"}],
+            "UserPromptSubmit": [{"type": "command", "command": "omni-memory hook codex UserPromptSubmit"}],
+            "PreToolUse": [{"matcher": "apply_patch|shell", "type": "command", "command": "omni-memory hook codex PreToolUse"}],
+            "PostToolUse": [{"matcher": "apply_patch|shell|read_file", "type": "command", "command": "omni-memory hook codex PostToolUse"}],
+            "Stop": [{"type": "command", "command": "omni-memory hook codex Stop"}],
+        }
+    }
+
+
+def _is_v2_hook_entry(entry: Any) -> bool:
+    return V2_HOOK_MARKER in json.dumps(entry, sort_keys=True)
+
+
+def install_host_adapter(
+    store: V2Store,
+    repo_root: Path,
+    host: str,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Install project-local adapter config for `claude` or `codex` without touching global settings."""
+    if host not in ("claude", "codex"):
+        raise ValueError(f"Unsupported host {host!r}; expected 'claude' or 'codex'.")
+
+    if host == "claude":
+        # Avoid duplicate registration when the repository already uses the Claude Code plugin route
+        plugin_manifest = repo_root / ".claude-plugin" / "plugin.json"
+        plugin_hooks = repo_root / "hooks" / "hooks.json"
+        if plugin_manifest.is_file() and plugin_hooks.is_file():
+            try:
+                hook_txt = plugin_hooks.read_text(encoding="utf-8")
+                if "omni_memory" in hook_txt or V2_HOOK_MARKER in hook_txt:
+                    return {
+                        "host": "claude",
+                        "mode": "plugin_route_active",
+                        "dry_run": dry_run,
+                        "action": "skipped_duplicate",
+                        "detail": "Claude Code plugin hooks/hooks.json is already present; avoiding duplicate project hook registration.",
+                    }
+            except OSError:
+                pass
+
+        target = repo_root / ".claude" / "settings.local.json"
+        existing_data: dict[str, Any] = {}
+        backup_sha: Optional[str] = None
+        if target.is_file():
+            raw_text = target.read_text(encoding="utf-8")
+            backup_sha = sha256_text(raw_text)
+            try:
+                parsed = json.loads(raw_text)
+                if not isinstance(parsed, dict):
+                    raise ValueError(f"Refusing to overwrite non-object JSON in {target}")
+                existing_data = parsed
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Refusing to overwrite malformed JSON in {target}: {exc}") from exc
+
+        merged = dict(existing_data)
+        hooks_map = dict(merged.get("hooks") or {})
+        desired = _claude_hooks_config()
+        for ev, entries in desired.items():
+            cur_list = list(hooks_map.get(ev) or [])
+            # Preserve all non-V2 hooks; replace/dedupe only V2-owned entries
+            cur_list = [e for e in cur_list if not _is_v2_hook_entry(e)]
+            cur_list.extend(entries)
+            hooks_map[ev] = cur_list
+        merged["hooks"] = hooks_map
+        rendered = json.dumps(merged, indent=2) + "\n"
+        new_sha = sha256_text(rendered)
+
+        if dry_run:
+            return {
+                "host": "claude",
+                "mode": "project_local",
+                "dry_run": True,
+                "target_path": str(target),
+                "would_create": not target.is_file(),
+                "preview": merged,
+            }
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(rendered, encoding="utf-8")
+        inst_id = new_id("ad_")
+        with store.transaction():
+            store.conn.execute(
+                "INSERT INTO adapter_install(id, host, target_path, backup_sha256, installed_sha256, meta_json, installed_at, active) "
+                "VALUES (?, 'claude', ?, ?, ?, ?, ?, 1)",
+                (inst_id, str(target), backup_sha, new_sha, canonical_json({"existed": backup_sha is not None}), now_ms()),
+            )
+        return {
+            "host": "claude",
+            "mode": "project_local",
+            "dry_run": False,
+            "install_id": inst_id,
+            "target_path": str(target),
+            "backup_sha256": backup_sha,
+            "installed_sha256": new_sha,
+        }
+
+    # Codex project-local adapter: `.codex/hooks.json` + `.codex/OMNI-MEMORY.md`
+    hooks_target = repo_root / ".codex" / "hooks.json"
+    instr_target = repo_root / ".codex" / "OMNI-MEMORY.md"
+    existing_hooks: dict[str, Any] = {}
+    backup_hooks_sha: Optional[str] = None
+    if hooks_target.is_file():
+        raw_text = hooks_target.read_text(encoding="utf-8")
+        backup_hooks_sha = sha256_text(raw_text)
+        try:
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Refusing to overwrite non-object JSON in {hooks_target}")
+            existing_hooks = parsed
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Refusing to overwrite malformed JSON in {hooks_target}: {exc}") from exc
+
+    merged_codex = dict(existing_hooks)
+    chooks = dict(merged_codex.get("hooks") or {})
+    for ev, entries in _codex_hooks_config()["hooks"].items():
+        cur_list = [e for e in list(chooks.get(ev) or []) if not _is_v2_hook_entry(e)]
+        cur_list.extend(entries)
+        chooks[ev] = cur_list
+    merged_codex["hooks"] = chooks
+    rendered_hooks = json.dumps(merged_codex, indent=2) + "\n"
+    hooks_sha = sha256_text(rendered_hooks)
+    instr_sha = sha256_text(HOST_CONTRACT_INSTRUCTION)
+
+    if dry_run:
+        return {
+            "host": "codex",
+            "mode": "project_local",
+            "dry_run": True,
+            "targets": [str(hooks_target), str(instr_target)],
+            "preview_hooks": merged_codex,
+        }
+
+    hooks_target.parent.mkdir(parents=True, exist_ok=True)
+    hooks_target.write_text(rendered_hooks, encoding="utf-8")
+    instr_existed = instr_target.is_file()
+    instr_backup = sha256_text(instr_target.read_text(encoding="utf-8")) if instr_existed else None
+    instr_target.write_text(HOST_CONTRACT_INSTRUCTION, encoding="utf-8")
+
+    ids = []
+    with store.transaction():
+        for tpath, bsha, nsha, existed in (
+            (hooks_target, backup_hooks_sha, hooks_sha, backup_hooks_sha is not None),
+            (instr_target, instr_backup, instr_sha, instr_existed),
+        ):
+            iid = new_id("ad_")
+            ids.append(iid)
+            store.conn.execute(
+                "INSERT INTO adapter_install(id, host, target_path, backup_sha256, installed_sha256, meta_json, installed_at, active) "
+                "VALUES (?, 'codex', ?, ?, ?, ?, ?, 1)",
+                (iid, str(tpath), bsha, nsha, canonical_json({"existed": existed}), now_ms()),
+            )
+    return {
+        "host": "codex",
+        "mode": "project_local",
+        "dry_run": False,
+        "install_ids": ids,
+        "targets": [str(hooks_target), str(instr_target)],
+    }
+
+
+def remove_host_adapter(
+    store: V2Store,
+    repo_root: Path,
+    host: str,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Reverse ONLY recorded V2-owned adapter registrations, preserving other hooks and prose."""
+    rows = store.conn.execute(
+        "SELECT * FROM adapter_install WHERE host = ? AND active = 1 ORDER BY installed_at DESC",
+        (host,),
+    ).fetchall()
+    if not rows:
+        return {"host": host, "dry_run": dry_run, "removed": [], "preserved": [], "message": "No active recorded V2 adapter install."}
+
+    removed: list[str] = []
+    preserved: list[str] = []
+    for r in rows:
+        target = Path(r["target_path"])
+        meta = json.loads(r["meta_json"])
+        if not target.is_file():
+            if not dry_run:
+                with store.transaction():
+                    store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+            continue
+
+        cur_text = target.read_text(encoding="utf-8")
+        if target.suffix == ".json":
+            try:
+                data = json.loads(cur_text)
+            except json.JSONDecodeError:
+                preserved.append(f"{target}:malformed_json_left_untouched")
+                continue
+            hooks_map = data.get("hooks")
+            if isinstance(hooks_map, dict):
+                new_hooks = {}
+                for ev, entries in hooks_map.items():
+                    if isinstance(entries, list):
+                        kept = [e for e in entries if not _is_v2_hook_entry(e)]
+                        if kept:
+                            new_hooks[ev] = kept
+                    else:
+                        new_hooks[ev] = entries
+                if new_hooks:
+                    data["hooks"] = new_hooks
+                else:
+                    data.pop("hooks", None)
+            if not dry_run:
+                if not data and not meta.get("existed"):
+                    target.unlink()
+                else:
+                    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                with store.transaction():
+                    store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+            removed.append(str(target))
+        else:
+            # Static instruction file: remove only if unmodified or strip V2 marker block
+            cur_sha = sha256_text(cur_text)
+            if cur_sha == r["installed_sha256"] and not meta.get("existed"):
+                if not dry_run:
+                    target.unlink()
+                    with store.transaction():
+                        store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+                removed.append(str(target))
+            else:
+                preserved.append(f"{target}:modified_by_user_preserved")
+
+    return {"host": host, "dry_run": dry_run, "removed": removed, "preserved": preserved}
+
+
+def handle_hook_cli(args: argparse.Namespace) -> int:
+    """Private `omni-memory hook` CLI handler. Never breaks the editor (always returns 0)."""
+    hook_args = list(getattr(args, "hook_args", None) or [])
+    if not hook_args:
+        return 0
+
+    first = hook_args[0].lower()
+    # Stale V1 hook notice (Section 1.4): short notice once, never reinterpret V1 transcript bytes
+    if first in STALE_V1_HOOK_EVENTS:
+        root = gitmeta.worktree_root(Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd())
+        settings = config.load_settings(store_dir=getattr(args, "store_dir", None))
+        db_path, repo_id = store_path_for_repo(root, settings)
+        with V2Store(db_path, repo_root=root, repo_id=repo_id) as st:
+            if not st.get_meta("v1_hook_notice_emitted"):
+                st.set_meta("v1_hook_notice_emitted", "1")
+                sys.stderr.write(
+                    "Omni-Memory V2: detected a legacy V1 hook invocation "
+                    f"(`omni-memory hook {first}`). Re-register V2 hooks with "
+                    "`omni-memory init --host claude` or update the plugin.\n"
+                )
+        return 0
+
+    host = first if first in ("claude", "codex") else "claude"
+    event_hint = hook_args[1] if len(hook_args) > 1 else ""
+
+    raw_stdin = ""
+    if not sys.stdin.isatty():
+        try:
+            raw_stdin = sys.stdin.read()
+        except OSError:
+            raw_stdin = ""
+    payload_obj: dict[str, Any] = {}
+    if raw_stdin.strip():
+        try:
+            parsed = json.loads(raw_stdin)
+            if isinstance(parsed, dict):
+                payload_obj = parsed
+        except json.JSONDecodeError:
+            # Never crash the host editor on malformed hook bytes
+            return 0
+
+    decoded = decode_codex_payload(event_hint, payload_obj) if host == "codex" else decode_claude_payload(event_hint, payload_obj)
+    root = gitmeta.worktree_root(Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd())
+    settings = config.load_settings(store_dir=getattr(args, "store_dir", None))
+    db_path, repo_id = store_path_for_repo(root, settings)
+    with V2Store(db_path, repo_root=root, repo_id=repo_id) as store:
+        ref = gitmeta.current_ref(root)
+        snap = gitmeta.snapshot_token(root)
+        scope = store.ensure_scope(root, ref, snap, index_state="partial")
+        out = process_host_event(store, scope, root, decoded, budget_chars=settings.context_chars)
+        sys.stdout.write(json.dumps({"contract": CONTRACT_VERSION, "data": out}, ensure_ascii=False) + "\n")
+    return 0
