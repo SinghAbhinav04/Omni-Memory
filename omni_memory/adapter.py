@@ -120,29 +120,70 @@ def _extract_shell_candidate_paths(command: str, repo_root: Path, invoke_dir: Op
     return cands
 
 
-def decode_claude_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]:
-    """Decode a Claude Code hook JSON payload into the shared internal event format."""
-    ev_name = (raw.get("hook_event_name") or event_hint or "").strip()
+_HOST_DECODE_SPEC: dict[str, dict[str, Any]] = {
+    "claude": {
+        "path_keys": ("file_path", "path", "target_file", "notebook_path"),
+        "read_tools": frozenset({"read", "view", "glob", "grep"}),
+        "write_tools": frozenset({"edit", "write", "multiedit", "notebookedit"}),
+        "shell_tools": frozenset({"bash", "shell", "terminal"}),
+        "session_keys": ("session_id",),
+        "prompt_keys": ("prompt", "user_prompt"),
+        "line_start_keys": ("offset", "line_start"),
+        "line_end_keys": ("limit", "line_end"),
+    },
+    "codex": {
+        "path_keys": ("file_path", "path"),
+        "read_tools": frozenset({"read_file", "read", "view_file"}),
+        "write_tools": frozenset({"write_file", "edit_file", "patch"}),
+        "shell_tools": frozenset({"shell", "bash", "exec", "command"}),
+        "session_keys": ("session_id", "thread_id"),
+        "prompt_keys": ("prompt", "input"),
+        "line_start_keys": ("start_line",),
+        "line_end_keys": ("end_line",),
+    },
+}
+
+
+def _decode_host_payload(host: str, event_hint: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Decode a Claude Code or Codex hook JSON payload into the shared internal event format."""
+    spec = _HOST_DECODE_SPEC[host]
+    ev_name = (
+        (raw.get("event") if host == "codex" else None)
+        or raw.get("hook_event_name")
+        or event_hint
+        or ""
+    ).strip()
     ev_low = ev_name.lower()
-    session_id = str(raw.get("session_id") or "claude-default")
-    tool_name = str(raw.get("tool_name") or "")
+    session_id = next((str(raw[k]) for k in spec["session_keys"] if raw.get(k)), f"{host}-default")
+    tool_name = str(raw.get("tool_name") or (raw.get("tool") if host == "codex" else "") or "")
+    tool_low = tool_name.lower()
     tool_input = raw.get("tool_input") if isinstance(raw.get("tool_input"), dict) else {}
 
     paths: list[str] = []
-    for key in ("file_path", "path", "target_file", "notebook_path"):
+    for key in spec["path_keys"]:
         val = tool_input.get(key)
         if isinstance(val, str) and val.strip():
             paths.append(val.strip())
-    if isinstance(tool_input.get("edits"), list):
+    if host == "claude" and isinstance(tool_input.get("edits"), list):
         for ed in tool_input["edits"]:
             if isinstance(ed, dict) and isinstance(ed.get("file_path"), str):
                 paths.append(ed["file_path"])
 
-    ambiguous_shell = tool_name.lower() in ("bash", "shell", "terminal")
-    command_text = str(tool_input.get("command") or "")
-    if ev_low in ("sessionstart", "session_start"):
+    cmd_text = str(
+        tool_input.get("command")
+        or (tool_input.get("patch") or raw.get("patch") if host == "codex" else "")
+        or ""
+    )
+    is_apply_patch = host == "codex" and (tool_low == "apply_patch" or "*** Begin Patch" in cmd_text)
+    if is_apply_patch:
+        for p in parse_apply_patch_paths(cmd_text):
+            if p not in paths:
+                paths.append(p)
+
+    ambiguous_shell = tool_low in spec["shell_tools"] and not is_apply_patch
+    if ev_low in ("sessionstart", "session_start", "start"):
         kind = "session_start"
-    elif ev_low in ("userpromptsubmit", "user_prompt_submit", "user_prompt"):
+    elif ev_low in ("userpromptsubmit", "user_prompt_submit", "user_prompt", "prompt"):
         kind = "user_prompt"
     elif ev_low in ("pretooluse", "pre_tool_use", "pre_edit"):
         kind = "pre_edit"
@@ -153,82 +194,35 @@ def decode_claude_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any
     else:
         kind = "unknown"
 
-    is_read = tool_name.lower() in ("read", "view", "glob", "grep")
-    is_write = tool_name.lower() in ("edit", "write", "multiedit", "notebookedit") or ambiguous_shell
-
+    prompt = next((str(raw[k]) for k in spec["prompt_keys"] if raw.get(k)), "")
+    line_start = next((tool_input[k] for k in spec["line_start_keys"] if tool_input.get(k) is not None), None)
+    line_end = next((tool_input[k] for k in spec["line_end_keys"] if tool_input.get(k) is not None), None)
     return {
-        "host": "claude",
+        "host": host,
         "kind": kind,
         "session_id": session_id,
         "turn_ref": str(raw.get("turn_ref") or raw.get("turn_id") or f"{session_id}.{now_ms()}"),
-        "prompt": str(raw.get("prompt") or raw.get("user_prompt") or ""),
+        "prompt": prompt,
         "tool_name": tool_name,
-        "command": command_text,
+        "command": cmd_text,
         "paths": list(dict.fromkeys(paths)),
-        "is_read": is_read,
-        "is_write": is_write,
+        "is_read": tool_low in spec["read_tools"],
+        "is_write": is_apply_patch or tool_low in spec["write_tools"] or ambiguous_shell,
         "ambiguous_shell": ambiguous_shell,
-        "line_start": tool_input.get("offset") or tool_input.get("line_start"),
-        "line_end": tool_input.get("limit") or tool_input.get("line_end"),
+        "line_start": line_start,
+        "line_end": line_end,
         "staged_records": raw.get("records") if isinstance(raw.get("records"), list) else [],
     }
+
+
+def decode_claude_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Decode a Claude Code hook JSON payload into the shared internal event format."""
+    return _decode_host_payload("claude", event_hint, raw)
 
 
 def decode_codex_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]:
     """Decode a Codex hook JSON payload (including `apply_patch` commands) without executing it."""
-    ev_name = (raw.get("event") or raw.get("hook_event_name") or event_hint or "").strip()
-    ev_low = ev_name.lower()
-    session_id = str(raw.get("session_id") or raw.get("thread_id") or "codex-default")
-    tool_name = str(raw.get("tool_name") or raw.get("tool") or "")
-    tool_input = raw.get("tool_input") if isinstance(raw.get("tool_input"), dict) else {}
-
-    paths: list[str] = []
-    for key in ("file_path", "path"):
-        val = tool_input.get(key)
-        if isinstance(val, str) and val.strip():
-            paths.append(val.strip())
-
-    cmd_text = str(tool_input.get("command") or tool_input.get("patch") or raw.get("patch") or "")
-    is_apply_patch = tool_name.lower() == "apply_patch" or "*** Begin Patch" in cmd_text
-    if is_apply_patch:
-        for p in parse_apply_patch_paths(cmd_text):
-            if p not in paths:
-                paths.append(p)
-
-    ambiguous_shell = (tool_name.lower() in ("shell", "bash", "exec", "command") and not is_apply_patch)
-
-    if ev_low in ("sessionstart", "session_start", "start"):
-        kind = "session_start"
-    elif ev_low in ("userpromptsubmit", "user_prompt_submit", "user_prompt", "prompt"):
-        kind = "user_prompt"
-    elif ev_low in ("pretooluse", "pre_tool_use", "pre_edit"):
-        kind = "pre_edit"
-    elif ev_low in ("posttooluse", "post_tool_use", "post_tool"):
-        kind = "post_tool"
-    elif ev_low in ("stop", "precompact", "pre_compact", "sessionend", "session_end"):
-        kind = "flush"
-    else:
-        kind = "unknown"
-
-    is_read = tool_name.lower() in ("read_file", "read", "view_file")
-    is_write = is_apply_patch or tool_name.lower() in ("write_file", "edit_file", "patch") or ambiguous_shell
-
-    return {
-        "host": "codex",
-        "kind": kind,
-        "session_id": session_id,
-        "turn_ref": str(raw.get("turn_ref") or raw.get("turn_id") or f"{session_id}.{now_ms()}"),
-        "prompt": str(raw.get("prompt") or raw.get("input") or ""),
-        "tool_name": tool_name,
-        "command": cmd_text,
-        "paths": list(dict.fromkeys(paths)),
-        "is_read": is_read,
-        "is_write": is_write,
-        "ambiguous_shell": ambiguous_shell,
-        "line_start": tool_input.get("start_line"),
-        "line_end": tool_input.get("end_line"),
-        "staged_records": raw.get("records") if isinstance(raw.get("records"), list) else [],
-    }
+    return _decode_host_payload("codex", event_hint, raw)
 
 
 def process_host_event(
@@ -437,27 +431,6 @@ def process_host_event(
             p for p in (_resolve_hook_path(x, repo_root, invoke_dir) for x in event.get("paths") or [])
             if p
         ]
-        if event.get("is_read") and norm_paths:
-            observations = []
-            for rel in norm_paths:
-                obs = index.record_read_observation(
-                    store,
-                    scope,
-                    repo_root,
-                    session_id=session_id,
-                    rel_path=rel,
-                    line_start=event.get("line_start"),
-                    line_end=event.get("line_end"),
-                    attested=False,
-                )
-                if obs:
-                    observations.append(obs)
-            return {
-                "event": "post_tool",
-                "action": "read_observed",
-                "observations": observations,
-            }
-
         if event.get("is_write") or event.get("ambiguous_shell"):
             # C16 & D-06: Use full freshness reconciliation (catches committed `git commit`/`git reset`
             # AND preserves `delta.renames` for `git mv`!) plus explicit tool paths.
@@ -515,30 +488,8 @@ def _invalidate_paths(
     renames: Optional[list[tuple[str, str]]] = None,
 ) -> dict[str, Any]:
     """Immediately withdraw stale current evidence pointers and refresh touched paths."""
-    try:
-        from . import worker as worker_mod
-        return worker_mod.on_paths_changed(store, scope, repo_root, rel_paths, renames=renames)
-    except ImportError:
-        pass
-
-    # Fallback before M5 worker is added: mark scope dirty, revoke published targets on touched files, reindex
-    with store.transaction():
-        store.conn.execute(
-            "UPDATE scope SET index_state = 'dirty', snapshot = ? WHERE id = ?",
-            (gitmeta.snapshot_token(repo_root), scope.id),
-        )
-        for rel in rel_paths:
-            store.conn.execute(
-                "UPDATE target SET published = NULL, generation = generation + 1 "
-                "WHERE scope_id = ? AND claim_id IN ("
-                "  SELECT substr(dependent, 6, instr(dependent, '@') - 6) FROM dep "
-                "  WHERE scope_id = ? AND dependency = ? AND dependent LIKE 'rule:%'"
-                ")",
-                (scope.id, scope.id, f"file:{rel}"),
-            )
-    for rel in rel_paths:
-        index.index_single_file(store, scope, repo_root, rel)
-    return {"revoked_paths": rel_paths, "scope_marked_dirty": True}
+    from . import worker as worker_mod
+    return worker_mod.on_paths_changed(store, scope, repo_root, rel_paths, renames=renames)
 
 
 # ── Reversible project-local host adapter installation (Section 8) ──────────
@@ -556,7 +507,7 @@ def _claude_hooks_config() -> dict[str, Any]:
         ],
         "PostToolUse": [
             {
-                "matcher": "Read|Edit|Write|MultiEdit|Bash",
+                "matcher": "Edit|Write|MultiEdit|Bash",
                 "hooks": [{"type": "command", "command": "omni-memory hook claude PostToolUse"}],
             }
         ],
@@ -578,7 +529,7 @@ def _codex_hooks_config() -> dict[str, Any]:
             ],
             "PostToolUse": [
                 {
-                    "matcher": "apply_patch|shell|read_file",
+                    "matcher": "apply_patch|shell",
                     "hooks": [{"type": "command", "command": "omni-memory hook codex PostToolUse"}],
                 }
             ],
@@ -620,6 +571,70 @@ def _assert_inside_repo_no_symlink(target: Path, repo_root: Path) -> None:
         raise ValueError(f"Refusing to access adapter path outside repository root: {target}") from exc
 
 
+def _merge_hooks_json(
+    target: Path, desired_hooks: dict[str, Any]
+) -> tuple[dict[str, Any], str, Optional[str], str]:
+    """Read, validate, and merge V2 hook entries into a host JSON config file without clobbering user hooks."""
+    existing_data: dict[str, Any] = {}
+    backup_sha: Optional[str] = None
+    if target.is_file():
+        raw_text = target.read_text(encoding="utf-8")
+        backup_sha = sha256_text(raw_text)
+        try:
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Refusing to overwrite non-object JSON in {target}")
+            existing_data = parsed
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Refusing to overwrite malformed JSON in {target}: {exc}") from exc
+
+    merged = dict(existing_data)
+    raw_hooks = merged.get("hooks")
+    if raw_hooks is not None and not isinstance(raw_hooks, dict):
+        raise ValueError(f"Refusing to overwrite invalid 'hooks' field (expected object) in {target}")
+    hooks_map = dict(raw_hooks or {})
+    for ev, entries in desired_hooks.items():
+        raw_ev = hooks_map.get(ev)
+        if raw_ev is not None and not isinstance(raw_ev, list):
+            raise ValueError(f"Refusing to overwrite non-list hook entry '{ev}' in {target}")
+        cur_list = _strip_v2_from_hook_entries(list(raw_ev or []))
+        cur_list.extend(entries)
+        hooks_map[ev] = cur_list
+    merged["hooks"] = hooks_map
+    rendered = json.dumps(merged, indent=2) + "\n"
+    return merged, rendered, backup_sha, sha256_text(rendered)
+
+
+def _record_adapter_install(
+    store: V2Store,
+    host: str,
+    target_path: Path,
+    backup_sha: Optional[str],
+    new_sha: str,
+    existed: bool,
+    extra_meta: Optional[dict[str, Any]] = None,
+) -> str:
+    """Deactivate prior active rows for `(host, target_path)`, preserving original `existed` flag, and insert new row."""
+    prev_row = store.conn.execute(
+        "SELECT meta_json FROM adapter_install WHERE host = ? AND target_path = ? AND active = 1 "
+        "ORDER BY installed_at ASC LIMIT 1",
+        (host, str(target_path)),
+    ).fetchone()
+    orig_existed = json.loads(prev_row["meta_json"]).get("existed", False) if prev_row else existed
+    store.conn.execute(
+        "UPDATE adapter_install SET active = 0 WHERE host = ? AND target_path = ? AND active = 1",
+        (host, str(target_path)),
+    )
+    inst_id = new_id("ad_")
+    meta = {"existed": orig_existed, **(extra_meta or {})}
+    store.conn.execute(
+        "INSERT INTO adapter_install(id, host, target_path, backup_sha256, installed_sha256, meta_json, installed_at, active) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+        (inst_id, host, str(target_path), backup_sha, new_sha, canonical_json(meta), now_ms()),
+    )
+    return inst_id
+
+
 def install_host_adapter(
     store: V2Store,
     repo_root: Path,
@@ -651,35 +666,7 @@ def install_host_adapter(
 
         target = repo_root / ".claude" / "settings.local.json"
         _assert_inside_repo_no_symlink(target, repo_root)
-        existing_data: dict[str, Any] = {}
-        backup_sha: Optional[str] = None
-        if target.is_file():
-            raw_text = target.read_text(encoding="utf-8")
-            backup_sha = sha256_text(raw_text)
-            try:
-                parsed = json.loads(raw_text)
-                if not isinstance(parsed, dict):
-                    raise ValueError(f"Refusing to overwrite non-object JSON in {target}")
-                existing_data = parsed
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Refusing to overwrite malformed JSON in {target}: {exc}") from exc
-
-        merged = dict(existing_data)
-        raw_hooks = merged.get("hooks")
-        if raw_hooks is not None and not isinstance(raw_hooks, dict):
-            raise ValueError(f"Refusing to overwrite invalid 'hooks' field (expected object) in {target}")
-        hooks_map = dict(raw_hooks or {})
-        desired = _claude_hooks_config()
-        for ev, entries in desired.items():
-            raw_ev = hooks_map.get(ev)
-            if raw_ev is not None and not isinstance(raw_ev, list):
-                raise ValueError(f"Refusing to overwrite non-list hook entry '{ev}' in {target}")
-            cur_list = _strip_v2_from_hook_entries(list(raw_ev or []))
-            cur_list.extend(entries)
-            hooks_map[ev] = cur_list
-        merged["hooks"] = hooks_map
-        rendered = json.dumps(merged, indent=2) + "\n"
-        new_sha = sha256_text(rendered)
+        merged, rendered, backup_sha, new_sha = _merge_hooks_json(target, _claude_hooks_config())
 
         if dry_run:
             return {
@@ -693,24 +680,8 @@ def install_host_adapter(
 
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(rendered, encoding="utf-8")
-        inst_id = new_id("ad_")
         with store.transaction():
-            # D-11: Preserve original `existed` flag & deactivate prior active rows for same target_path!
-            prev_row = store.conn.execute(
-                "SELECT meta_json FROM adapter_install WHERE host = 'claude' AND target_path = ? AND active = 1 "
-                "ORDER BY installed_at ASC LIMIT 1",
-                (str(target),),
-            ).fetchone()
-            orig_existed = json.loads(prev_row["meta_json"]).get("existed", False) if prev_row else (backup_sha is not None)
-            store.conn.execute(
-                "UPDATE adapter_install SET active = 0 WHERE host = 'claude' AND target_path = ? AND active = 1",
-                (str(target),),
-            )
-            store.conn.execute(
-                "INSERT INTO adapter_install(id, host, target_path, backup_sha256, installed_sha256, meta_json, installed_at, active) "
-                "VALUES (?, 'claude', ?, ?, ?, ?, ?, 1)",
-                (inst_id, str(target), backup_sha, new_sha, canonical_json({"existed": orig_existed}), now_ms()),
-            )
+            inst_id = _record_adapter_install(store, "claude", target, backup_sha, new_sha, backup_sha is not None)
         return {
             "host": "claude",
             "mode": "project_local",
@@ -726,35 +697,9 @@ def install_host_adapter(
     instr_target = repo_root / ".codex" / "OMNI-MEMORY.md"
     _assert_inside_repo_no_symlink(hooks_target, repo_root)
     _assert_inside_repo_no_symlink(instr_target, repo_root)
-    existing_hooks: dict[str, Any] = {}
-    backup_hooks_sha: Optional[str] = None
-    if hooks_target.is_file():
-        raw_text = hooks_target.read_text(encoding="utf-8")
-        backup_hooks_sha = sha256_text(raw_text)
-        try:
-            parsed = json.loads(raw_text)
-            if not isinstance(parsed, dict):
-                raise ValueError(f"Refusing to overwrite non-object JSON in {hooks_target}")
-            existing_hooks = parsed
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Refusing to overwrite malformed JSON in {hooks_target}: {exc}") from exc
-
-    merged_codex = dict(existing_hooks)
-    raw_chooks = merged_codex.get("hooks")
-    if raw_chooks is not None and not isinstance(raw_chooks, dict):
-        raise ValueError(f"Refusing to overwrite invalid 'hooks' field (expected object) in {hooks_target}")
-    chooks = dict(raw_chooks or {})
-    for ev, entries in _codex_hooks_config()["hooks"].items():
-        raw_ev = chooks.get(ev)
-        if raw_ev is not None and not isinstance(raw_ev, list):
-            raise ValueError(f"Refusing to overwrite non-list hook entry '{ev}' in {hooks_target}")
-        cur_list = _strip_v2_from_hook_entries(list(raw_ev or []))
-        cur_list.extend(entries)
-        chooks[ev] = cur_list
-    merged_codex["hooks"] = chooks
-    rendered_hooks = json.dumps(merged_codex, indent=2) + "\n"
-    hooks_sha = sha256_text(rendered_hooks)
-    instr_sha = sha256_text(HOST_CONTRACT_INSTRUCTION)
+    merged_codex, rendered_hooks, backup_hooks_sha, hooks_sha = _merge_hooks_json(
+        hooks_target, _codex_hooks_config()["hooks"]
+    )
 
     instr_existed = instr_target.is_file()
     instr_backup = None
@@ -815,37 +760,15 @@ def install_host_adapter(
             pass
         raise
 
-    ids = []
+    block_meta = {"block_sha256": sha256_text(HOST_CONTRACT_INSTRUCTION.strip())}
     with store.transaction():
-        for tpath, bsha, nsha, existed in (
-            (hooks_target, backup_hooks_sha, hooks_sha, backup_hooks_sha is not None),
-            (instr_target, instr_backup, instr_sha, instr_existed),
-        ):
-            # D-11: Preserve original `existed` flag & deactivate prior active rows on re-install!
-            prev_row = store.conn.execute(
-                "SELECT meta_json FROM adapter_install WHERE host = 'codex' AND target_path = ? AND active = 1 "
-                "ORDER BY installed_at ASC LIMIT 1",
-                (str(tpath),),
-            ).fetchone()
-            orig_existed = json.loads(prev_row["meta_json"]).get("existed", False) if prev_row else existed
-            store.conn.execute(
-                "UPDATE adapter_install SET active = 0 WHERE host = 'codex' AND target_path = ? AND active = 1",
-                (str(tpath),),
+        ids = [
+            _record_adapter_install(store, "codex", tpath, bsha, nsha, existed, extra_meta=block_meta)
+            for tpath, bsha, nsha, existed in (
+                (hooks_target, backup_hooks_sha, hooks_sha, backup_hooks_sha is not None),
+                (instr_target, instr_backup, instr_sha, instr_existed),
             )
-            iid = new_id("ad_")
-            ids.append(iid)
-            store.conn.execute(
-                "INSERT INTO adapter_install(id, host, target_path, backup_sha256, installed_sha256, meta_json, installed_at, active) "
-                "VALUES (?, 'codex', ?, ?, ?, ?, ?, 1)",
-                (
-                    iid,
-                    str(tpath),
-                    bsha,
-                    nsha,
-                    canonical_json({"existed": orig_existed, "block_sha256": sha256_text(HOST_CONTRACT_INSTRUCTION.strip())}),
-                    now_ms(),
-                ),
-            )
+        ]
     return {
         "host": "codex",
         "mode": "project_local",

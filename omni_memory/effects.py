@@ -970,52 +970,6 @@ def _extract_guarded_transition(
     }
 
 
-def _build_transition_from_return(
-    params: list[str],
-    allowed: set[str],
-    guard_ir: Any,
-    ret_expr: ast.AST,
-    subst: Optional[dict[str, Any]] = None,
-) -> Optional[dict[str, Any]]:
-    if isinstance(ret_expr, ast.Tuple):
-        elts = ret_expr.elts
-        if len(elts) > len(params):
-            return None
-        state_vars = params[: len(elts)]
-        const_vars = params[len(elts) :]
-        updates: dict[str, Any] = {}
-        frame: list[str] = []
-        for var, elt in zip(state_vars, elts):
-            ir_val = _ast_expr_to_ir(elt, allowed, subst)
-            if ir_val is None:
-                return None
-            if ir_val == var:
-                frame.append(var)
-            else:
-                updates[var] = ir_val
-        return {
-            "state_vars": state_vars,
-            "const_vars": const_vars,
-            "guard": guard_ir,
-            "updates": updates,
-            "frame": frame,
-        }
-    # Single scalar return updating first param
-    ir_val = _ast_expr_to_ir(ret_expr, allowed, subst)
-    if ir_val is None:
-        return None
-    var = params[0]
-    updates = {} if ir_val == var else {var: ir_val}
-    frame = [var] if ir_val == var else []
-    return {
-        "state_vars": [var],
-        "const_vars": params[1:],
-        "guard": guard_ir,
-        "updates": updates,
-        "frame": frame,
-    }
-
-
 def _resolve_sql_arg(arg: ast.AST, str_vars: dict[str, Optional[str]]) -> tuple[Optional[str], bool, Optional[str]]:
     """Inspect the SQL argument of `.execute(arg)`.
 

@@ -724,49 +724,104 @@ def _verify_speaker(
                     )
                 # B-01, B-04, B4-NL, B4-SEM & B6-EXC/MORPH/SEM: Check BIDIRECTIONAL polarity, exceptions & semantic fidelity
                 if op_name != "retire":
-                    # B4-NL-08, B6-EXC-01..03 & R7-EXC: Check BOTH dropped AND substituted/fabricated exceptions
-                    # (covering explicit `except`/`unless`/`excluding` clauses AND `exempt`/`waive` exception sentences!).
-                    m_exc_turn = _EXCEPTION_CLAUSE_RE.search(norm_turn)
-                    m_exempt_turn = None if m_exc_turn else re.search(r"\b(?:exempt\w*|waiv\w*)\b", norm_turn)
+                    # B4-NL-08, B6-EXC-01..03 & R7/R8-EXC: Collect ALL exception clauses across the turn
+                    # (both `except`/`unless`/`excluding` clauses AND positive `exempt`/`waive` sentences,
+                    # skipping negated prohibitions like "No customers are exempt from payment verification.").
+                    _exc_kw_stop = _CONTENT_STOPWORDS | {
+                        "except", "unless", "excluding", "other", "than", "save", "for",
+                        "exempt", "exempted", "exemption", "waive", "waived", "waiver",
+                        "also", "too",
+                    }
+                    _neg_exempt_re = re.compile(
+                        r"\b(?:no|none|never|not|nobody|nothing|zero|neither|nor|cannot|can't|won't|"
+                        r"don't|doesn't|isn't|aren't|wasn't|weren't|without|forbid\w*|prohibit\w*|"
+                        r"disallow\w*|ban\w*|deny|denied|refus\w*|reject\w*)\b"
+                    )
+
+                    def _extract_exc_clauses(text: str) -> list[str]:
+                        clauses: list[str] = []
+                        for sent in re.split(r"[.;!\n]+", text):
+                            s = sent.strip()
+                            if not s:
+                                continue
+                            m_ex = _EXCEPTION_CLAUSE_RE.search(s)
+                            if m_ex:
+                                tail = s[m_ex.end() :].strip()
+                                if tail:
+                                    clauses.append(tail)
+                                continue
+                            # Check for affirmative `exempt`/`waive` clauses (split on contrast conjunctions too)
+                            for sub in re.split(r",\s*(?:but|though|although|however|while|whereas)\b", s):
+                                sub_s = sub.strip()
+                                if re.search(r"\b(?:exempt\w*|waiv\w*)\b", sub_s) and not _neg_exempt_re.search(sub_s):
+                                    clauses.append(sub_s)
+                        return clauses
+
+                    def _exc_toks(text: str) -> set[str]:
+                        return {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", text) if t not in _exc_kw_stop}
+
+                    turn_exc_clauses = _extract_exc_clauses(norm_turn)
                     exc_field_raw = str(payload.get("exception") or "").strip()
                     exc_field_norm = _normalize_whitespace(exc_field_raw).lower() if exc_field_raw else ""
-                    if m_exc_turn or m_exempt_turn:
-                        if m_exc_turn:
-                            turn_exc_tail = norm_turn[m_exc_turn.end() :]
-                            exc_in_wording = bool(_EXCEPTION_CLAUSE_RE.search(norm_wording))
-                        else:
-                            # Extract the sentence containing `exempt`/`waive` (e.g. "Staff previews are exempt.")
-                            pos_ex = m_exempt_turn.start()  # type: ignore[union-attr]
-                            s_lo = max(norm_turn.rfind(".", 0, pos_ex), norm_turn.rfind(";", 0, pos_ex), norm_turn.rfind("!", 0, pos_ex)) + 1
-                            s_hi_cands = [i for i in (norm_turn.find(".", pos_ex), norm_turn.find(";", pos_ex), norm_turn.find("!", pos_ex)) if i != -1]
-                            s_hi = min(s_hi_cands) if s_hi_cands else len(norm_turn)
-                            turn_exc_tail = norm_turn[s_lo:s_hi].strip()
-                            exc_in_wording = bool(re.search(r"\b(?:exempt\w*|waiv\w*|except|unless|excluding)\b", norm_wording))
-                        if not exc_in_wording and not exc_field_norm:
+                    if turn_exc_clauses:
+                        wording_exc_clauses = _extract_exc_clauses(norm_wording)
+                        if not wording_exc_clauses and not exc_field_norm:
                             warnings.append("wording_dropped_exception_from_turn_kept_inferred")
                             return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                        # Every exception clause from the turn must be preserved across wording + exception!
+                        agent_exc_toks = _exc_toks(
+                            " ".join(wording_exc_clauses + ([exc_field_norm] if exc_field_norm else []))
+                        )
+                        combined_t_exc_toks: set[str] = set()
+                        for cl in turn_exc_clauses:
+                            cl_toks = _exc_toks(cl)
+                            combined_t_exc_toks |= cl_toks
+                            if cl_toks and (len(cl_toks & agent_exc_toks) / len(cl_toks)) < 0.6:
+                                warnings.append("wording_dropped_exception_from_turn_kept_inferred")
+                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
                         if exc_field_norm:
                             if exc_field_norm in ("none", "n/a", "na", "null", "nil", "no exception", "no exceptions"):
                                 warnings.append("exception_mismatch_with_turn_kept_inferred")
                                 return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
-                            exc_kw_stop = _CONTENT_STOPWORDS | {
-                                "except", "unless", "excluding", "other", "than", "save", "for",
-                                "exempt", "exempted", "exemption", "waive", "waived", "waiver",
-                            }
-                            t_exc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", turn_exc_tail) if t not in exc_kw_stop}
-                            f_exc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", exc_field_norm) if t not in exc_kw_stop}
-                            # R7-EXC-01b/02b & H04: Require exception field to preserve >=60% of the turn's
-                            # exception tokens (blocking "bulk holiday orders" -> "free trial orders" while
-                            # preserving legitimate paraphrases like "Staff previews use a separate pool."),
-                            # AND reject polarity/negation flips (`non-bulk` vs `bulk`) or widening quantifiers!
-                            t_has_non = bool(re.search(r"\b(?:non-[a-z]+|not|no|without)\b", turn_exc_tail))
+                            f_exc_toks = _exc_toks(exc_field_norm)
+                            # Require `exc_field_norm` to match at least one turn exception clause (>=60% recall),
+                            # preserve negation polarity, reject widening quantifiers, AND reject silently tacking
+                            # on extra coordinated groups (`and enterprise partner accounts`) not in the turn!
+                            t_joined = " ".join(turn_exc_clauses)
+                            t_has_non = bool(re.search(r"\b(?:non-[a-z]+|not|no|without)\b", t_joined))
                             f_has_non = bool(re.search(r"\b(?:non-[a-z]+|not|no|without)\b", exc_field_norm))
-                            f_widens = bool(
+                            f_widens_quant = bool(
                                 re.search(r"\b(all|every|any|everyone|anyone)\b", exc_field_norm)
-                                and not re.search(r"\b(all|every|any|everyone|anyone)\b", turn_exc_tail)
+                                and not re.search(r"\b(all|every|any|everyone|anyone)\b", t_joined)
                             )
-                            exc_cov = (len(t_exc_toks & f_exc_toks) / len(t_exc_toks)) if t_exc_toks else 1.0
-                            if t_exc_toks and (not f_exc_toks or exc_cov < 0.6 or (f_has_non != t_has_non) or f_widens):
+                            # Split `exc_field_norm` on coordinating conjunctions/separators to catch silent
+                            # exception widening ("Staff previews and enterprise partner accounts are exempt.")
+                            coord_segs = [
+                                seg.strip()
+                                for seg in re.split(
+                                    r"(?:\s*,\s*|\s*[/&+]\s*|\b(?:and|or|plus|also|including|along\s+with|as\s+well\s+as|together\s+with)\b)",
+                                    exc_field_norm,
+                                )
+                                if seg.strip()
+                            ]
+                            f_widens_group = False
+                            if len(coord_segs) >= 2:
+                                for seg in coord_segs:
+                                    seg_toks = _exc_toks(seg)
+                                    if seg_toks and (len(seg_toks & combined_t_exc_toks) / len(seg_toks)) < 0.5:
+                                        f_widens_group = True
+                                        break
+                            best_clause_cov = max(
+                                ((len(_exc_toks(cl) & f_exc_toks) / len(_exc_toks(cl))) if _exc_toks(cl) else 1.0)
+                                for cl in turn_exc_clauses
+                            )
+                            if combined_t_exc_toks and (
+                                not f_exc_toks
+                                or best_clause_cov < 0.6
+                                or (f_has_non != t_has_non)
+                                or f_widens_quant
+                                or f_widens_group
+                            ):
                                 warnings.append("exception_mismatch_with_turn_kept_inferred")
                                 return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
                     elif exc_field_norm:

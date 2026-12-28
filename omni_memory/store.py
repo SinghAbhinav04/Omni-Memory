@@ -191,18 +191,6 @@ CREATE TABLE IF NOT EXISTS external_artifact (
   imported_at INTEGER NOT NULL,
   UNIQUE(scope_id, source_kind, root_dir, rel_path)
 );
-CREATE TABLE IF NOT EXISTS read_observation (
-  scope_id TEXT NOT NULL REFERENCES scope(id),
-  session_id TEXT NOT NULL,
-  path TEXT NOT NULL,
-  digest TEXT NOT NULL,
-  line_start INTEGER,
-  line_end INTEGER,
-  role TEXT NOT NULL,
-  attested INTEGER NOT NULL DEFAULT 0 CHECK(attested IN (0,1)),
-  observed_at INTEGER NOT NULL,
-  PRIMARY KEY(scope_id, session_id, path)
-);
 CREATE TABLE IF NOT EXISTS hook_delivery (
   scope_id TEXT NOT NULL REFERENCES scope(id),
   session_id TEXT NOT NULL,
@@ -736,42 +724,7 @@ class V2Store:
         ).fetchone()
         return dict(row) if row else None
 
-    def add_evidence(
-        self,
-        kind: str,
-        origin: str,
-        source_digest: str,
-        excerpt: Optional[str] = None,
-        evidence_id: Optional[str] = None,
-        observed_at: Optional[int] = None,
-    ) -> str:
-        eid = evidence_id or new_id("ev_")
-        ts = observed_at if observed_at is not None else now_ms()
-        with self.transaction():
-            self.conn.execute(
-                "INSERT OR IGNORE INTO evidence(id, kind, origin, source_digest, excerpt, observed_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (eid, kind, origin, source_digest, excerpt, ts),
-            )
-        return eid
-
     # ── Nodes & Dependencies ────────────────────────────────────────────
-
-    def upsert_node(
-        self,
-        scope_id: str,
-        key: str,
-        digest: str,
-        path: Optional[str],
-        facts: dict[str, Any],
-    ) -> None:
-        with self.transaction():
-            self.conn.execute(
-                "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(scope_id, key) DO UPDATE SET "
-                "digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
-                (scope_id, key, digest, path, canonical_json(facts)),
-            )
 
     def get_node(self, scope_id: str, key: str) -> Optional[dict[str, Any]]:
         row = self.conn.execute(
@@ -787,21 +740,3 @@ class V2Store:
             "path": row["path"],
             "facts": json.loads(row["facts_json"]),
         }
-
-    def upsert_dep(
-        self,
-        scope_id: str,
-        dependent: str,
-        dependency: str,
-        role: str,
-        resolution: str,
-        provenance: str,
-    ) -> None:
-        with self.transaction():
-            self.conn.execute(
-                "INSERT INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(scope_id, dependent, dependency, role) DO UPDATE SET "
-                "resolution=excluded.resolution, provenance=excluded.provenance",
-                (scope_id, dependent, dependency, role, resolution, provenance),
-            )

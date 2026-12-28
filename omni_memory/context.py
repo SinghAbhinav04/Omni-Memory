@@ -541,11 +541,6 @@ def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dic
     return out
 
 
-def _item_char_cost(item: dict[str, Any], *, expand_required: bool = False) -> int:
-    """Measure true serialized JSON size of the emitted item so `used_chars` matches serialized `items` JSON."""
-    return len(canonical_json(_compact_item(item, expand_required=expand_required)))
-
-
 def _slim_stage(st: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     if not st:
         return None
@@ -1069,12 +1064,13 @@ def resume_cursor(
         )
         if not full:
             continue
-        cost = _item_char_cost(full)
+        compact = _compact_item(full, expand_required=False)
+        cost = len(canonical_json(compact))
         if len(items) >= max_items or (items and used_chars + cost > budget_chars):
             rest.extend(remaining[idx_e:])
             break
         # Explicit cursor resumption always delivers at least the first item in full (never loops expand_before_relying!)
-        items.append(_compact_item(full, expand_required=False))
+        items.append(compact)
         used_chars += cost
     next_cursor = None
     if rest:

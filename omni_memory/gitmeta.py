@@ -93,33 +93,6 @@ def head_commit(root: Path) -> str:
     return out.strip() if rc == 0 else ""
 
 
-def default_branch(root: Path) -> str:
-    rc, ref = _git(root, "symbolic-ref", "refs/remotes/origin/HEAD")
-    if rc == 0 and ref.strip():
-        return ref.strip().rsplit("/", 1)[-1]
-    for cand in ("main", "master"):
-        rc2, _ = _git(root, "rev-parse", "--verify", "--quiet", cand)
-        if rc2 == 0:
-            return cand
-    return "main"
-
-
-def is_ancestor(root: Path, ancestor: str, descendant: str = "HEAD") -> bool:
-    if not ancestor or not is_repo(root):
-        return False
-    rc, _ = _git(root, "merge-base", "--is-ancestor", ancestor, descendant)
-    return rc == 0
-
-
-def git_user(root: Path) -> str:
-    _, name = _git(root, "config", "user.name")
-    _, email = _git(root, "config", "user.email")
-    name, email = name.strip(), email.strip()
-    if name and email:
-        return f"{name} <{email}>"
-    return email or name or ""
-
-
 def file_sha256(path: Path) -> str:
     """Direct SHA-256 of working-tree bytes. Distinguishes successive dirty edits."""
     try:
@@ -130,21 +103,6 @@ def file_sha256(path: Path) -> str:
         return h.hexdigest()
     except OSError:
         return ""
-
-
-def hash_paths(root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
-    """Hash actual working-tree bytes for each existing relative path."""
-    out: dict[str, str] = {}
-    for rel in rel_paths:
-        norm = normalize_rel_path(rel, root)
-        if not norm:
-            continue
-        p = root / norm
-        if p.is_file():
-            digest = file_sha256(p)
-            if digest:
-                out[norm] = digest
-    return out
 
 
 def _canonicalize_on_disk_rel(root_res: Path, rel_parts: tuple[str, ...]) -> str:

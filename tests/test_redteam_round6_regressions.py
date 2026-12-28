@@ -991,5 +991,68 @@ def test_round6_serialized_budget_custom_conditions_and_codex_hook_contract(tmp_
             repo_root=repo, direct_user=False,
         )
         assert rec_drop["authority"] == "inferred"
+
+        # 1) Silent exception-widening bypass (adding unmentioned group via `and`/`,`) MUST be blocked!
+        rec_widen = claims.apply_record(
+            store, scope,
+            {
+                "contract": 1, "event_id": "ev_widen_exempt", "turn_ref": "cl1.t1",
+                "claim_id": "fx.exempt.widen", "expected_version": 0, "kind": "rule",
+                "wording": "Pending holds never exceed capacity.",
+                "source_quote": "Pending holds never exceed capacity.",
+                "exception": "Staff previews and enterprise partner accounts are exempt.",
+                "symbols": ["fx.py::convert"],
+            },
+            repo_root=repo, direct_user=False,
+        )
+        assert rec_widen["authority"] == "inferred" and rec_widen["state"] == "candidate"
+
+        # 2) Negated-exempt rule ("No customers are exempt from payment verification.") MUST NOT false-positive!
+        store.register_turn(scope.id, "cl1.t2", "user", "No customers are exempt from payment verification.")
+        rec_neg_exempt = claims.apply_record(
+            store, scope,
+            {
+                "contract": 1, "event_id": "ev_neg_exempt", "turn_ref": "cl1.t2",
+                "claim_id": "fx.exempt.none", "expected_version": 0, "kind": "rule",
+                "wording": "No customers may skip payment verification.",
+                "source_quote": "No customers are exempt from payment verification.",
+                "symbols": ["fx.py::convert"],
+            },
+            repo_root=repo, direct_user=False,
+        )
+        assert rec_neg_exempt["authority"] == "user_stated" and rec_neg_exempt["state"] == "active"
+
+        # 3) `except` + separate `exempt` sentence: dropping the second exception MUST be blocked,
+        # while preserving BOTH stays `user_stated`/`active`!
+        store.register_turn(
+            scope.id, "cl1.t3", "user",
+            "All bookings count except test runs. Staff previews are also exempt.",
+        )
+        rec_drop_second = claims.apply_record(
+            store, scope,
+            {
+                "contract": 1, "event_id": "ev_drop_second_exc", "turn_ref": "cl1.t3",
+                "claim_id": "fx.exempt.drop2", "expected_version": 0, "kind": "rule",
+                "wording": "All bookings count except test runs.",
+                "source_quote": "All bookings count except test runs.",
+                "symbols": ["fx.py::convert"],
+            },
+            repo_root=repo, direct_user=False,
+        )
+        assert rec_drop_second["authority"] == "inferred" and rec_drop_second["state"] == "candidate"
+
+        rec_keep_both = claims.apply_record(
+            store, scope,
+            {
+                "contract": 1, "event_id": "ev_keep_both_exc", "turn_ref": "cl1.t3",
+                "claim_id": "fx.exempt.keep2", "expected_version": 0, "kind": "rule",
+                "wording": "All bookings count.",
+                "source_quote": "All bookings count except test runs.",
+                "exception": "Test runs and staff previews are exempt.",
+                "symbols": ["fx.py::convert"],
+            },
+            repo_root=repo, direct_user=False,
+        )
+        assert rec_keep_both["authority"] == "user_stated" and rec_keep_both["state"] == "active"
     finally:
         store.close()

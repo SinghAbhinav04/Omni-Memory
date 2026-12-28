@@ -37,7 +37,6 @@ MANAGED_END = "<!-- OMNI-MEMORY:END -->"
 
 V1_CANDIDATE_RULE_KINDS = frozenset({"decision", "gotcha", "feedback"})
 V1_OBSERVATION_KINDS = frozenset({"concept", "flow", "event", "endpoint", "db", "component", "fact", "user"})
-V1_SKIP_SENSITIVE_KINDS = frozenset()
 
 
 class MigrationError(RuntimeError):
