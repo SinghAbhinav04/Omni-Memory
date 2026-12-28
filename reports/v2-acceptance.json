@@ -115,11 +115,11 @@
       "id": "H08",
       "metric": "First useful context",
       "scope": "Time from init to the first correct source-backed pointer for an active-file query on the declared reference system",
-      "numerator": 685.7,
+      "numerator": 864.2,
       "denominator": 5000,
       "unit": "ms_p95",
       "target": "p95 under 5 seconds. No up-front model calls.",
-      "observed": "p50=657.0ms, p95=685.7ms across 20 cold starts (20/20 valid source pointers, 0 model calls)",
+      "observed": "p50=817.7ms, p95=864.2ms across 20 cold starts (20/20 valid source pointers, 0 model calls)",
       "status": "passed",
       "evidence_path": "reports/v2-acceptance.md",
       "limitation": null
@@ -128,14 +128,14 @@
       "id": "H09",
       "metric": "Warm retrieval",
       "scope": "End-to-end CLI wall time after index readiness including process launch, 100 pulls on a local SSD with 10,000 indexed files, 1,000 claims and a small dirty set",
-      "numerator": 159.4,
+      "numerator": 925.4,
       "denominator": 100,
       "unit": "ms_p95",
       "target": "p95 under 100 ms. Report slower cases and never sacrifice correctness.",
-      "observed": "p50=120.0ms, p95=159.4ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100)",
+      "observed": "p50=798.6ms, p95=925.4ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100)",
       "status": "failed",
       "evidence_path": "reports/v2-acceptance.md",
-      "limitation": "p95=159.4ms exceeded 100ms target on this machine; correctness preserved."
+      "limitation": "p95=925.4ms exceeded 100ms target on this machine; correctness preserved."
     },
     {
       "id": "H10",
@@ -245,24 +245,24 @@
       "id": "V08",
       "metric": "Incremental economics",
       "scope": "Measured extra modeling tokens versus rebuilding the same models on each change under identical coverage",
-      "numerator": 78.0,
+      "numerator": 74.0,
       "denominator": 100,
       "unit": "percent_checker_reduction",
       "target": "At least 70% lower across a fixed 50-change replay. Report worker CPU and host tokens separately. A disabled checker or narrower coverage is not a saving.",
-      "observed": "incremental=11/50 TLC runs (33801ms CPU) vs full_rebuild=50/50 (~222850ms CPU); reduction=78.0%; host_tokens=null (0 paid calls)",
+      "observed": "incremental=13/50 TLC runs (34410ms CPU, 18543B TLA+) vs full_rebuild=50/50 (124983ms CPU, 61276B TLA+); run_reduction=74.0%, byte_reduction=69.7%; host_tokens=null (0 paid calls)",
       "status": "passed",
       "evidence_path": "reports/v2-acceptance.md",
-      "limitation": "Provider token counters are null because V2 uses 0 paid LLM calls by default; reported local checker run & CPU savings."
+      "limitation": "Provider token counters are null because V2 uses 0 paid LLM calls by default; reported measured local checker runs, CPU ms, and compiled TLA+ bytes against full-rebuild baseline."
     },
     {
       "id": "V09",
       "metric": "Time to new model",
       "scope": "From accepted supported IR to first scoped result for the small reference fixture on the reference machine",
-      "numerator": 2.24,
+      "numerator": 1.81,
       "denominator": 30,
       "unit": "seconds_p95",
       "target": "p95 within 30 seconds across 20 runs with local tools installed. Separate wait, host inference and checker durations.",
-      "observed": "p50=1.85s, p95=2.24s across 20 real SANY+TLC runs (host_inference=0s)",
+      "observed": "p50=1.73s, p95=1.81s across 20 real SANY+TLC runs (host_inference=0s)",
       "status": "passed",
       "evidence_path": "reports/v2-acceptance.md",
       "limitation": null
@@ -274,149 +274,52 @@
     ],
     "before_discussion_items": 0,
     "cold_session_importer_context": {
-      "claim_id": "booking.capacity",
+      "claim_id": "booking.sql_pool",
       "version": 1,
       "kind": "rule",
-      "wording": "Pending holds and confirmed bookings together must never exceed capacity.",
-      "scope": "ordinary booking pool, measured in seats",
+      "wording": "Pending holds and confirmed bookings together must never exceed capacity in bookings table.",
+      "scope": "ordinary booking pool SQL table",
       "exception": "Staff previews use a separate pool.",
       "authority": "user_stated",
       "state": "active",
       "pinned": false,
       "symbols": [
-        "booking_service.py::confirm",
-        "booking_service.py::hold",
-        "booking_service.py::release",
         "sql_repo.py::reserve_ordinary_seat"
       ],
       "files": [
-        "booking_service.py",
         "sql_repo.py"
       ],
       "evidence": [
         {
-          "id": "ev_f60fe561cec14057b8aea84d6cd777b0",
+          "id": "ev_40eed34ddfc24fdfaf1f6a07311e3e72",
           "kind": "user",
           "origin": "turn:founder.1",
-          "source_digest": "c9cac8b32ae730ab38d33b5b99b753b6dd9532a9fb2f48378976cf284c437d97",
-          "excerpt": "Pending holds count too. Staff previews are exempt.",
+          "source_digest": "b21e8db119451bbe58b51da82d99967c766899906899116f3c95df93ea5dd317",
+          "excerpt": "Pending holds and confirmed bookings together must never exceed capacity.",
           "relation": "supports"
         }
       ],
-      "model_status": {
-        "stage": "model",
-        "generation": 1,
-        "current": true,
-        "verdict": "counterexample",
-        "model_digest": "459f7d6caeb73fb9a5f281ae3a55b8f29ad74d4037294a955cb0e1ead9ac8fd7"
-      },
+      "model_status": null,
       "trace_status": null,
       "evidence_summary": "Incomplete writer coverage (1 unresolved). Current model assurance suspended.",
       "establishes_impl_behavior": false,
-      "witness": {
-        "initial_state": {
-          "confirmed": "0",
-          "pending": "0",
-          "steps": "0"
-        },
-        "partial_search": true,
-        "source_bindings": {
-          "Confirm": {
-            "action": "Confirm",
-            "binding": "booking_service.py::confirm",
-            "path": "booking_service.py"
-          },
-          "Hold": {
-            "action": "Hold",
-            "binding": "booking_service.py::hold",
-            "path": "booking_service.py"
-          },
-          "Release": {
-            "action": "Release",
-            "binding": "booking_service.py::release",
-            "path": "booking_service.py"
-          }
-        },
-        "steps": [
-          {
-            "delta": {
-              "confirmed": {
-                "now": "0",
-                "was": null
-              },
-              "pending": {
-                "now": "0",
-                "was": null
-              },
-              "steps": {
-                "now": "0",
-                "was": null
-              }
-            },
-            "header": "<Initial predicate>",
-            "state": {
-              "confirmed": "0",
-              "pending": "0",
-              "steps": "0"
-            },
-            "step": 0
-          },
-          {
-            "delta": {
-              "pending": {
-                "now": "1",
-                "was": "0"
-              },
-              "steps": {
-                "now": "1",
-                "was": "0"
-              }
-            },
-            "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
-            "state": {
-              "confirmed": "0",
-              "pending": "1",
-              "steps": "1"
-            },
-            "step": 1
-          },
-          {
-            "delta": {
-              "pending": {
-                "now": "2",
-                "was": "1"
-              },
-              "steps": {
-                "now": "2",
-                "was": "1"
-              }
-            },
-            "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
-            "state": {
-              "confirmed": "0",
-              "pending": "2",
-              "steps": "2"
-            },
-            "step": 2
-          }
-        ],
-        "violated_property": "BookingCapacity"
-      },
+      "witness": null,
       "disputes": [],
       "unresolved_writers": [
         "symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
       ],
-      "snapshot": "aebfab49737861d36fdad0df2044922b"
+      "snapshot": "ef0bc7388a78f23184dc8e76cdbc9995"
     },
     "cold_session_gaps": [
       "unresolved_writer:symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
     ],
-    "tla_source": "---------------------------- MODULE Booking ----------------------------\nEXTENDS Naturals\nCONSTANTS capacity\nVARIABLES confirmed, pending, steps\nvars == <<confirmed, pending, steps>>\n\nInit ==\n    /\\ confirmed = 0\n    /\\ pending = 0\n    /\\ steps = 0\n\n\\* binding: booking_service.py::confirm\nConfirm ==\n    /\\ (pending > 0)\n    /\\ confirmed' = (confirmed + 1)\n    /\\ pending' = (pending - 1)\n\n\\* binding: booking_service.py::hold\nHold ==\n    /\\ (confirmed < capacity)\n    /\\ pending' = (pending + 1)\n    /\\ UNCHANGED confirmed\n\n\\* binding: booking_service.py::release\nRelease ==\n    /\\ (pending > 0)\n    /\\ pending' = (pending - 1)\n    /\\ UNCHANGED confirmed\n\nNext ==\n    \\/ /\\ steps < 2\n       /\\ (Confirm \\/ Hold \\/ Release)\n       /\\ steps' = steps + 1\n    \\/ UNCHANGED vars\n\nTypeOK ==\n    /\\ confirmed \\in 0..3\n    /\\ pending \\in 0..3\n    /\\ steps \\in 0..2\n\n\\* claim: booking.capacity v1\nBookingCapacity == ((confirmed + pending) <= capacity)\n\nStepTaken == steps > 0\nNoStepReached == ~StepTaken\n\nSpec == Init /\\ [][Next]_vars\n========================================================================\n",
+    "tla_source": "---------------------------- MODULE Booking ----------------------------\nEXTENDS Naturals\nCONSTANTS capacity\nVARIABLES confirmed, pending, steps, state_changed\nvars == <<confirmed, pending, steps, state_changed>>\n\nInit ==\n    /\\ confirmed = 0\n    /\\ pending = 0\n    /\\ steps = 0\n    /\\ state_changed = FALSE\n\n\\* binding: booking_service.py::confirm\nConfirm ==\n    /\\ (pending > 0)\n    /\\ confirmed' = (confirmed + 1)\n    /\\ pending' = (pending - 1)\n\n\\* binding: booking_service.py::hold\nHold ==\n    /\\ (confirmed < capacity)\n    /\\ pending' = (pending + 1)\n    /\\ UNCHANGED confirmed\n\n\\* binding: booking_service.py::release\nRelease ==\n    /\\ (pending > 0)\n    /\\ pending' = (pending - 1)\n    /\\ UNCHANGED confirmed\n\nNext ==\n    \\/ /\\ steps < 2\n       /\\ (Confirm \\/ Hold \\/ Release)\n       /\\ steps' = steps + 1\n       /\\ state_changed' = (state_changed \\/ (confirmed' # confirmed \\/ pending' # pending))\n    \\/ UNCHANGED vars\n\nTypeOK ==\n    /\\ confirmed \\in 0..3\n    /\\ pending \\in 0..3\n    /\\ steps \\in 0..2\n    /\\ state_changed \\in BOOLEAN\n\n\\* claim: booking.capacity v1\nBookingCapacity == ((confirmed + pending) <= capacity)\n\nStepTaken == state_changed\nNoStepReached == ~StepTaken\n\nSpec == Init /\\ [][Next]_vars\n========================================================================\n",
     "tla_cfg": "CONSTANT capacity = 1\nSPECIFICATION Spec\nINVARIANTS TypeOK BookingCapacity\n",
     "witness": {
       "initial_state": {
         "confirmed": "0",
         "pending": "0",
+        "state_changed": "FALSE",
         "steps": "0"
       },
       "partial_search": true,
@@ -448,6 +351,10 @@
               "now": "0",
               "was": null
             },
+            "state_changed": {
+              "now": "FALSE",
+              "was": null
+            },
             "steps": {
               "now": "0",
               "was": null
@@ -457,6 +364,7 @@
           "state": {
             "confirmed": "0",
             "pending": "0",
+            "state_changed": "FALSE",
             "steps": "0"
           },
           "step": 0
@@ -467,15 +375,20 @@
               "now": "1",
               "was": "0"
             },
+            "state_changed": {
+              "now": "TRUE",
+              "was": "FALSE"
+            },
             "steps": {
               "now": "1",
               "was": "0"
             }
           },
-          "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
+          "header": "<Next line 32, col 8 to line 35, col 92 of module Booking>",
           "state": {
             "confirmed": "0",
             "pending": "1",
+            "state_changed": "TRUE",
             "steps": "1"
           },
           "step": 1
@@ -491,10 +404,11 @@
               "was": "1"
             }
           },
-          "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
+          "header": "<Next line 32, col 8 to line 35, col 92 of module Booking>",
           "state": {
             "confirmed": "0",
             "pending": "2",
+            "state_changed": "TRUE",
             "steps": "2"
           },
           "step": 2
@@ -516,14 +430,14 @@
     ],
     "disputes": [
       {
-        "scope_id": "42dd27c366c6b1130878e8a3",
+        "scope_id": "f4c472ba226266600909dcea",
         "claim_a": "booking.capacity",
         "version_a": 1,
         "claim_b": "booking.capacity",
         "version_b": 2,
         "reason": "One seat remains and another user has a pending hold. Can I reserve it?",
         "resolved": 0,
-        "created_at": 1798423821559
+        "created_at": 1798429953409
       }
     ]
   }

@@ -9,9 +9,7 @@ from pathlib import Path
 
 import pytest
 
-TOOLS_DIR = Path("/Users/entity/.gemini/antigravity-cli/brain/bbefb667-d86f-4ace-b14e-75fe77e78676/scratch/tools")
-JAVA_BIN = TOOLS_DIR / "jdk-21.0.13.1+2-jre" / "Contents" / "Home" / "bin" / "java"
-TLA_JAR = TOOLS_DIR / "tla2tools.jar"
+from tests._toolchain import require_tlc_toolchain
 
 
 def _git(root: Path, *args: str) -> None:
@@ -47,13 +45,13 @@ def maint_repo(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_harmless_edit_and_rename_reuse_then_guard_change_invalidates_and_stale_worker_rejected(maint_repo):
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    java_bin, tla_jar = require_tlc_toolchain()
     repo, store_dir = maint_repo
 
     from omni_memory import claims, config, context, gitmeta, index, worker
     from omni_memory.store import V2Store, store_path_for_repo
 
-    settings = config.load_settings(store_dir=store_dir, java_path=JAVA_BIN, tla_jar=TLA_JAR)
+    settings = config.load_settings(store_dir=store_dir, java_path=java_bin, tla_jar=tla_jar)
     db_path, rid = store_path_for_repo(repo, settings)
     with V2Store(db_path, repo_root=repo, repo_id=rid) as store:
         scope = store.ensure_scope(repo, gitmeta.current_ref(repo), gitmeta.snapshot_token(repo))
@@ -171,7 +169,7 @@ def test_harmless_edit_and_rename_reuse_then_guard_change_invalidates_and_stale_
 
 
 def test_hidden_sql_writer_withdraws_current_evidence(tmp_path: Path):
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    java_bin, tla_jar = require_tlc_toolchain()
     repo = tmp_path / "sql_repo"
     repo.mkdir()
     _git(repo, "init", "-q")
@@ -189,7 +187,7 @@ def test_hidden_sql_writer_withdraws_current_evidence(tmp_path: Path):
     from omni_memory import claims, config, gitmeta, index, worker
     from omni_memory.store import V2Store, store_path_for_repo
 
-    settings = config.load_settings(store_dir=tmp_path / "store", java_path=JAVA_BIN, tla_jar=TLA_JAR)
+    settings = config.load_settings(store_dir=tmp_path / "store", java_path=java_bin, tla_jar=tla_jar)
     db_path, rid = store_path_for_repo(repo, settings)
     with V2Store(db_path, repo_root=repo, repo_id=rid) as store:
         scope = store.ensure_scope(repo, gitmeta.current_ref(repo), gitmeta.snapshot_token(repo))
@@ -256,13 +254,13 @@ def test_hidden_sql_writer_withdraws_current_evidence(tmp_path: Path):
 
 
 def test_trace_import_fits_mismatch_partial_and_specular_readonly_import(maint_repo):
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    java_bin, tla_jar = require_tlc_toolchain()
     repo, store_dir = maint_repo
 
     from omni_memory import claims, config, gitmeta, index, worker
     from omni_memory.store import V2Store, store_path_for_repo
 
-    settings = config.load_settings(store_dir=store_dir, java_path=JAVA_BIN, tla_jar=TLA_JAR)
+    settings = config.load_settings(store_dir=store_dir, java_path=java_bin, tla_jar=tla_jar)
     db_path, rid = store_path_for_repo(repo, settings)
     with V2Store(db_path, repo_root=repo, repo_id=rid) as store:
         scope = store.ensure_scope(repo, gitmeta.current_ref(repo), gitmeta.snapshot_token(repo))

@@ -41,7 +41,7 @@ _TLA_RESERVED = frozenset({
     "PICK", "PROOF", "PROPOSITION", "PROVE", "QED", "RECURSIVE", "SF_", "STATE",
     "SUBSET", "SUFFICES", "TAKE", "TEMPORAL", "THEN", "THEOREM", "TRUE", "UNCHANGED",
     "UNION", "USE", "VARIABLE", "VARIABLES", "WF_", "WITH", "WITNESS",
-    "Init", "Next", "Spec", "TypeOK", "vars", "steps",
+    "Init", "Next", "Spec", "TypeOK", "vars", "steps", "state_changed",
 })
 
 
@@ -333,6 +333,12 @@ def validate_ir(ir: dict[str, Any], *, repo_root: Optional[Path] = None) -> dict
                     "update_type_mismatch",
                     f"Action '{aname}' updates '{vname}' ({sym_types[vname]}) with {et}.",
                 )
+        # A-15: Reject pure stuttering no-op actions (every updated var syntactically equals itself)
+        if not any(expr != vname for vname, expr in updates.items()):
+            raise IRValidationError(
+                "stuttering_noop_action",
+                f"Action '{aname}' performs no state change (all updates are syntactic identities).",
+            )
 
     # Search bounds
     search = ir.get("search") or {}
@@ -362,6 +368,17 @@ def validate_ir(ir: dict[str, Any], *, repo_root: Optional[Path] = None) -> dict
         pt = _typecheck_expr(prop.get("expr"), sym_types)
         if pt != "bool":
             raise IRValidationError("property_not_bool", f"Property '{pname}' must be bool, got {pt}.")
+        # B-09: Reject variable-free OR reflexive OR domain-wide tautological predicates!
+        if not (_collect_expr_identifiers(prop.get("expr")) & var_set) or _has_reflexive_tautology(prop.get("expr")):
+            raise IRValidationError(
+                "tautological_property",
+                f"Property '{pname}' is a trivial tautology.",
+            )
+        if _is_domain_tautology(prop.get("expr"), domains, constants):
+            raise IRValidationError(
+                "tautological_property",
+                f"Property '{pname}' is vacuously true for every state in the declared domains.",
+            )
 
     # Optional canaries — strictly validated so raw TLA+ can never be injected!
     canaries = ir.get("canaries")
@@ -447,31 +464,35 @@ def _safe_op_name(raw: str, used: set[str]) -> str:
     return cand
 
 
-def _parse_sql_where_guard(where: Optional[str], var_set: set[str], const_set: set[str]) -> Any:
-    """Parse simple SQL WHERE comparison like `confirmed < capacity` or `confirmed + pending < capacity`."""
+def _parse_sql_where_guard(where: Optional[str], var_set: set[str], const_set: set[str]) -> tuple[Any, bool]:
+    """Parse simple SQL WHERE comparison strictly. Returns `(guard_ir, exact_ok)`.
+
+    Never silently drops unparsable conjuncts, OR clauses, or parameter placeholders!
+    """
     if not where:
-        return True
+        return True, True
+    if re.search(r"\bOR\b|\bIN\b|\bEXISTS\b|\bCASE\b|\bLIKE\b|\?", where, flags=re.IGNORECASE):
+        return None, False
     allowed = var_set | const_set
-    # Split simple AND clauses
     clauses = re.split(r"\s+AND\s+", where.strip(), flags=re.IGNORECASE)
     exprs = []
     for cl in clauses:
         m = re.match(r"^\s*(.+?)\s*(<=|>=|<>|!=|=|<|>)\s*(.+?)\s*$", cl)
         if not m:
-            continue
+            return None, False
         lhs = _parse_sql_arith(m.group(1), allowed)
         op_raw = m.group(2)
         rhs = _parse_sql_arith(m.group(3), allowed)
         if lhs is None or rhs is None:
-            continue
+            return None, False
         op_map = {"=": "eq", "!=": "ne", "<>": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
         exprs.append([op_map[op_raw], lhs, rhs])
     if not exprs:
-        return True
+        return None, False
     acc = exprs[0]
     for e in exprs[1:]:
         acc = ["and", acc, e]
-    return acc
+    return acc, True
 
 
 def _parse_sql_arith(text: str, allowed: set[str]) -> Optional[Any]:
@@ -482,6 +503,10 @@ def _parse_sql_arith(text: str, allowed: set[str]) -> Optional[Any]:
         return ["enum", t[1:-1]]
     if t in allowed:
         return t
+    # A-06: SQLite column identifiers are case-insensitive -> match against allowed by `.lower()`
+    low_map = {a.lower(): a for a in allowed}
+    if t.lower() in low_map:
+        return low_map[t.lower()]
     m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*([+-])\s*([A-Za-z_][A-Za-z0-9_]*|\d+)\s*$", t)
     if m:
         a = _parse_sql_arith(m.group(1), allowed)
@@ -489,6 +514,66 @@ def _parse_sql_arith(text: str, allowed: set[str]) -> Optional[Any]:
         if a is not None and b is not None:
             return ["add" if m.group(2) == "+" else "sub", a, b]
     return None
+
+
+def _has_reflexive_tautology(expr: Any) -> bool:
+    """Detect reflexive trivial comparisons like `eq(x, x)`, `le(x, x)`, `ge(x, x)` (B-09)."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    op = expr[0]
+    if op in ("eq", "le", "ge") and len(expr) == 3 and expr[1] == expr[2]:
+        return True
+    if op == "and":
+        return all(_has_reflexive_tautology(a) for a in expr[1:])
+    if op == "or":
+        return any(_has_reflexive_tautology(a) for a in expr[1:])
+    return False
+
+
+def _is_domain_tautology(expr: Any, domains: dict[str, dict[str, Any]], constants: dict[str, Any]) -> bool:
+    """Fast falsifiability check over declared domains (up to 1024 states): reject `TypeOK => Prop` tautologies (B-09)."""
+    from itertools import product
+    from .worker import _eval_ir_expr
+
+    const_env = {
+        k: (v[1] if isinstance(v, list) and len(v) == 2 and v[0] == "enum" else v)
+        for k, v in constants.items()
+    }
+    var_names = sorted(_collect_expr_identifiers(expr) & set(domains.keys()))
+    if not var_names:
+        return True
+    dom_lists: list[list[Any]] = []
+    total = 1
+    for v in var_names:
+        d = domains[v]
+        if d["type"] == "bool":
+            vals: list[Any] = [False, True]
+        elif d["type"] == "enum":
+            # Include an out-of-domain sentinel so valid enum-membership invariants
+            # (`status == "open" \/ status == "closed"`) are NOT rejected as tautologies!
+            vals = list(d["values"]) + ["__OUT_OF_DOMAIN__"]
+        elif d["type"] == "int":
+            lo, hi = d["lo"], d["hi"]
+            # Sample OUTSIDE [lo, hi] as well so valid non-negativity/floor invariants (`x >= 0`, `balance >= -2`)
+            # are NOT falsely rejected while true integer tautologies (`eq(x, x)`, `x < 0 \/ x >= 0`) ARE rejected!
+            core = list(range(lo, hi + 1)) if (hi - lo) <= 6 else [lo, (lo + hi) // 2, hi]
+            vals = sorted(set([lo - 10, lo - 1, *core, hi + 1, hi + 10]))
+        else:
+            return False
+        total *= len(vals)
+        if total > 1024:
+            return False
+        dom_lists.append(vals)
+    for combo in product(*dom_lists):
+        env = dict(const_env)
+        for v, val in zip(var_names, combo):
+            env[v] = val
+        try:
+            if not bool(_eval_ir_expr(expr, env)):
+                return False
+        except Exception:
+            return False
+    return True
 
 
 def _collect_expr_identifiers(expr: Any) -> set[str]:
@@ -538,13 +623,40 @@ def synthesize_ir_for_claim(
     for d in dep_rows:
         if d["dependency"].startswith("symbol:"):
             bound_symbol_keys.append(d["dependency"])
-    for s in conditions.get("symbols") or []:
-        sk = s if s.startswith("symbol:") else f"symbol:{s}"
-        if sk not in bound_symbol_keys:
-            bound_symbol_keys.append(sk)
+    # D-06: Only fall back to conditions["symbols"] when scope-local `dep` has NO symbol bindings
+    # (so scope-local file renames in `dep` win over original immutable `claim.conditions_json`!)
+    if not bound_symbol_keys:
+        for s in conditions.get("symbols") or []:
+            sk = s if s.startswith("symbol:") else f"symbol:{s}"
+            if sk not in bound_symbol_keys:
+                bound_symbol_keys.append(sk)
 
-    # Also include any additional writers sharing a SQLite resource with bound symbols!
+    # C17: Traverse transitive outgoing `calls` edges from bound symbols so wrapper functions
+    # (e.g. api.py::reserve -> db.py::add_pending) inherit callee resources & writers!
+    explicit_bound_keys = list(bound_symbol_keys)
+    wrapper_symbol_keys: set[str] = set()
+    queue = list(bound_symbol_keys)
+    visited_syms = set(bound_symbol_keys)
+    while queue:
+        cur = queue.pop(0)
+        crows = store.conn.execute(
+            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? AND role = 'calls'",
+            (scope.id, cur),
+        ).fetchall()
+        if crows:
+            wrapper_symbol_keys.add(cur)
+        for cr in crows:
+            callee = cr["dependency"]
+            if callee.startswith("symbol:") and callee not in visited_syms:
+                visited_syms.add(callee)
+                bound_symbol_keys.append(callee)
+                queue.append(callee)
+
+    # Also include ANY additional writers sharing a SQLite table, class attribute (`field:attr.*`),
+    # or state field (`field:state.*`) resource with bound symbols! (RT04 & C07 & A-08)
     resources: set[str] = set()
+    has_sql_resource = False
+    has_attr_resource = False
     for sk in list(bound_symbol_keys):
         rrows = store.conn.execute(
             "SELECT dependent, dependency FROM dep WHERE scope_id = ? "
@@ -555,7 +667,19 @@ def synthesize_ir_for_claim(
             for ep in (rr["dependent"], rr["dependency"]):
                 if ep.startswith("field:sql.") and ep.count(".") == 1:
                     resources.add(ep)
+                    has_sql_resource = True
+                elif ep.startswith("field:attr."):
+                    resources.add(ep)
+                    has_attr_resource = True
+                    # A-08 / C07: Link `field:attr.<Class>.<attr>` to wildcard `field:attr.*.<attr>` writers!
+                    parts = ep.split(".")
+                    if len(parts) == 3 and parts[1] != "*":
+                        resources.add(f"field:attr.*.{parts[2]}")
+                elif ep.startswith("field:state."):
+                    resources.add(ep)
+
     unresolved_writers: list[str] = []
+    shared_writer_keys: set[str] = set()
     for res in sorted(resources):
         wrows = store.conn.execute(
             "SELECT dependency, role, resolution FROM dep WHERE scope_id = ? AND dependent = ?",
@@ -564,32 +688,92 @@ def synthesize_ir_for_claim(
         for wr in wrows:
             if wr["resolution"] == "unknown" or wr["role"] == "unresolved_writer":
                 unresolved_writers.append(wr["dependency"])
-            elif wr["role"] == "writes" and wr["dependency"] not in bound_symbol_keys:
-                bound_symbol_keys.append(wr["dependency"])
+            elif wr["role"] == "writes":
+                shared_writer_keys.add(wr["dependency"])
+                if wr["dependency"] not in bound_symbol_keys:
+                    bound_symbol_keys.append(wr["dependency"])
+
+    # Wildcard dynamic SQL/attr writers threaten all SQL/attr-backed claims in this scope (RT03 / A-08)!
+    if has_sql_resource:
+        dyn_rows = store.conn.execute(
+            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = 'field:sql.dynamic' "
+            "AND (resolution = 'unknown' OR role = 'unresolved_writer')",
+            (scope.id,),
+        ).fetchall()
+        for dr in dyn_rows:
+            if dr["dependency"] not in unresolved_writers:
+                unresolved_writers.append(dr["dependency"])
+    if has_attr_resource:
+        adyn_rows = store.conn.execute(
+            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = 'field:attr.dynamic' "
+            "AND (resolution = 'unknown' OR role = 'unresolved_writer')",
+            (scope.id,),
+        ).fetchall()
+        for dr in adyn_rows:
+            if dr["dependency"] not in unresolved_writers:
+                unresolved_writers.append(dr["dependency"])
 
     if not bound_symbol_keys:
         raise IRValidationError("no_bound_symbols", f"Claim {claim_id}@{version} has no bound source symbols.")
 
-    # Load extracted facts for all bound symbols
+    # Load extracted facts for all bound symbols and shared writers — NEVER silently drop an unmodelable or missing symbol!
     transitions: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     sql_actions: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    unmodelable_writers: list[str] = []
+    missing_symbols: list[str] = []
     atomicity_issues: list[str] = []
     for sk in bound_symbol_keys:
         node = store.get_node(scope.id, sk)
         if node is None:
+            # A-01 / C11: NEVER silently skip a missing/deleted/renamed bound symbol!
+            missing_symbols.append(sk)
             continue
         facts = node["facts"]
         if facts.get("atomicity") == "unknown_atomicity":
             atomicity_issues.append(sk)
-        if facts.get("guarded_transition"):
-            transitions.append((sk, facts, facts["guarded_transition"]))
-        elif facts.get("sql_effects"):
-            for eff in facts["sql_effects"]:
-                if eff["kind"] == "write" and eff["op"] == "UPDATE" and eff.get("assignments"):
-                    sql_actions.append((sk, facts, eff))
+        if facts.get("unresolved_writers"):
+            unresolved_writers.append(sk)
 
-    if atomicity_issues and not transitions:
+        has_gt = bool(facts.get("guarded_transition"))
+        sql_writes = [e for e in (facts.get("sql_effects") or []) if e.get("kind") == "write"]
+        if has_gt and sql_writes:
+            raise IRValidationError(
+                "mixed_python_and_sql_unsupported",
+                f"Symbol {sk} mixes Python state transitions and SQL writes; supply an explicit IR.",
+            )
+        if has_gt:
+            transitions.append((sk, facts, facts["guarded_transition"]))
+        elif sql_writes:
+            for eff in sql_writes:
+                if eff["op"] == "UPDATE" and eff.get("assignments"):
+                    sql_actions.append((sk, facts, eff))
+                else:
+                    # INSERT, INSERT OR REPLACE, DELETE cannot be silently dropped! (RT01)
+                    unmodelable_writers.append(f"{sk}:{eff['op']}:{eff.get('table')}")
+        elif sk in wrapper_symbol_keys and not facts.get("state_writes") and not facts.get("sql_effects"):
+            # Pure delegating wrapper whose callees are already in bound_symbol_keys
+            continue
+        else:
+            # A-01: ANY bound symbol or shared writer with no extractable model -> sound refusal!
+            unmodelable_writers.append(f"{sk}:unmodelable_writer")
+
+    if missing_symbols:
+        raise IRValidationError(
+            "missing_bound_symbol",
+            f"Bound symbol(s) missing from current index: {sorted(set(missing_symbols))}",
+        )
+    if atomicity_issues:
         raise IRValidationError("unknown_atomicity", f"Bound symbols have unsupported async interleaving: {atomicity_issues}")
+    if unmodelable_writers:
+        raise IRValidationError(
+            "unmodelable_shared_writer",
+            f"Bound/shared writer(s) cannot be soundly represented in deterministic IR: {sorted(set(unmodelable_writers))}",
+        )
+    if transitions and sql_actions:
+        raise IRValidationError(
+            "mixed_python_and_sql_unsupported",
+            "Claim mixes pure Python transitions and SQLite writers; supply an explicit IR.",
+        )
 
     used_names: set[str] = set()
     used_modules: set[str] = set()
@@ -613,15 +797,41 @@ def synthesize_ir_for_claim(
         enum_vals: dict[str, set[str]] = {}
         bool_vars: set[str] = set()
         for _, _, gt in transitions:
-            _collect_var_kinds(gt["guard"], set(state_vars), enum_vals, bool_vars)
-            for v, uexpr in gt["updates"].items():
-                if isinstance(uexpr, list) and len(uexpr) == 2 and uexpr[0] == "enum":
-                    enum_vals.setdefault(v, set()).add(uexpr[1])
-                elif isinstance(uexpr, bool):
-                    bool_vars.add(v)
+            for br in gt.get("branches") or [gt]:
+                _collect_var_kinds(br["guard"], set(state_vars), enum_vals, bool_vars)
+                for v, uexpr in br["updates"].items():
+                    if isinstance(uexpr, list) and len(uexpr) == 2 and uexpr[0] == "enum":
+                        enum_vals.setdefault(v, set()).add(uexpr[1])
+                    elif isinstance(uexpr, bool):
+                        bool_vars.add(v)
         _collect_var_kinds(predicate, set(state_vars), enum_vals, bool_vars)
 
         max_steps = 2
+        extra = (conditions.get("extra") or {}) if isinstance(conditions.get("extra"), dict) else {}
+        extra_consts = extra.get("constants") if isinstance(extra.get("constants"), dict) else {}
+        pred_idents = _collect_expr_identifiers(predicate)
+
+        # A-02 & A-B3: Refuse silently freezing ANY unconstrained constant (parameter OR `self.<attr>`)
+        # or non-1 default to CONSTANT = 1!
+        for sk, _, gt in transitions:
+            all_c = set(gt.get("const_vars") or []) | set(gt.get("param_const_vars") or [])
+            defaults_map = gt.get("defaults") or {}
+            for c in all_c:
+                if c in extra_consts:
+                    continue
+                if c in defaults_map:
+                    dval = defaults_map[c]
+                    if dval == "__NONCONST__" or dval != 1:
+                        raise IRValidationError(
+                            "unmodeled_default_parameter",
+                            f"Parameter '{c}' in {sk} has default {dval!r} which cannot be silently frozen to 1.",
+                        )
+                if c not in pred_idents:
+                    raise IRValidationError(
+                        "unconstrained_action_parameter",
+                        f"Constant/parameter '{c}' in {sk} is not a claim invariant constant; cannot freeze to 1.",
+                    )
+
         constants: dict[str, Any] = {}
         for c in const_vars:
             constants[c] = 1
@@ -645,9 +855,8 @@ def synthesize_ir_for_claim(
                 init[v] = 0
 
         # Allow claim conditions to override initial state or bounds if explicitly declared
-        extra = (conditions.get("extra") or {}) if isinstance(conditions.get("extra"), dict) else {}
-        if isinstance(extra.get("constants"), dict):
-            constants.update(extra["constants"])
+        if extra_consts:
+            constants.update(extra_consts)
         if isinstance(extra.get("init"), dict):
             for k, val in extra["init"].items():
                 if k in init:
@@ -662,16 +871,20 @@ def synthesize_ir_for_claim(
         actions: list[dict[str, Any]] = []
         for sk, facts, gt in transitions:
             binding = sk.removeprefix("symbol:")
-            aname = _safe_op_name(facts["qualname"].split(".")[-1], used_names)
-            updates = dict(gt["updates"])
-            frame = [v for v in state_vars if v not in updates]
-            actions.append({
-                "name": aname,
-                "binding": binding,
-                "guard": gt["guard"],
-                "updates": updates,
-                "frame": frame,
-            })
+            branches = gt.get("branches") or [{"guard": gt["guard"], "updates": gt["updates"], "frame": gt["frame"]}]
+            base_short = facts["qualname"].split(".")[-1]
+            for b_idx, br in enumerate(branches):
+                raw_name = base_short if b_idx == 0 else f"{base_short}Alt{b_idx + 1}"
+                aname = _safe_op_name(raw_name, used_names)
+                updates = dict(br["updates"])
+                frame = [v for v in state_vars if v not in updates]
+                actions.append({
+                    "name": aname,
+                    "binding": binding,
+                    "guard": br["guard"],
+                    "updates": updates,
+                    "frame": frame,
+                })
 
         exclusions = ["Concurrent writers", "Other stores"]
         if unresolved_writers:
@@ -703,14 +916,16 @@ def synthesize_ir_for_claim(
         validate_ir(ir, repo_root=repo_root)
         return ir
 
-    # Path B: Synthesize from literal SQLite UPDATE actions
+    # Path B: Synthesize from literal SQLite UPDATE actions (A-06: case-insensitive SQL column matching!)
     if sql_actions:
         pred_ids = _collect_expr_identifiers(predicate)
+        pred_by_lower = {i.lower(): i for i in pred_ids}
         mutated_cols: list[str] = []
         for _, _, eff in sql_actions:
             for col in eff.get("columns") or []:
-                if col not in mutated_cols:
-                    mutated_cols.append(col)
+                canon_col = pred_by_lower.get(col.lower(), col.lower())
+                if canon_col not in mutated_cols:
+                    mutated_cols.append(canon_col)
         state_vars = list(dict.fromkeys(mutated_cols + [i for i in sorted(pred_ids) if i in mutated_cols]))
         if not state_vars:
             raise IRValidationError("no_state_variables", "Could not derive state variables from SQLite effects.")
@@ -723,15 +938,28 @@ def synthesize_ir_for_claim(
         for sk, facts, eff in sql_actions:
             binding = sk.removeprefix("symbol:")
             aname = _safe_op_name(facts["qualname"].split(".")[-1], used_names)
-            guard = _parse_sql_where_guard(eff.get("where"), set(state_vars), set(const_vars))
+            guard, where_ok = _parse_sql_where_guard(eff.get("where"), set(state_vars), set(const_vars))
+            if not where_ok:
+                raise IRValidationError(
+                    "unparsable_sql_where_guard",
+                    f"SQL WHERE guard in {binding} cannot be soundly translated: {eff.get('where')!r}",
+                )
             updates: dict[str, Any] = {}
             for col, rhs_txt in (eff.get("assignments") or {}).items():
-                if col in state_vars:
+                canon_col = pred_by_lower.get(col.lower(), col.lower())
+                if canon_col in state_vars:
                     parsed_rhs = _parse_sql_arith(rhs_txt, set(state_vars) | set(const_vars))
-                    if parsed_rhs is not None:
-                        updates[col] = parsed_rhs
+                    if parsed_rhs is None:
+                        raise IRValidationError(
+                            "unparsable_sql_assignment",
+                            f"SQL SET expression in {binding} for {canon_col} cannot be soundly translated: {rhs_txt!r}",
+                        )
+                    updates[canon_col] = parsed_rhs
             if not updates:
-                continue
+                raise IRValidationError(
+                    "unmodelable_sql_writer",
+                    f"SQL UPDATE in {binding} has no extractable state updates.",
+                )
             frame = [v for v in state_vars if v not in updates]
             actions.append({
                 "name": aname,
@@ -828,13 +1056,16 @@ def apply_model_proposal(
     payload: dict[str, Any],
     *,
     repo_root: Optional[Path] = None,
+    direct_user: bool = False,
 ) -> dict[str, Any]:
-    """Handle `record --stdin` with `op='propose_model'` (Section 4.3).
+    """Handle `record --stdin` with `op='propose_model'` (Section 4.3, B-05, B-11, C05).
 
     Enforces:
     - Required `claim_id`, `claim_version`, `snapshot`, `prior_model_digest` (or null), and `ir` (or `patch`).
     - Rejects stale snapshot or stale `prior_model_digest`.
-    - Never allows a model proposal to mutate a claim's requirement predicate!
+    - Requires a typed claim predicate (B-11) and forbids mutating or dropping it.
+    - Forbids unauthenticated bounds weakening (reducing search depth or inflating constants) (B-05).
+    - Records shared-resource writer digests so newly added external writers invalidate proposals (C05).
     """
     claim_id = payload.get("claim_id")
     claim_version = payload.get("claim_version")
@@ -865,6 +1096,12 @@ def apply_model_proposal(
         (claim_id, claim_version),
     ).fetchone()
     claim_pred = json.loads(crow["predicate_json"]) if (crow and crow["predicate_json"]) else None
+    # B-11: Prose-only claims without an approved typed predicate cannot earn model verification via unauthenticated propose_model!
+    if claim_pred is None and not direct_user:
+        raise claims.ClaimError(
+            "missing_claim_predicate",
+            f"Claim {claim_id}@{claim_version} has no typed predicate; record a typed claim version first.",
+        )
 
     trow = store.conn.execute(
         "SELECT generation, model_digest FROM target "
@@ -878,13 +1115,17 @@ def apply_model_proposal(
             f"prior_model_digest {prior_digest!r} does not match current model_digest {cur_digest!r}.",
         )
 
+    base_ir: Optional[dict[str, Any]] = None
+    if cur_digest is not None:
+        mrow = store.conn.execute("SELECT ir_json FROM model WHERE digest = ?", (cur_digest,)).fetchone()
+        if mrow is not None:
+            base_ir = json.loads(mrow["ir_json"])
+
     ir = payload.get("ir")
     patch = payload.get("patch")
     if ir is None and isinstance(patch, dict):
-        if cur_digest is None:
+        if base_ir is None:
             raise claims.ClaimError("missing_base_model", "Cannot apply patch without an existing base model.")
-        mrow = store.conn.execute("SELECT ir_json FROM model WHERE digest = ?", (cur_digest,)).fetchone()
-        base_ir = json.loads(mrow["ir_json"])
         # Restrict patches to named actions, state domains, bindings, and assumptions (NEVER properties!)
         allowed_patch_keys = {"actions", "variables", "constants", "init", "assumptions", "exclusions", "search"}
         forbidden = set(patch.keys()) - allowed_patch_keys
@@ -897,6 +1138,43 @@ def apply_model_proposal(
 
     if not isinstance(ir, dict):
         raise claims.ClaimError("missing_ir", "propose_model requires 'ir' or 'patch'.")
+
+    # B-05: Forbid unauthenticated bounds/constants/init sabotage (even when prior_model_digest is None!)
+    if not direct_user:
+        ref_ir = base_ir
+        if ref_ir is None:
+            try:
+                ref_ir = synthesize_ir_for_claim(store, scope, claim_id, claim_version, repo_root=repo_root)
+            except IRValidationError:
+                ref_ir = None
+        new_steps = int((ir.get("search") or {}).get("max_successful_actions", 2))
+        if ref_ir is not None:
+            ref_steps = int((ref_ir.get("search") or {}).get("max_successful_actions", 2))
+            if new_steps < ref_steps:
+                raise claims.ClaimError(
+                    "bounds_weakening_forbidden",
+                    f"Model proposal cannot reduce search.max_successful_actions ({ref_steps} -> {new_steps}) without direct user approval.",
+                )
+            if ir.get("init") != ref_ir.get("init"):
+                raise claims.ClaimError(
+                    "bounds_weakening_forbidden",
+                    "Model proposal cannot alter initial state `init` without direct user approval.",
+                )
+            ref_consts = ref_ir.get("constants") or {}
+            new_consts = ir.get("constants") or {}
+            for ck, bv in ref_consts.items():
+                if isinstance(bv, int) and not isinstance(bv, bool) and ck in new_consts:
+                    nv = new_consts[ck]
+                    if isinstance(nv, int) and not isinstance(nv, bool) and nv != bv:
+                        raise claims.ClaimError(
+                            "bounds_weakening_forbidden",
+                            f"Model proposal cannot alter constant '{ck}' ({bv} -> {nv}) without direct user approval.",
+                        )
+        elif new_steps < 2:
+            raise claims.ClaimError(
+                "bounds_weakening_forbidden",
+                f"Unauthenticated model proposal requires search.max_successful_actions >= 2 (got {new_steps}).",
+            )
 
     # Ensure model proposal preserves the claim's stated predicate unmodified (cannot drop or mutate!)
     if claim_pred is not None:
@@ -931,8 +1209,29 @@ def apply_model_proposal(
             "model_digest=excluded.model_digest, published=NULL",
             (scope.id, claim_id, claim_version, new_gen, input_key, digest),
         )
-        # Mark that this target carries an explicit host proposal (do not silently clobber with synthesis)
-        store.set_meta(f"proposed_model:{scope.id}:{claim_id}@{claim_version}", digest)
+        # Mark that this target carries an explicit host proposal along with bound file digests
+        # AND shared-resource writer digests so new external writers ALWAYS invalidate it (C05)!
+        bound_digests: dict[str, str] = {}
+        bound_sym_keys: set[str] = set()
+        if repo_root is not None:
+            for act in ir["actions"]:
+                b = act["binding"]
+                bound_sym_keys.add(f"symbol:{b}")
+                fp = b.split("::", 1)[0]
+                norm = gitmeta.normalize_rel_path(fp, repo_root)
+                if norm:
+                    p = repo_root / norm
+                    bound_digests[norm] = gitmeta.file_sha256(p) if p.is_file() else "MISSING"
+        shared_writers_sig = _shared_writers_signature(store, scope.id, bound_sym_keys)
+        store.set_meta(
+            f"proposed_model:{scope.id}:{claim_id}@{claim_version}",
+            canonical_json({
+                "model_digest": digest,
+                "file_digests": bound_digests,
+                "shared_writers_signature": shared_writers_sig,
+                "direct_user": bool(direct_user),
+            }),
+        )
         # Register action bindings in dep graph
         rule_key = f"rule:{claim_id}@{claim_version}"
         for act in ir["actions"]:
@@ -960,6 +1259,55 @@ def apply_model_proposal(
         "warnings": [],
         "idempotent_replay": False,
     }
+
+
+def _shared_writers_signature(store: V2Store, scope_id: str, sym_keys: set[str]) -> str:
+    """Compute a digest over ALL writers touching shared resources of `sym_keys` and their transitive callees (C05, C-R6)."""
+    if not sym_keys:
+        return ""
+    expanded = set(sym_keys)
+    q = list(sym_keys)
+    while q:
+        cur = q.pop(0)
+        for cr in store.conn.execute(
+            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? AND role = 'calls'",
+            (scope_id, cur),
+        ).fetchall():
+            callee = cr["dependency"]
+            if callee.startswith("symbol:") and callee not in expanded:
+                expanded.add(callee)
+                q.append(callee)
+    ph = ",".join("?" * len(expanded))
+    rrows = store.conn.execute(
+        f"SELECT dependent, dependency FROM dep WHERE scope_id = ? "
+        f"AND (dependent IN ({ph}) OR dependency IN ({ph}))",
+        (scope_id, *expanded, *expanded),
+    ).fetchall()
+    resources = {
+        ep for r in rrows for ep in (r["dependent"], r["dependency"])
+        if ep.startswith(("field:", "resource:"))
+    }
+    if any(r.startswith("field:sql.") for r in resources):
+        resources.add("field:sql.dynamic")
+    for r in list(resources):
+        if r.startswith("field:attr."):
+            resources.add("field:attr.dynamic")
+            parts = r.split(".")
+            if len(parts) == 3 and parts[1] != "*":
+                resources.add(f"field:attr.*.{parts[2]}")
+    if not resources:
+        return "no_shared_resources"
+    rph = ",".join("?" * len(resources))
+    wrows = store.conn.execute(
+        f"SELECT d.dependent, d.dependency, d.role, d.resolution, COALESCE(n.digest, '') AS dig "
+        f"FROM dep d LEFT JOIN node n ON n.scope_id = d.scope_id AND n.key = d.dependency "
+        f"WHERE d.scope_id = ? AND d.dependent IN ({rph}) "
+        f"AND d.role IN ('writes', 'unresolved_writer') "
+        f"ORDER BY d.dependent, d.dependency, d.role",
+        (scope_id, *resources),
+    ).fetchall()
+    sig_items = [(r["dependent"], r["dependency"], r["role"], r["resolution"], r["dig"]) for r in wrows]
+    return hashlib.sha256(canonical_json(sig_items).encode("utf-8")).hexdigest()[:32]
 
 
 def build_modeling_brief(
@@ -1030,17 +1378,58 @@ def compare_model_and_property_change(
         "new_model_old_prop": _run_pair(new_v, old_prop),
         "new_model_new_prop": _run_pair(new_v, new_prop),
     }
+    v_oo = matrix["old_model_old_prop"]["verdict"]
+    v_on = matrix["old_model_new_prop"]["verdict"]
+    v_no = matrix["new_model_old_prop"]["verdict"]
+    v_nn = matrix["new_model_new_prop"]["verdict"]
+
+    # Exact 4-cell classification (Req 9 & A-12):
+    # - `only_new_pair_passes`: ONLY (new_model, new_prop) passes; ALL 3 other cells fail!
+    # - `both_original_pairs_pass`: BOTH (old_model, old_prop) AND (new_model, new_prop) pass
+    #   while cross-pairings fail -> genuine paired behavior+intent shift!
+    # - `property_weakened`: new_model breaks old_prop while new_prop lets BOTH old & new pass!
     only_new_passes = (
-        matrix["new_model_new_prop"]["verdict"] == "complete"
-        and matrix["old_model_new_prop"]["verdict"] == "counterexample"
-        and matrix["new_model_old_prop"]["verdict"] == "counterexample"
+        v_nn == "complete"
+        and v_oo == "counterexample"
+        and v_on == "counterexample"
+        and v_no == "counterexample"
     )
+    both_original_pass = (
+        v_oo == "complete"
+        and v_nn == "complete"
+        and v_on == "counterexample"
+        and v_no == "counterexample"
+    )
+    property_weakened = (
+        v_nn == "complete"
+        and v_on == "complete"
+        and v_no == "counterexample"
+        and v_oo in ("complete", "counterexample")
+    )
+    if both_original_pass:
+        classification = "paired_shift_both_aligned"
+    elif only_new_passes:
+        classification = "only_new_pair_passes"
+    elif property_weakened:
+        classification = "property_weakening_suspect"
+    elif v_nn == "complete" and v_on == "counterexample" and v_oo in ("complete", "counterexample"):
+        classification = "behavior_fixed_for_new_property"
+    elif v_nn == "counterexample":
+        classification = "new_pair_fails"
+    else:
+        classification = "aligned_or_inconclusive"
+
     return {
         "comparable": True,
+        "classification": classification,
         "only_new_pair_passes": only_new_passes,
+        "both_original_pairs_pass": both_original_pass,
+        "property_weakening_suspect": property_weakened,
         "matrix": matrix,
         "distinguishing_witness": (
-            matrix["new_model_old_prop"]["witness"] or matrix["old_model_new_prop"]["witness"]
+            matrix["new_model_old_prop"]["witness"]
+            or matrix["old_model_new_prop"]["witness"]
+            or matrix["old_model_old_prop"]["witness"]
         ),
-        "requires_independent_intent_evidence": only_new_passes,
+        "requires_independent_intent_evidence": bool(both_original_pass or only_new_passes or property_weakened),
     }

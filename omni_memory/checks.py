@@ -31,7 +31,7 @@ from typing import Any, Optional
 from . import config, tla
 
 _SANY_ERRORS_RE = re.compile(r"^\*\*\* Errors:\s*[1-9]|^Semantic errors:", re.MULTILINE)
-_TLC_INV_VIOLATED_RE = re.compile(r"^Error:\s+Invariant\s+(\S+)\s+is\s+violated\.", re.MULTILINE)
+_TLC_INV_VIOLATED_RE = re.compile(r"^Error:\s+Invariant\s+(\S+)\s+is\s+violated\b", re.MULTILINE)
 _TLC_COMPLETE_RE = re.compile(r"Model checking completed\.\s+No error has been found\.", re.MULTILINE)
 _TLC_STATS_RE = re.compile(
     r"(\d+)\s+states generated,\s+(\d+)\s+distinct states found,\s+(\d+)\s+states left on queue\."
@@ -422,6 +422,7 @@ def run_compiled_check(
             "witness": parsed["witness"],
             "detail": {
                 "sany_ok": True,
+                "coverage_mode": "full",
                 "trigger_reachable": trigger_reachable,
                 "states_generated": parsed["states_generated"],
                 "distinct_states": parsed["distinct_states"],
@@ -432,5 +433,155 @@ def run_compiled_check(
                 "canaries": canary_results,
                 "model_digest": compiled.model_digest,
                 "properties": compiled.property_names,
+            },
+        }
+
+
+def run_focused_check(
+    base_compiled: tla.CompiledTLA,
+    wrapper: dict[str, Any],
+    settings: config.Settings,
+    *,
+    timeout_s: Optional[int] = None,
+) -> dict[str, Any]:
+    """Execute a thin EXTENDS focused wrapper through real SANY + TLC (Req 10).
+
+    Clearly marks `coverage_mode="focused"`, `selected_actions`, and `omitted_actions`
+    so focused checks are never mistaken for full-system proofs.
+    """
+    status = toolchain_status(settings)
+    if not status["available"]:
+        return {
+            "verdict": "unknown",
+            "status": "unavailable",
+            "missing_tools": status["missing_tools"],
+            "toolchain": status,
+            "cpu_ms": 0,
+            "witness": None,
+            "detail": {
+                "reason": "local_toolchain_unavailable",
+                "coverage_mode": "focused",
+                "missing_tools": status["missing_tools"],
+            },
+        }
+
+    java = status["java_path"]
+    jar = status["tla_jar_path"]
+    budget_s = timeout_s if timeout_s is not None else settings.worker_job_seconds
+    total_ms = 0
+    wrap_mod = wrapper["wrapper_module"]
+
+    with tempfile.TemporaryDirectory(prefix="omni-tlc-focused-") as tmp_str:
+        work = Path(tmp_str)
+        jtmp = work / "jtmp"
+        jtmp.mkdir()
+        (work / f"{base_compiled.module_name}.tla").write_text(base_compiled.tla_source, encoding="utf-8")
+        wrap_tla = work / f"{wrap_mod}.tla"
+        wrap_cfg = work / f"{wrap_mod}.cfg"
+        wrap_reach_cfg = work / f"{wrap_mod}_Reach.cfg"
+        wrap_tla.write_text(wrapper["wrapper_tla"], encoding="utf-8")
+        wrap_cfg.write_text(wrapper["wrapper_cfg"], encoding="utf-8")
+        # Build reachability config on FocusedSpec
+        reach_lines = [
+            ln for ln in wrapper["wrapper_cfg"].splitlines() if not ln.startswith("INVARIANTS ")
+        ]
+        reach_lines.append("INVARIANTS TypeOK NoStepReached")
+        wrap_reach_cfg.write_text("\n".join(reach_lines) + "\n", encoding="utf-8")
+
+        env = _restricted_env(jtmp)
+        jvm_opts = [f"-Xmx{settings.max_heap_mb}m", "-XX:+UseParallelGC", f"-Djava.io.tmpdir={jtmp}"]
+
+        # SANY checks the focused wrapper (which EXTENDS the canonical base module)
+        sany_argv = [java, *jvm_opts, "-cp", jar, "tla2sany.SANY", wrap_tla.name]
+        s_rc, s_out, s_to, s_ms = _run_process_tree(sany_argv, cwd=work, env=env, timeout_s=max(5, budget_s))
+        total_ms += s_ms
+        sany_ok = (
+            not s_to
+            and s_rc == 0
+            and "****** SANY" in s_out
+            and _SANY_ERRORS_RE.search(s_out) is None
+        )
+        if not sany_ok:
+            return {
+                "verdict": "error",
+                "status": "sany_failed",
+                "toolchain": status,
+                "cpu_ms": total_ms,
+                "witness": None,
+                "detail": {
+                    "sany_ok": False,
+                    "coverage_mode": "focused",
+                    "sany_rc": s_rc,
+                    "sany_tail": "\n".join(s_out.splitlines()[-20:]),
+                },
+            }
+
+        rem_s = max(2, budget_s - int(total_ms / 1000))
+        tlc_argv = [
+            java, *jvm_opts, "-cp", jar,
+            "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
+            "-config", wrap_cfg.name, wrap_tla.name,
+        ]
+        t_rc, t_out, t_to, t_ms = _run_process_tree(tlc_argv, cwd=work, env=env, timeout_s=rem_s)
+        total_ms += t_ms
+        parsed = parse_tlc_output(t_out, t_rc, t_to, source_map=base_compiled.source_map)
+
+        trigger_reachable: Optional[bool] = None
+        if parsed["verdict"] == "complete":
+            rem_r = max(2, budget_s - int(total_ms / 1000))
+            r_argv = [
+                java, *jvm_opts, "-cp", jar,
+                "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
+                "-config", wrap_reach_cfg.name, wrap_tla.name,
+            ]
+            r_rc, r_out, r_to, r_ms = _run_process_tree(r_argv, cwd=work, env=env, timeout_s=rem_r)
+            total_ms += r_ms
+            r_parsed = parse_tlc_output(r_out, r_rc, r_to, source_map=base_compiled.source_map)
+            trigger_reachable = (
+                r_parsed["verdict"] == "counterexample"
+                and r_parsed.get("violated_property") == "NoStepReached"
+            )
+            if not trigger_reachable:
+                parsed["verdict"] = "partial"
+                parsed["termination"] = "vacuous_no_step_reachable"
+        elif parsed["verdict"] == "counterexample":
+            trigger_reachable = True
+
+        omitted_prop_writers = list(wrapper.get("omitted_property_writers") or [])
+        omitted_typeok_writers = list(wrapper.get("omitted_typeok_writers") or [])
+        dep_complete = bool(wrapper.get("dependency_complete", not (omitted_prop_writers or omitted_typeok_writers)))
+        # RT05 & A-11: A focused check that omits actions writing property OR TypeOK variables
+        # CANNOT claim `complete`! Downgrade passing slice to `partial` (counterexamples stay counterexample!).
+        if parsed["verdict"] == "complete" and not dep_complete:
+            parsed["verdict"] = "partial"
+            parsed["termination"] = (
+                "focused_omitted_property_writers"
+                if omitted_prop_writers
+                else "focused_omitted_typeok_writers"
+            )
+
+        return {
+            "verdict": parsed["verdict"],
+            "status": parsed["termination"],
+            "toolchain": status,
+            "cpu_ms": total_ms,
+            "witness": parsed["witness"],
+            "detail": {
+                "sany_ok": True,
+                "coverage_mode": "focused",
+                "selected_actions": wrapper["selected_actions"],
+                "omitted_actions": wrapper["omitted_actions"],
+                "omitted_property_writers": omitted_prop_writers,
+                "omitted_typeok_writers": omitted_typeok_writers,
+                "dependency_complete": dep_complete,
+                "trigger_reachable": trigger_reachable,
+                "states_generated": parsed["states_generated"],
+                "distinct_states": parsed["distinct_states"],
+                "queue_remaining": parsed["queue_remaining"],
+                "depth": parsed["depth"],
+                "violated_property": parsed["violated_property"],
+                "termination": parsed["termination"],
+                "model_digest": base_compiled.model_digest,
+                "properties": base_compiled.property_names,
             },
         }

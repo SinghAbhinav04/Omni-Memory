@@ -123,7 +123,7 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
     mod = nir["module"]
     constants: dict[str, Any] = nir.get("constants") or {}
     var_names = list(nir["variables"].keys())
-    all_vars = [*var_names, "steps"]
+    all_vars = [*var_names, "steps", "state_changed"]
 
     uses_neg = (
         any((d["type"] == "int" and d["lo"] < 0) for d in domains.values())
@@ -163,6 +163,7 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
     # Init
     init_conj = [f"{v} = {_emit_init_val(nir['init'][v], domains[v])}" for v in var_names]
     init_conj.append("steps = 0")
+    init_conj.append("state_changed = FALSE")
     lines.append("Init ==")
     for c in init_conj:
         lines.append(f"    /\\ {c}")
@@ -192,12 +193,14 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
                 lines.append("    /\\ UNCHANGED <<" + ", ".join(act["frame"]) + ">>")
         lines.append("")
 
-    # Next with step bound (never suppresses out-of-range successors; TypeOK checks domain!)
+    # Next with step bound & non-stuttering state_changed tracking (A-15)
     act_disj = " \\/ ".join(action_names)
+    diff_disj = " \\/ ".join(f"{v}' # {v}" for v in var_names)
     lines.append("Next ==")
     lines.append(f"    \\/ /\\ steps < {max_steps}")
     lines.append(f"       /\\ ({act_disj})")
     lines.append("       /\\ steps' = steps + 1")
+    lines.append(f"       /\\ state_changed' = (state_changed \\/ ({diff_disj}))")
     lines.append("    \\/ UNCHANGED vars")
     lines.append("")
 
@@ -206,6 +209,7 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
     for v in var_names:
         lines.append(f"    /\\ {v} \\in {_emit_domain(domains[v])}")
     lines.append(f"    /\\ steps \\in 0..{max_steps}")
+    lines.append("    /\\ state_changed \\in BOOLEAN")
     lines.append("")
 
     # Properties (kept strictly separate from action definitions!)
@@ -217,9 +221,9 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
         lines.append(f"{pname} == {_emit_expr(prop['expr'])}")
     lines.append("")
 
-    # Positive-control non-vacuity predicate: if TLC does NOT violate NoStepReached,
-    # zero actions were enabled from Init -> vacuous model!
-    lines.append("StepTaken == steps > 0")
+    # Positive-control non-vacuity predicate (A-15): requires at least one REAL domain state change,
+    # so pure stuttering no-op actions (`x' = x`) can NEVER fool non-vacuity!
+    lines.append("StepTaken == state_changed")
     lines.append("NoStepReached == ~StepTaken")
     lines.append("")
 
@@ -274,9 +278,32 @@ def compile_focused_wrapper(
     if not chosen:
         raise model.IRValidationError("empty_focused_slice", "Focused view must select at least one valid action.")
     omitted = sorted(valid_names - set(chosen))
+    # Dependency-completeness analysis (RT05 & A-11): detect omitted actions that mutate
+    # any state variable read by checked properties, selected actions, OR TypeOK!
+    state_var_set = set(nir["variables"].keys())
+    relevant_vars: set[str] = set()
+    for p in nir["properties"]:
+        relevant_vars |= (model._collect_expr_identifiers(p["expr"]) & state_var_set)
+    for act in nir["actions"]:
+        if act["name"] in chosen:
+            relevant_vars |= (model._collect_expr_identifiers(act["guard"]) & state_var_set)
+            for uexpr in act["updates"].values():
+                relevant_vars |= (model._collect_expr_identifiers(uexpr) & state_var_set)
+    omitted_property_writers = sorted(
+        act["name"]
+        for act in nir["actions"]
+        if act["name"] in omitted and (set(act["updates"].keys()) & relevant_vars)
+    )
+    omitted_typeok_writers = sorted(
+        act["name"]
+        for act in nir["actions"]
+        if act["name"] in omitted and bool(set(act["updates"].keys()) & state_var_set)
+    )
+    dependency_complete = (len(omitted_property_writers) == 0 and len(omitted_typeok_writers) == 0)
     max_steps = checked["max_steps"]
     wrap_mod = f"{base.module_name}_Focused"
     header = f"---------------------------- MODULE {wrap_mod} ----------------------------"
+    diff_disj = " \\/ ".join(f"{v}' # {v}" for v in nir["variables"].keys())
     lines = [
         header,
         f"EXTENDS {base.module_name}",
@@ -289,6 +316,7 @@ def compile_focused_wrapper(
         f"    \\/ /\\ steps < {max_steps}",
         "       /\\ (" + " \\/ ".join(chosen) + ")",
         "       /\\ steps' = steps + 1",
+        f"       /\\ state_changed' = (state_changed \\/ ({diff_disj}))",
         "    \\/ UNCHANGED vars",
         "FocusedSpec == Init /\\ [][FocusedNext]_vars",
         "=" * len(header),
@@ -306,5 +334,8 @@ def compile_focused_wrapper(
         "wrapper_cfg": "\n".join(cfg_lines) + "\n",
         "selected_actions": chosen,
         "omitted_actions": omitted,
+        "omitted_property_writers": omitted_property_writers,
+        "omitted_typeok_writers": omitted_typeok_writers,
+        "dependency_complete": dependency_complete,
         "coverage_mode": "focused",
     }

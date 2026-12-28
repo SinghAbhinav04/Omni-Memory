@@ -191,10 +191,10 @@ def process_host_event(
     session_id = event["session_id"]
 
     if kind == "session_start":
-        delta = gitmeta.working_tree_delta(repo_root)
-        if delta.all_touched:
-            _invalidate_paths(store, scope, repo_root, sorted(delta.all_touched))
-            scope = store.get_scope(scope.id) or scope
+        # C16: Reconcile committed HEAD advances AND working-tree edits/renames on session start!
+        from . import worker as worker_mod
+        worker_mod.reconcile_scope_freshness(store, scope, repo_root)
+        scope = store.get_scope(scope.id) or scope
         return {
             "event": "session_start",
             "host": event["host"],
@@ -215,13 +215,21 @@ def process_host_event(
         prompt_text = event.get("prompt", "")
         turn_ref = event["turn_ref"]
         clean_prompt, had_secret = claims.redact_secrets(prompt_text)
-        digest = store.register_turn(scope.id, turn_ref, "user", clean_prompt)
+        try:
+            digest = store.register_turn(scope.id, turn_ref, "user", clean_prompt)
+            rejected_conflict = False
+        except ValueError:
+            # B-03: Immutable turn_ref cannot be overwritten with different text!
+            existing_t = store.get_turn(scope.id, turn_ref)
+            digest = existing_t["text_digest"] if existing_t else ""
+            rejected_conflict = True
         return {
             "event": "user_prompt",
             "host": event["host"],
             "turn_ref": turn_ref,
             "turn_digest": digest,
             "secret_redacted": had_secret,
+            "rejected_immutable_conflict": rejected_conflict,
             "checker_launched": False,
         }
 
@@ -240,16 +248,19 @@ def process_host_event(
             }
         delivered_blocks: list[dict[str, Any]] = []
         skipped_dedup: list[str] = []
+        # Req 5 & RT12: Reconcile committed & external working-tree writers before delivering pre-edit context!
+        # Never silently swallow reconciliation errors — surface them explicitly as a coverage gap.
+        reconcile_gap: Optional[str] = None
+        try:
+            from . import worker as worker_mod
+            worker_mod.reconcile_scope_freshness(store, scope, repo_root)
+            scope = store.get_scope(scope.id) or scope
+        except Exception as exc:
+            reconcile_gap = f"freshness_reconciliation_failed:{type(exc).__name__}"
         for rel in norm_paths:
             if (repo_root / rel).is_file():
-                fnode = store.get_node(scope.id, f"file:{rel}")
-                live_sha = gitmeta.file_sha256(repo_root / rel)
-                if fnode is None:
+                if store.get_node(scope.id, f"file:{rel}") is None:
                     index.ensure_file_indexed(store, scope, repo_root, rel)
-                elif fnode["digest"] != live_sha:
-                    # Audit #2: Out-of-band edit detected -> immediately revoke stale targets!
-                    _invalidate_paths(store, scope, repo_root, [rel])
-                    scope = store.get_scope(scope.id) or scope
             ctx = context.query_context(
                 store,
                 scope,
@@ -258,6 +269,8 @@ def process_host_event(
                 query=event.get("prompt") or None,
                 budget_chars=budget_chars,
             )
+            if reconcile_gap and reconcile_gap not in ctx["gaps"]:
+                ctx["gaps"].append(reconcile_gap)
             item_sig = sha256_text(
                 canonical_json({
                     "snapshot": scope.snapshot,
@@ -318,15 +331,22 @@ def process_host_event(
             }
 
         if event.get("is_write") or event.get("ambiguous_shell"):
-            touched = set(norm_paths)
-            if event.get("ambiguous_shell") or not touched:
+            # C16 & D-06: Use full freshness reconciliation (catches committed `git commit`/`git reset`
+            # AND preserves `delta.renames` for `git mv`!) plus explicit tool paths.
+            from . import worker as worker_mod
+            rec_res = worker_mod.reconcile_scope_freshness(store, scope, repo_root)
+            scope = store.get_scope(scope.id) or scope
+            drifted = set(rec_res.get("drifted_paths") or [])
+            extra_paths = sorted(set(norm_paths) - drifted)
+            inv_res = rec_res.get("invalidation")
+            if extra_paths:
                 delta = gitmeta.working_tree_delta(repo_root)
-                touched |= delta.all_touched
-            inv_res = _invalidate_paths(store, scope, repo_root, sorted(touched))
+                inv_res = _invalidate_paths(store, scope, repo_root, extra_paths, renames=list(delta.renames))
+            touched = sorted(drifted | set(extra_paths))
             return {
                 "event": "post_tool",
                 "action": "invalidated",
-                "touched_paths": sorted(touched),
+                "touched_paths": touched,
                 "invalidation": inv_res,
             }
 
@@ -356,11 +376,13 @@ def _invalidate_paths(
     scope: Scope,
     repo_root: Path,
     rel_paths: list[str],
+    *,
+    renames: Optional[list[tuple[str, str]]] = None,
 ) -> dict[str, Any]:
     """Immediately withdraw stale current evidence pointers and refresh touched paths."""
     try:
         from . import worker as worker_mod
-        return worker_mod.on_paths_changed(store, scope, repo_root, rel_paths)
+        return worker_mod.on_paths_changed(store, scope, repo_root, rel_paths, renames=renames)
     except ImportError:
         pass
 
@@ -424,6 +446,19 @@ def _is_v2_hook_entry(entry: Any) -> bool:
     return V2_HOOK_MARKER in json.dumps(entry, sort_keys=True)
 
 
+def _strip_v2_from_hook_entries(entries: list[Any]) -> list[Any]:
+    """Remove ONLY V2-owned command hooks while preserving user hooks even inside shared matcher blocks (D-11)."""
+    kept: list[Any] = []
+    for entry in entries:
+        if isinstance(entry, dict) and isinstance(entry.get("hooks"), list):
+            inner_kept = [h for h in entry["hooks"] if not _is_v2_hook_entry(h)]
+            if inner_kept:
+                kept.append({**entry, "hooks": inner_kept})
+        elif not _is_v2_hook_entry(entry):
+            kept.append(entry)
+    return kept
+
+
 def install_host_adapter(
     store: V2Store,
     repo_root: Path,
@@ -471,9 +506,7 @@ def install_host_adapter(
         hooks_map = dict(merged.get("hooks") or {})
         desired = _claude_hooks_config()
         for ev, entries in desired.items():
-            cur_list = list(hooks_map.get(ev) or [])
-            # Preserve all non-V2 hooks; replace/dedupe only V2-owned entries
-            cur_list = [e for e in cur_list if not _is_v2_hook_entry(e)]
+            cur_list = _strip_v2_from_hook_entries(list(hooks_map.get(ev) or []))
             cur_list.extend(entries)
             hooks_map[ev] = cur_list
         merged["hooks"] = hooks_map
@@ -494,10 +527,21 @@ def install_host_adapter(
         target.write_text(rendered, encoding="utf-8")
         inst_id = new_id("ad_")
         with store.transaction():
+            # D-11: Preserve original `existed` flag & deactivate prior active rows for same target_path!
+            prev_row = store.conn.execute(
+                "SELECT meta_json FROM adapter_install WHERE host = 'claude' AND target_path = ? AND active = 1 "
+                "ORDER BY installed_at ASC LIMIT 1",
+                (str(target),),
+            ).fetchone()
+            orig_existed = json.loads(prev_row["meta_json"]).get("existed", False) if prev_row else (backup_sha is not None)
+            store.conn.execute(
+                "UPDATE adapter_install SET active = 0 WHERE host = 'claude' AND target_path = ? AND active = 1",
+                (str(target),),
+            )
             store.conn.execute(
                 "INSERT INTO adapter_install(id, host, target_path, backup_sha256, installed_sha256, meta_json, installed_at, active) "
                 "VALUES (?, 'claude', ?, ?, ?, ?, ?, 1)",
-                (inst_id, str(target), backup_sha, new_sha, canonical_json({"existed": backup_sha is not None}), now_ms()),
+                (inst_id, str(target), backup_sha, new_sha, canonical_json({"existed": orig_existed}), now_ms()),
             )
         return {
             "host": "claude",
@@ -528,7 +572,7 @@ def install_host_adapter(
     merged_codex = dict(existing_hooks)
     chooks = dict(merged_codex.get("hooks") or {})
     for ev, entries in _codex_hooks_config()["hooks"].items():
-        cur_list = [e for e in list(chooks.get(ev) or []) if not _is_v2_hook_entry(e)]
+        cur_list = _strip_v2_from_hook_entries(list(chooks.get(ev) or []))
         cur_list.extend(entries)
         chooks[ev] = cur_list
     merged_codex["hooks"] = chooks
@@ -550,6 +594,21 @@ def install_host_adapter(
             # Append owned marker block while preserving all existing user prose!
             instr_content = existing_md.rstrip() + "\n\n" + HOST_CONTRACT_INSTRUCTION
         elif s_pos != -1 and e_pos != -1 and s_pos < e_pos and existing_md.count(start_m) == 1 and existing_md.count(end_m) == 1:
+            # D-11 (Probe 7.5): Never clobber user edits made inside the V2 marker block!
+            existing_block = existing_md[s_pos : e_pos + len(end_m)].strip()
+            expected_block_sha = sha256_text(HOST_CONTRACT_INSTRUCTION.strip())
+            if store is not None:
+                prev_ad = store.conn.execute(
+                    "SELECT meta_json FROM adapter_install WHERE host = 'codex' AND target_path = ? AND active = 1 "
+                    "ORDER BY installed_at DESC LIMIT 1",
+                    (str(instr_target),),
+                ).fetchone()
+                if prev_ad is not None:
+                    expected_block_sha = json.loads(prev_ad["meta_json"]).get("block_sha256") or expected_block_sha
+            if sha256_text(existing_block) != expected_block_sha:
+                raise ValueError(
+                    f"Refusing to overwrite {instr_target}: user edits detected inside OMNI-MEMORY-V2 marker block."
+                )
             instr_content = existing_md[:s_pos] + HOST_CONTRACT_INSTRUCTION.strip() + existing_md[e_pos + len(end_m):]
         else:
             raise ValueError(f"Refusing to overwrite {instr_target}: malformed OMNI-MEMORY-V2 marker block.")
@@ -574,12 +633,30 @@ def install_host_adapter(
             (hooks_target, backup_hooks_sha, hooks_sha, backup_hooks_sha is not None),
             (instr_target, instr_backup, instr_sha, instr_existed),
         ):
+            # D-11: Preserve original `existed` flag & deactivate prior active rows on re-install!
+            prev_row = store.conn.execute(
+                "SELECT meta_json FROM adapter_install WHERE host = 'codex' AND target_path = ? AND active = 1 "
+                "ORDER BY installed_at ASC LIMIT 1",
+                (str(tpath),),
+            ).fetchone()
+            orig_existed = json.loads(prev_row["meta_json"]).get("existed", False) if prev_row else existed
+            store.conn.execute(
+                "UPDATE adapter_install SET active = 0 WHERE host = 'codex' AND target_path = ? AND active = 1",
+                (str(tpath),),
+            )
             iid = new_id("ad_")
             ids.append(iid)
             store.conn.execute(
                 "INSERT INTO adapter_install(id, host, target_path, backup_sha256, installed_sha256, meta_json, installed_at, active) "
                 "VALUES (?, 'codex', ?, ?, ?, ?, ?, 1)",
-                (iid, str(tpath), bsha, nsha, canonical_json({"existed": existed}), now_ms()),
+                (
+                    iid,
+                    str(tpath),
+                    bsha,
+                    nsha,
+                    canonical_json({"existed": orig_existed, "block_sha256": sha256_text(HOST_CONTRACT_INSTRUCTION.strip())}),
+                    now_ms(),
+                ),
             )
     return {
         "host": "codex",
@@ -597,11 +674,20 @@ def remove_host_adapter(
     *,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Reverse ONLY recorded V2-owned adapter registrations, preserving other hooks and prose."""
-    rows = store.conn.execute(
+    """Reverse ONLY recorded V2-owned adapter registrations inside `repo_root`, preserving user hooks & prose (D-11)."""
+    root_res = repo_root.resolve()
+    all_rows = store.conn.execute(
         "SELECT * FROM adapter_install WHERE host = ? AND active = 1 ORDER BY installed_at DESC",
         (host,),
     ).fetchall()
+    # D-11: Filter strictly to targets inside THIS worktree `repo_root` (prevent cross-worktree deletion!)
+    rows = []
+    for r in all_rows:
+        try:
+            Path(r["target_path"]).resolve().relative_to(root_res)
+            rows.append(r)
+        except ValueError:
+            continue
     if not rows:
         return {"host": host, "dry_run": dry_run, "removed": [], "preserved": [], "message": "No active recorded V2 adapter install."}
 
@@ -628,7 +714,7 @@ def remove_host_adapter(
                 new_hooks = {}
                 for ev, entries in hooks_map.items():
                     if isinstance(entries, list):
-                        kept = [e for e in entries if not _is_v2_hook_entry(e)]
+                        kept = _strip_v2_from_hook_entries(entries)
                         if kept:
                             new_hooks[ev] = kept
                     else:
@@ -646,11 +732,36 @@ def remove_host_adapter(
                     store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
             removed.append(str(target))
         else:
-            # Static instruction file: remove only if unmodified or strip V2 marker block
+            # Static instruction file (Req 14 & D-11):
+            # - If created solely by us and unmodified, unlink it.
+            # - Otherwise strip ONLY our unmodified single well-formed V2 marker block, preserving user prose/edits!
             cur_sha = sha256_text(cur_text)
+            start_m = "<!-- OMNI-MEMORY-V2:START -->"
+            end_m = "<!-- OMNI-MEMORY-V2:END -->"
+            expected_block_sha = meta.get("block_sha256") or sha256_text(HOST_CONTRACT_INSTRUCTION.strip())
             if cur_sha == r["installed_sha256"] and not meta.get("existed"):
                 if not dry_run:
                     target.unlink()
+                    with store.transaction():
+                        store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+                removed.append(str(target))
+            elif cur_text.count(start_m) == 1 and cur_text.count(end_m) == 1 and cur_text.find(start_m) < cur_text.find(end_m):
+                s_pos = cur_text.find(start_m)
+                e_pos = cur_text.find(end_m) + len(end_m)
+                block_text = cur_text[s_pos:e_pos].strip()
+                if sha256_text(block_text) != expected_block_sha:
+                    # User modified inside our marker block -> preserve user edits!
+                    preserved.append(f"{target}:modified_by_user_preserved")
+                    continue
+                before = cur_text[:s_pos].rstrip()
+                after = cur_text[e_pos:].lstrip()
+                cleaned = "\n\n".join(part for part in (before, after) if part)
+                cleaned = (cleaned + "\n") if cleaned else ""
+                if not dry_run:
+                    if not cleaned and not meta.get("existed"):
+                        target.unlink()
+                    else:
+                        target.write_text(cleaned, encoding="utf-8")
                     with store.transaction():
                         store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
                 removed.append(str(target))
@@ -710,5 +821,43 @@ def handle_hook_cli(args: argparse.Namespace) -> int:
         snap = gitmeta.snapshot_token(root)
         scope = store.ensure_scope(root, ref, snap, index_state="partial")
         out = process_host_event(store, scope, root, decoded, budget_chars=settings.context_chars)
-        sys.stdout.write(json.dumps({"contract": CONTRACT_VERSION, "data": out}, ensure_ascii=False) + "\n")
+        envelope: dict[str, Any] = {"contract": CONTRACT_VERSION, "data": out}
+        # Req 14: Emit host-compatible delivery envelope (`hookSpecificOutput` for Claude Code, `systemMessage` for Codex)
+        additional_ctx = _render_host_additional_context(out)
+        if host == "claude" and event_hint:
+            envelope["hookSpecificOutput"] = {
+                "hookEventName": event_hint,
+                "additionalContext": additional_ctx,
+            }
+        elif host == "codex" and additional_ctx:
+            envelope["systemMessage"] = additional_ctx
+        sys.stdout.write(json.dumps(envelope, ensure_ascii=False) + "\n")
     return 0
+
+
+def _render_host_additional_context(out: dict[str, Any]) -> str:
+    ev = out.get("event")
+    if ev == "session_start":
+        return str(out.get("instruction") or "")
+    if ev == "pre_edit" and out.get("delivered"):
+        lines: list[str] = ["Omni-Memory V2 pre-edit obligations:"]
+        for blk in out.get("blocks") or []:
+            ctx = blk.get("context") or {}
+            for it in ctx.get("items") or []:
+                if it.get("expand_before_relying"):
+                    lines.append(f"- [{it['claim_id']} v{it['version']}] {it['notice']}")
+                else:
+                    exc = f" (Exception: {it['exception']})" if it.get("exception") else ""
+                    lines.append(
+                        f"- [{it['claim_id']} v{it['version']} {it['authority']}/{it['state']}] "
+                        f"{it['wording']}{exc} — {it['evidence_summary']}"
+                    )
+            if ctx.get("overflow_count"):
+                lines.append(
+                    f"  Overflow: {ctx['overflow_count']} additional obligation(s) not shown — "
+                    f"run `omni-memory context --cursor {ctx.get('cursor')} --json` before relying."
+                )
+            if ctx.get("gaps"):
+                lines.append(f"  Gaps: {', '.join(ctx['gaps'])}")
+        return "\n".join(lines)
+    return ""

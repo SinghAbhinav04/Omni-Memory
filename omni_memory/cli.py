@@ -268,11 +268,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_context(args: argparse.Namespace) -> int:
-    from . import context
+    from . import context, worker as worker_mod
 
     t0 = time.monotonic()
-    # Fast-path warm context pull when focused on a file (beats H09 <100ms p95 on 10k files!)
-    use_fast = bool(args.file) and not args.receipt and not args.export
+    # Fast-path warm context pull ONLY for pure file-focused pulls (C20)
+    use_fast = bool(args.file) and not args.receipt and not args.export and not args.claim and not args.cursor
     focus_list: Optional[list[str]] = None
     if use_fast:
         info_pre = gitmeta.probe_repo(Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd())
@@ -282,6 +282,11 @@ def _cmd_context(args: argparse.Namespace) -> int:
     root, settings, store, scope = _open_repo_context(args, fast_focus_paths=focus_list)
     warnings: list[str] = []
     try:
+        # Req 4, 5, A-13, C01: Reconcile freshness BEFORE ALL context branches
+        # (--receipt, --cursor, --claim, --export, and default query)!
+        worker_mod.reconcile_scope_freshness(store, scope, root, settings=settings)
+        scope = store.get_scope(scope.id) or scope
+
         if args.receipt and not args.file and not args.query and not args.symbol and not args.claim:
             res = context.revalidate_receipt(store, scope, args.receipt, repo_root=root)
             env = _envelope(snapshot=scope.snapshot, coverage=_coverage_dict(store, scope), warnings=warnings, data=res)
@@ -337,22 +342,14 @@ def _cmd_context(args: argparse.Namespace) -> int:
                 print(f"Exported {exported['count']} claims for ref={scope.ref}")
             return 0
 
-        # Prioritize active file indexing AND detect out-of-band edits (Audit #2) without slowing warm hits!
+        # Prioritize active file indexing if file is not yet indexed
         if args.file:
             norm_f = gitmeta.normalize_rel_path(args.file, root)
             if norm_f and (root / norm_f).is_file():
-                fnode = store.get_node(scope.id, f"file:{norm_f}")
-                if fnode is None:
+                if store.get_node(scope.id, f"file:{norm_f}") is None:
                     from . import index as index_mod
                     index_mod.ensure_file_indexed(store, scope, root, norm_f)
                     scope = store.get_scope(scope.id) or scope
-                else:
-                    live_sha = gitmeta.file_sha256(root / norm_f)
-                    if fnode["digest"] != live_sha:
-                        # Out-of-band edit detected -> immediately revoke stale targets & refresh!
-                        from . import worker as worker_mod
-                        worker_mod.on_paths_changed(store, scope, root, [norm_f], settings=settings)
-                        scope = store.get_scope(scope.id) or scope
 
         data = context.query_context(
             store,
@@ -480,6 +477,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
     warnings: list[str] = []
     try:
         if args.status:
+            # C01: Reconcile out-of-band / committed drift before reporting status!
+            worker.reconcile_scope_freshness(store, scope, root, settings=settings)
+            scope = store.get_scope(scope.id) or scope
             cov = _coverage_dict(store, scope)
             targets = [
                 dict(r)
@@ -532,6 +532,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 )
             return 0
 
+        focused_list = (
+            [a.strip() for a in args.focused.split(",") if a.strip()]
+            if getattr(args, "focused", None)
+            else None
+        )
         check_res = worker.run_check_command(
             store,
             scope,
@@ -539,6 +544,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             settings,
             claim_id=args.claim_id,
             wait=bool(args.wait),
+            focused_actions=focused_list,
         )
         warnings.extend(check_res.get("warnings") or [])
         env = _envelope(
@@ -606,6 +612,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("claim_id", nargs="?", default=None, help="Optional claim ID to check.")
     p_chk.add_argument("--status", action="store_true", help="Inspect coverage, missing tools, jobs, and costs.")
     p_chk.add_argument("--wait", action="store_true", help="Wait synchronously for the check generation.")
+    p_chk.add_argument("--focused", default=None, help="Comma-separated action names for focused wrapper verification.")
     p_chk.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
     p_hook = sub.add_parser("hook", help=argparse.SUPPRESS)

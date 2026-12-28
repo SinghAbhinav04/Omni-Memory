@@ -11,10 +11,7 @@ import pytest
 
 from omni_memory import checks, claims, config, context, gitmeta, index, model, tla, worker
 from omni_memory.store import V2Store, store_path_for_repo
-
-TOOLS_DIR = Path("/Users/entity/.gemini/antigravity-cli/brain/bbefb667-d86f-4ace-b14e-75fe77e78676/scratch/tools")
-JAVA_BIN = TOOLS_DIR / "jdk-21.0.13.1+2-jre" / "Contents" / "Home" / "bin" / "java"
-TLA_JAR = TOOLS_DIR / "tla2tools.jar"
+from tests._toolchain import require_tlc_toolchain
 
 
 def _git(root: Path, *args: str) -> None:
@@ -30,7 +27,7 @@ def _init_repo(root: Path) -> None:
 
 
 def test_early_return_guard_clause_and_multi_stmt_and_class_method_synthesis(tmp_path: Path):
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    java_bin, tla_jar = require_tlc_toolchain()
     repo = tmp_path / "adv_repo"
     _init_repo(repo)
     (repo / "early.py").write_text(
@@ -55,7 +52,7 @@ def test_early_return_guard_clause_and_multi_stmt_and_class_method_synthesis(tmp
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "init")
 
-    settings = config.load_settings(store_dir=tmp_path / "st", java_path=JAVA_BIN, tla_jar=TLA_JAR)
+    settings = config.load_settings(store_dir=tmp_path / "st", java_path=java_bin, tla_jar=tla_jar)
     db, rid = store_path_for_repo(repo, settings)
     with V2Store(db, repo_root=repo, repo_id=rid) as st:
         sc = st.ensure_scope(repo, "main", gitmeta.snapshot_token(repo))
@@ -97,8 +94,8 @@ def test_early_return_guard_clause_and_multi_stmt_and_class_method_synthesis(tmp
 
 
 def test_combined_2x2_model_property_comparison_and_focused_wrapper():
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
-    settings = config.load_settings(java_path=JAVA_BIN, tla_jar=TLA_JAR)
+    java_bin, tla_jar = require_tlc_toolchain()
+    settings = config.load_settings(java_path=java_bin, tla_jar=tla_jar)
 
     old_ir = {
         "ir_version": 1, "module": "Pool", "constants": {"capacity": 1},

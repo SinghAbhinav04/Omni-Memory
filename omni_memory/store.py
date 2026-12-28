@@ -483,9 +483,12 @@ class V2Store:
                 "input_tokens": int(r["in_tok"]) if r["in_tok"] is not None else None,
                 "output_tokens": int(r["out_tok"]) if r["out_tok"] is not None else None,
             }
+        prov_row = self.conn.execute(
+            "SELECT COUNT(*) FROM budget_log WHERE kind = 'provider_request'"
+        ).fetchone()
         return {
             "rolling_hour_checker_ms": self.rolling_checker_ms(),
-            "provider_requests": 0,
+            "provider_requests": int(prov_row[0]) if prov_row else 0,
             "by_kind": by_kind,
         }
 
@@ -542,16 +545,25 @@ class V2Store:
         text: str,
         max_excerpt: int = 4000,
     ) -> str:
-        """Record authenticated turn metadata (digest + bounded excerpt) without storing full transcripts."""
+        """Record authenticated turn metadata (digest + bounded excerpt) immutably (B-03).
+
+        Existing `turn_ref` entries are immutable: re-registering identical text is idempotent,
+        but attempting to overwrite an existing `turn_ref` with different text raises ValueError.
+        """
         digest = sha256_text(text)
         excerpt = text.strip()[:max_excerpt]
         with self.transaction():
+            existing = self.conn.execute(
+                "SELECT text_digest FROM turn_registry WHERE scope_id = ? AND turn_ref = ?",
+                (scope_id, turn_ref),
+            ).fetchone()
+            if existing is not None:
+                if existing["text_digest"] == digest:
+                    return digest
+                raise ValueError(f"turn_ref '{turn_ref}' already exists with different content (immutable).")
             self.conn.execute(
                 "INSERT INTO turn_registry(scope_id, turn_ref, speaker, text_digest, text_excerpt, observed_at) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(scope_id, turn_ref) DO UPDATE SET "
-                "speaker=excluded.speaker, text_digest=excluded.text_digest, "
-                "text_excerpt=excluded.text_excerpt, observed_at=excluded.observed_at",
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (scope_id, turn_ref, speaker, digest, excerpt, now_ms()),
             )
         return digest

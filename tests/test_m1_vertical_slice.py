@@ -167,20 +167,21 @@ def test_reserved_fields_hypotheticals_disputes_and_secrets(demo_repo: tuple[Pat
     assert d_hyp["state"] == "candidate"
 
     # Secret redacted before persistence
+    fake_tok = "sk-" + "abcdef1234567890abcdef"
     sec = {
         "contract": 1,
         "event_id": "ev-sec",
         "claim_id": "auth.note",
         "expected_version": 0,
         "kind": "observation",
-        "wording": "Uses token sk-abcdef1234567890abcdef for local test",
+        "wording": f"Uses token {fake_tok} for local test",
         "symbols": ["booking.py::hold"],
     }
     r_sec = _run_v2(repo, store_dir, "record", "--stdin", "--direct-user", "--json", stdin_text=json.dumps(sec))
     assert r_sec.returncode == 0
     assert "secret_redacted_from_wording" in json.loads(r_sec.stdout)["warnings"]
     r_det = _run_v2(repo, store_dir, "context", "--claim", "auth.note", "--json")
-    assert "sk-abcdef1234567890abcdef" not in r_det.stdout
+    assert fake_tok not in r_det.stdout
     assert "[REDACTED_SECRET]" in r_det.stdout
 
     # Concurrent disagreement becomes disputed instead of silent overwrite

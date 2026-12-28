@@ -6,23 +6,25 @@ Zero mocks.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 import pytest
 
+from tests._toolchain import require_tlc_toolchain, resolve_java_bin, resolve_tla_jar
+
 REPO_ROOT_PROJECT = Path(__file__).resolve().parent.parent
-OMNI_BIN = REPO_ROOT_PROJECT / ".venv" / "bin" / "omni-memory"
-TOOLS_DIR = Path(
-    "/Users/entity/.gemini/antigravity-cli/brain/bbefb667-d86f-4ace-b14e-75fe77e78676/scratch/tools"
-)
-JAVA_BIN = TOOLS_DIR / "jdk-21.0.13.1+2-jre" / "Contents" / "Home" / "bin" / "java"
-TLA_JAR = TOOLS_DIR / "tla2tools.jar"
+_VENV_BIN = REPO_ROOT_PROJECT / ".venv" / "bin" / "omni-memory"
+OMNI_CMD: list[str] = [str(_VENV_BIN)] if _VENV_BIN.is_file() else [sys.executable, "-m", "omni_memory"]
+JAVA_BIN = resolve_java_bin() or Path("/nonexistent/java")
+TLA_JAR = resolve_tla_jar() or Path("/nonexistent/tla2tools.jar")
 
 CORE_TABLES = frozenset({
     "scope",
@@ -80,7 +82,7 @@ def _run_cli(
         env.update(extra_env)
 
     cmd = [
-        str(OMNI_BIN),
+        *OMNI_CMD,
         "--repo",
         str(repo),
         "--store-dir",
@@ -671,9 +673,7 @@ def test_claim_wording_and_quote_unicode_nfc_nfd(tmp_path: Path):
 def test_negative_int_bool_enum_ternary_compiled_and_verified_real_tlc():
     """Negative integer domain [-5, 5] (-> EXTENDS Integers), boolean variables,
     enum lifecycle states, and ternary ['if', cond, then, else] verified with REAL JRE + TLC."""
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file(), (
-        f"Real JRE ({JAVA_BIN}) and tla2tools.jar ({TLA_JAR}) are required."
-    )
+    require_tlc_toolchain()
     from omni_memory import checks, config, tla
 
     settings = config.load_settings(java_path=JAVA_BIN, tla_jar=TLA_JAR)
@@ -804,7 +804,7 @@ def test_negative_int_bool_enum_ternary_compiled_and_verified_real_tlc():
 def test_negative_integer_constant_in_ir_verified_real_tlc():
     """Negative integer constants declared in IR (accepted by validate_ir and detected by
     tla.compile_ir for EXTENDS Integers) must compile to valid TLC config syntax."""
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    require_tlc_toolchain()
     from omni_memory import checks, config, tla
 
     settings = config.load_settings(java_path=JAVA_BIN, tla_jar=TLA_JAR)
@@ -992,12 +992,24 @@ def test_concurrent_six_subprocesses_record_and_context_wal(tmp_path: Path):
     env["OMNI_MEMORY_HOME"] = str(store_dir / "_home")
     env["OMNI_MEMORY_NO_BACKGROUND"] = "1"
 
-    base_cmd = [str(OMNI_BIN), "--repo", str(repo), "--store-dir", str(store_dir)]
+    base_cmd = [*OMNI_CMD, "--repo", str(repo), "--store-dir", str(store_dir)]
+
+    def _run_one(name: str, sub_args: list[str], payload: Optional[str]) -> tuple[str, subprocess.CompletedProcess[str], Optional[str]]:
+        res = subprocess.run(
+            [*base_cmd, *sub_args],
+            input=payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=30,
+        )
+        return name, res, payload
 
     # Run 2 consecutive bursts of 6 simultaneous subprocesses (4 batch writers + 2 readers)
     total_expected_claims: list[str] = []
     for burst in range(2):
-        procs: list[tuple[str, subprocess.Popen[str], Optional[str]]] = []
+        tasks_spec: list[tuple[str, list[str], Optional[str]]] = []
         for w in range(4):
             batch = []
             for k in range(3):
@@ -1012,44 +1024,23 @@ def test_concurrent_six_subprocesses_record_and_context_wal(tmp_path: Path):
                     "wording": f"Concurrent rule burst={burst} writer={w} item={k}.",
                     "symbols": ["app.py::work"],
                 })
-            p = subprocess.Popen(
-                [*base_cmd, "record", "--stdin", "--direct-user", "--json"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-            )
-            procs.append((f"writer-{burst}-{w}", p, json.dumps(batch)))
-
+            tasks_spec.append((f"writer-{burst}-{w}", ["record", "--stdin", "--direct-user", "--json"], json.dumps(batch)))
         for r in range(2):
-            p = subprocess.Popen(
-                [*base_cmd, "context", "--file", "app.py", "--json"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-            )
-            procs.append((f"reader-{burst}-{r}", p, None))
+            tasks_spec.append((f"reader-{burst}-{r}", ["context", "--file", "app.py", "--json"], None))
 
-        # Feed writer stdins immediately so all 6 processes contend at once
-        for _, p, payload in procs:
-            if payload is not None and p.stdin is not None:
-                p.stdin.write(payload)
-                p.stdin.close()
-
-        for name, p, payload in procs:
-            out, err = p.communicate(timeout=30)
-            combined = f"{out}\n{err}".lower()
-            assert "database is locked" not in combined, f"{name} hit lock error:\n{err}"
-            assert "operationalerror" not in combined, f"{name} hit OperationalError:\n{err}"
-            assert p.returncode == 0, f"{name} failed rc={p.returncode}:\nstdout={out}\nstderr={err}"
-            parsed = json.loads(out)
-            assert parsed["contract"] == 1
-            if payload is not None:
-                assert parsed["data"]["batch"] is True
-                assert len(parsed["data"]["receipts"]) == 3
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futs = [pool.submit(_run_one, name, sargs, pl) for name, sargs, pl in tasks_spec]
+            for fut in concurrent.futures.as_completed(futs):
+                name, proc, payload = fut.result()
+                combined = f"{proc.stdout}\n{proc.stderr}".lower()
+                assert "database is locked" not in combined, f"{name} hit lock error:\n{proc.stderr}"
+                assert "operationalerror" not in combined, f"{name} hit OperationalError:\n{proc.stderr}"
+                assert proc.returncode == 0, f"{name} failed rc={proc.returncode}:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+                parsed = json.loads(proc.stdout)
+                assert parsed["contract"] == 1
+                if payload is not None:
+                    assert parsed["data"]["batch"] is True
+                    assert len(parsed["data"]["receipts"]) == 3
 
     # Verify all 24 claims committed cleanly and DB integrity is 100% ok
     conn = sqlite3.connect(str(_db_path_for(repo, store_dir)))
@@ -1151,7 +1142,7 @@ def test_rolling_hour_cpu_budget_exhaustion_pauses_queued_jobs(tmp_path: Path):
 def test_cli_repo_hour_seconds_propagates_to_detached_worker(tmp_path: Path):
     """CLI `omni-memory --repo-hour-seconds 5 check` must propagate the budget limit to
     any detached background worker so exhausted budgets pause jobs instead of executing them."""
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    require_tlc_toolchain()
     from omni_memory import claims, config, gitmeta, index
     from omni_memory.store import V2Store, store_path_for_repo
 
@@ -1230,7 +1221,7 @@ def test_cli_repo_hour_seconds_propagates_to_detached_worker(tmp_path: Path):
 def test_propose_model_rejects_stale_and_property_mutation_accepts_action_patch(tmp_path: Path):
     """op='propose_model' must reject stale snapshot, stale prior_model_digest, and
     property mutation attempts, while accepting valid action patches."""
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    require_tlc_toolchain()
     repo = _init_git_repo(tmp_path / "prop_repo", {"booking.py": BOOKING_BUGGY_PY})
     store_dir = tmp_path / "store"
     assert _run_cli(repo, store_dir, ["init", "--json"]).returncode == 0
@@ -1506,7 +1497,7 @@ def test_trace_import_edge_cases(tmp_path: Path):
     - missing projected field -> partial
     - synthetic=True -> partial (never masquerades as live fit)
     """
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    require_tlc_toolchain()
     from omni_memory import gitmeta
 
     repo = _init_git_repo(tmp_path / "trace_repo", {"booking.py": BOOKING_FIXED_PY})
@@ -1708,7 +1699,7 @@ def test_host_adapter_malformed_existing_settings_refuses_overwrite(tmp_path: Pa
 def test_host_adapter_bash_ambiguous_shell_triggers_dirty_invalidation(tmp_path: Path):
     """Claude PostToolUse with tool_name='Bash' (no explicit file_path) must detect
     working-tree changes and immediately withdraw stale published evidence."""
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    require_tlc_toolchain()
     repo = _init_git_repo(tmp_path / "bash_inv_repo", {"booking.py": BOOKING_FIXED_PY})
     store_dir = tmp_path / "store"
     assert _run_cli(repo, store_dir, ["init", "--json"]).returncode == 0

@@ -9,9 +9,7 @@ from pathlib import Path
 
 import pytest
 
-TOOLS_DIR = Path("/Users/entity/.gemini/antigravity-cli/brain/bbefb667-d86f-4ace-b14e-75fe77e78676/scratch/tools")
-JAVA_BIN = TOOLS_DIR / "jdk-21.0.13.1+2-jre" / "Contents" / "Home" / "bin" / "java"
-TLA_JAR = TOOLS_DIR / "tla2tools.jar"
+from tests._toolchain import require_tlc_toolchain
 
 
 def _git(root: Path, *args: str) -> None:
@@ -99,13 +97,13 @@ def test_booking_synthesized_from_source_and_conversation_real_tlc(booking_repo)
     """Generate model directly from booking.py AST + user rule (NO example/model.json!),
     verify buggy implementation yields 2-Hold counterexample with real SANY/TLC,
     then fix booking.py guard and verify TLC passes with trigger_reachable=True!"""
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file(), "Local JRE/tla2tools.jar required for M4 TLC test"
+    java_bin, tla_jar = require_tlc_toolchain()
     repo, store_dir = booking_repo
 
     from omni_memory import checks, claims, config, gitmeta, index, model, tla
     from omni_memory.store import V2Store, store_path_for_repo
 
-    settings = config.load_settings(store_dir=store_dir, java_path=JAVA_BIN, tla_jar=TLA_JAR)
+    settings = config.load_settings(store_dir=store_dir, java_path=java_bin, tla_jar=tla_jar)
     db_path, rid = store_path_for_repo(repo, settings)
     with V2Store(db_path, repo_root=repo, repo_id=rid) as store:
         scope = store.ensure_scope(repo, gitmeta.current_ref(repo), gitmeta.snapshot_token(repo))
@@ -179,7 +177,7 @@ def test_booking_synthesized_from_source_and_conversation_real_tlc(booking_repo)
 
 
 def test_vacuous_model_detected_and_missing_tool_fallback():
-    assert JAVA_BIN.is_file() and TLA_JAR.is_file()
+    java_bin, tla_jar = require_tlc_toolchain()
     from omni_memory import checks, config, tla
 
     # Model whose only action guard is unsatisfiable (`x < 0` when `x = 0`) -> vacuous!
@@ -202,13 +200,13 @@ def test_vacuous_model_detected_and_missing_tool_fallback():
     compiled = tla.compile_ir(vacuous_ir)
 
     # With real TLC: classified as partial/vacuous, NOT complete!
-    settings_ok = config.load_settings(java_path=JAVA_BIN, tla_jar=TLA_JAR)
+    settings_ok = config.load_settings(java_path=java_bin, tla_jar=tla_jar)
     res_vac = checks.run_compiled_check(compiled, settings_ok)
     assert res_vac["verdict"] == "partial"
     assert res_vac["detail"]["trigger_reachable"] is False
 
     # Missing JAR fallback -> honest unknown/unavailable, never a pass!
-    settings_no_jar = config.load_settings(java_path=JAVA_BIN, tla_jar="/nonexistent/tla2tools.jar")
+    settings_no_jar = config.load_settings(java_path=java_bin, tla_jar="/nonexistent/tla2tools.jar")
     res_miss = checks.run_compiled_check(compiled, settings_no_jar)
     assert res_miss["verdict"] == "unknown"
     assert res_miss["status"] == "unavailable"

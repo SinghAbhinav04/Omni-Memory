@@ -139,7 +139,7 @@ def preview_v1(v1_db: Path) -> dict[str, Any]:
                 by_kind[kd] = by_kind.get(kd, 0) + 1
                 if prot:
                     protected_count += 1
-                    if not text.strip():
+                    if not text.strip() or not str(rd.get("id") or "").strip():
                         malformed_protected += 1
                 if claims.contains_secret(text):
                     secret_rows += 1
@@ -273,21 +273,16 @@ def import_v1_store(
         v1_snap = tmp_dir / "v1_snap.db"
         _consistent_readonly_snapshot(v1_resolved, v1_snap)
 
-        # Build into a temporary copy of existing target V2 DB (if any), validate, then atomically replace!
-        staging_db = tmp_dir / "staging_v2.db"
-        if target_db_path.is_file():
-            # Consistent backup of existing V2 DB into staging
-            src_v2 = sqlite3.connect(str(target_db_path))
-            dst_v2 = sqlite3.connect(str(staging_db))
-            try:
-                src_v2.backup(dst_v2)
-            finally:
-                dst_v2.close()
-                src_v2.close()
+        # RT11: When target_db_path ALREADY exists, apply idempotent migration inserts directly
+        # inside ONE atomic BEGIN IMMEDIATE transaction on target_db_path so concurrent V2 writes
+        # made before or during migration are NEVER wiped by a whole-DB backup overwrite!
+        # When target_db_path does NOT exist yet, build into a staging DB and atomically os.replace.
+        target_existed = target_db_path.is_file()
+        work_db = target_db_path if target_existed else (tmp_dir / "staging_v2.db")
 
         v1_conn = sqlite3.connect(str(v1_snap))
         v1_conn.row_factory = sqlite3.Row
-        v2_store = V2Store(staging_db, repo_root=repo_root)
+        v2_store = V2Store(work_db, repo_root=repo_root)
         try:
             v1_rows = [dict(r) for r in v1_conn.execute("SELECT * FROM memory ORDER BY created ASC, id ASC").fetchall()]
             tables = {r[0] for r in v1_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -365,21 +360,34 @@ def import_v1_store(
                         else:
                             unbound_anchors.append(sym)
 
-                    created_ms = int(float(row.get("created") or 0) * 1000) or now_ms()
+                    raw_created = row.get("created")
+                    created_ms = now_ms()
+                    if raw_created is not None and str(raw_created).strip() != "":
+                        try:
+                            created_ms = int(float(raw_created) * 1000) or now_ms()
+                        except (ValueError, TypeError):
+                            try:
+                                from datetime import datetime
+                                dt = datetime.fromisoformat(str(raw_created).replace("Z", "+00:00"))
+                                created_ms = int(dt.timestamp() * 1000) or now_ms()
+                            except ValueError:
+                                created_ms = now_ms()
+                    clean_author, sec_auth = claims.redact_secrets(str(row.get("author") or ""))
+                    clean_source, sec_src = claims.redact_secrets(str(row.get("source") or ""))
                     legacy_meta = {
                         "legacy_id": legacy_id,
                         "source_store": source_store_ns,
                         "v1_kind": row.get("kind"),
                         "v1_status": row.get("status"),
                         "v1_branch": branch,
-                        "v1_author": row.get("author") or "",
-                        "v1_source": row.get("source") or "",
+                        "v1_author": clean_author,
+                        "v1_source": clean_source,
                         "v1_evidence": row.get("evidence") or "stated",
                         "v1_uses": row.get("uses") or 0,
                         "v1_supersedes_id": row.get("supersedes_id"),
                         "v1_blob_shas": blob_shas,
                         "v1_protected": bool(pinned),
-                        "had_secret_redacted": had_sec,
+                        "had_secret_redacted": bool(had_sec or sec_auth or sec_src),
                     }
                     conditions = {
                         "scope": f"migrated from V1 branch:{branch}",
@@ -392,7 +400,7 @@ def import_v1_store(
                     }
 
                     ev_id = f"ev_leg_{source_store_ns}_{legacy_id}"
-                    ev_origin = f"v1:{source_store_ns}:{legacy_id}:{row.get('author') or 'unknown'}"
+                    ev_origin = f"v1:{source_store_ns}:{legacy_id}:{clean_author or 'unknown'}"
                     v2_store.conn.execute(
                         "INSERT OR IGNORE INTO evidence(id, kind, origin, source_digest, excerpt, observed_at) "
                         "VALUES (?, 'legacy', ?, ?, ?, ?)",
@@ -417,7 +425,7 @@ def import_v1_store(
                         (source_store_ns, legacy_id, claim_id, canonical_json(legacy_meta)),
                     )
 
-                    # Bind resolved files in dep graph
+                    # Bind resolved files AND resolved symbols in dep graph (D-05)!
                     rule_key = f"rule:{claim_id}@1"
                     v2_store.conn.execute(
                         "INSERT OR REPLACE INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, NULL, ?)",
@@ -429,6 +437,19 @@ def import_v1_store(
                             "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
                             (scope.id, rule_key, f"file:{rf}", f"legacy:{legacy_id}"),
                         )
+                    for rs in resolved_symbols:
+                        v2_store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'binds', 'exact', ?)",
+                            (scope.id, rule_key, f"symbol:{rs}", f"legacy:{legacy_id}"),
+                        )
+                        if "::" in rs:
+                            fp = rs.split("::", 1)[0]
+                            v2_store.conn.execute(
+                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
+                                (scope.id, rule_key, f"file:{fp}", f"legacy:{legacy_id}"),
+                            )
                     for ua in unbound_anchors:
                         v2_store.conn.execute(
                             "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
@@ -455,51 +476,52 @@ def import_v1_store(
                         )
                         conflicts_imported += 1
 
-            # Verify integrity before atomic publish (Section 9 step 5)
-            accounted = imported_new + already_imported + len(skipped)
-            if accounted != len(v1_rows):
-                raise MigrationError(
-                    f"Migration count mismatch: accounted={accounted} != source={len(v1_rows)}"
-                )
-            if protected_preserved != preview["protected_count"]:
-                raise MigrationError(
-                    f"Protected preservation mismatch: preserved={protected_preserved} != source={preview['protected_count']}"
-                )
-            fk_issues = v2_store.conn.execute("PRAGMA foreign_key_check").fetchall()
-            if fk_issues:
-                raise MigrationError(f"Foreign key check failed after migration: {len(fk_issues)} violations")
+                # Verify integrity INSIDE the transaction so any failure rolls back cleanly!
+                accounted = imported_new + already_imported + len(skipped)
+                if accounted != len(v1_rows):
+                    raise MigrationError(
+                        f"Migration count mismatch: accounted={accounted} != source={len(v1_rows)}"
+                    )
+                if protected_preserved != preview["protected_count"]:
+                    raise MigrationError(
+                        f"Protected preservation mismatch: preserved={protected_preserved} != source={preview['protected_count']}"
+                    )
+                fk_issues = v2_store.conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_issues:
+                    raise MigrationError(f"Foreign key check failed after migration: {len(fk_issues)} violations")
 
-            receipt = {
-                "dry_run": False,
-                "source_v1_path": str(v1_resolved),
-                "source_store_ns": source_store_ns,
-                "source_v1_sha256": v1_sha_before,
-                "source_rows": len(v1_rows),
-                "imported_new": imported_new,
-                "already_imported": already_imported,
-                "skipped_count": len(skipped),
-                "skipped": skipped,
-                "accounted_rows": accounted,
-                "protected_source": preview["protected_count"],
-                "protected_preserved": protected_preserved,
-                "unresolved_conflicts_source": len(v1_conflicts),
-                "unresolved_conflicts_preserved": conflicts_imported,
-                "agents_md_preview": agents_preview,
-                "rollback": {
-                    "v1_store_untouched": True,
-                    "v1_store_path": str(v1_resolved),
-                    "instructions": [
-                        "Run `omni-memory init --host <host> --remove` to deactivate V2 hooks.",
-                        "Reinstall Omni-Memory V1 package if rolling back.",
-                        "Original V1 store remains untouched at source_v1_path.",
-                        "Use `omni-memory context --export --json` before downgrade to preserve post-cutover V2 claims.",
-                    ],
-                },
-                "migrated_at": now_ms(),
-            }
-            v2_store.set_meta(f"migration:{source_store_ns}", receipt)
-            # Checkpoint WAL before atomic file replace
-            v2_store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                receipt = {
+                    "dry_run": False,
+                    "source_v1_path": str(v1_resolved),
+                    "source_store_ns": source_store_ns,
+                    "source_v1_sha256": v1_sha_before,
+                    "source_rows": len(v1_rows),
+                    "imported_new": imported_new,
+                    "already_imported": already_imported,
+                    "skipped_count": len(skipped),
+                    "skipped": skipped,
+                    "accounted_rows": accounted,
+                    "protected_source": preview["protected_count"],
+                    "protected_preserved": protected_preserved,
+                    "unresolved_conflicts_source": len(v1_conflicts),
+                    "unresolved_conflicts_preserved": conflicts_imported,
+                    "agents_md_preview": agents_preview,
+                    "rollback": {
+                        "v1_store_untouched": True,
+                        "v1_store_path": str(v1_resolved),
+                        "instructions": [
+                            "Run `omni-memory init --host <host> --remove` to deactivate V2 hooks.",
+                            "Reinstall Omni-Memory V1 package if rolling back.",
+                            "Original V1 store remains untouched at source_v1_path.",
+                            "Use `omni-memory context --export --json` before downgrade to preserve post-cutover V2 claims.",
+                        ],
+                    },
+                    "migrated_at": now_ms(),
+                }
+                v2_store.set_meta(f"migration:{source_store_ns}", receipt)
+
+            if not target_existed:
+                v2_store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             v2_store.close()
             v1_conn.close()
@@ -509,17 +531,9 @@ def import_v1_store(
         if v1_sha_after != v1_sha_before:
             raise MigrationError("V1 database digest changed during read-only import!")
 
-        # Atomic publish into target_db_path
-        tmp_pub = target_db_path.parent / f".{target_db_path.name}.pub.{os.getpid()}.{new_id()[:8]}"
-        shutil.copy2(staging_db, tmp_pub)
-        os.replace(tmp_pub, target_db_path)
-        # Remove stale WAL/SHM sidecars of prior target if present
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(str(target_db_path) + suffix)
-            if sidecar.exists():
-                try:
-                    sidecar.unlink()
-                except OSError:
-                    pass
+        if not target_existed:
+            tmp_pub = target_db_path.parent / f".{target_db_path.name}.pub.{os.getpid()}.{new_id()[:8]}"
+            shutil.copy2(work_db, tmp_pub)
+            os.replace(tmp_pub, target_db_path)
 
     return receipt
