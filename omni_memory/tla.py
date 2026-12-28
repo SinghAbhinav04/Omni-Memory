@@ -28,6 +28,7 @@ class CompiledTLA:
     source_map: dict[str, dict[str, Any]]
     property_names: list[str]
     model_digest: str
+    action_reach_cfgs: dict[str, str] = ()  # type: ignore[assignment]
 
 
 def _emit_expr(expr: Any) -> str:
@@ -227,6 +228,18 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
     lines.append("NoStepReached == ~StepTaken")
     lines.append("")
 
+    # RT6-A02 / RT6-A03: Per-action reachability predicates for multi-action models so a single firing
+    # action (`touch`, `hold_inactive`, `archive`) can NEVER mask dead/unreachable actions (`vip_hold`,
+    # `shrink_capacity`, `hold_active`, `process_buggy`) into a false `complete` verdict!
+    action_reach_cfgs: dict[str, str] = {}
+    if len(nir["actions"]) >= 2:
+        for act in nir["actions"]:
+            aname = act["name"]
+            inv_name = f"ActionUnreached_{aname}"
+            lines.append(f"{inv_name} == ~(steps < {max_steps} /\\ ({_emit_expr(act['guard'])}))")
+            action_reach_cfgs[aname] = _emit_cfg(cfg_constants, ["TypeOK", inv_name])
+        lines.append("")
+
     # Optional canaries declared in IR
     canary_cfgs: dict[str, str] = {}
     for canary in nir.get("canaries") or []:
@@ -252,6 +265,7 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
         source_map=source_map,
         property_names=prop_names,
         model_digest=model.semantic_model_digest(nir),
+        action_reach_cfgs=action_reach_cfgs,
     )
 
 

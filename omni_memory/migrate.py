@@ -171,30 +171,50 @@ def preview_v1(v1_db: Path) -> dict[str, Any]:
 def preview_agents_md_cleanup(repo_root: Path) -> dict[str, Any]:
     """Read-only preview of removing a single well-formed V1 managed block from AGENTS.md.
 
-    Section 1.4 & 9: Keep human-authored content. If markers are malformed or
-    duplicated, leave the file alone.
+    Section 1.4, 9 & D-R6-13: Keep human-authored content. Ignore markers inside fenced
+    code blocks, and if markers are malformed, unclosed, or duplicated, leave the file alone.
     """
     path = repo_root / "AGENTS.md"
     if not path.is_file():
         return {"exists": False, "action": "none", "reason": "AGENTS.md not found"}
     text = path.read_text(encoding="utf-8", errors="replace")
-    starts = [m.start() for m in re.finditer(re.escape(MANAGED_START), text)]
-    ends = [m.end() for m in re.finditer(re.escape(MANAGED_END), text)]
-    if not starts and not ends:
+
+    # D-R6-13: Mask fenced markdown code blocks (` ``` ... ``` ` / `~~~ ... ~~~`) so code examples are never touched!
+    masked_chars = list(text)
+    for m_fence in re.finditer(r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[ \t]*$", text):
+        for i in range(m_fence.start(), m_fence.end()):
+            if masked_chars[i] != "\n":
+                masked_chars[i] = " "
+    masked = "".join(masked_chars)
+
+    # Require complete well-formed HTML comment tags (e.g. `<!-- OMNI-MEMORY:START -->`), rejecting unclosed tags!
+    start_tag_re = re.compile(re.escape(MANAGED_START) + r"[^\n]*?-->")
+    end_tag_re = re.compile(re.escape(MANAGED_END))
+    raw_start_hits = list(re.finditer(re.escape(MANAGED_START), masked))
+    start_matches = list(start_tag_re.finditer(masked))
+    end_matches = list(end_tag_re.finditer(masked))
+    if not raw_start_hits and not end_matches:
         return {"exists": True, "action": "none", "reason": "No V1 managed block present"}
-    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+    if (
+        len(raw_start_hits) != 1
+        or len(start_matches) != 1
+        or len(end_matches) != 1
+        or start_matches[0].end() > end_matches[0].start()
+    ):
         return {
             "exists": True,
             "action": "leave_untouched",
-            "reason": f"Malformed V1 markers (starts={len(starts)}, ends={len(ends)}); refusing automatic edit.",
+            "reason": f"Malformed V1 markers (starts={len(raw_start_hits)}, valid_starts={len(start_matches)}, ends={len(end_matches)}); refusing automatic edit.",
         }
-    before = text[: starts[0]].rstrip()
-    after = text[ends[0] :].lstrip()
+    s_pos = start_matches[0].start()
+    e_pos = end_matches[0].end()
+    before = text[:s_pos].rstrip()
+    after = text[e_pos:].lstrip()
     cleaned = "\n\n".join(part for part in (before, after) if part) + ("\n" if (before or after) else "")
     return {
         "exists": True,
         "action": "preview_remove_v1_block",
-        "removed_chars": ends[0] - starts[0],
+        "removed_chars": e_pos - s_pos,
         "preserved_human_chars": len(cleaned),
         "preview_after": cleaned,
     }
@@ -300,28 +320,57 @@ def import_v1_store(
             protected_preserved = 0
             legacy_to_v2: dict[str, tuple[str, int, str]] = {}  # legacy_id -> (claim_id, version, scope_id)
             scopes_by_branch: dict[str, Scope] = {}  # D-R5-11: cache scopes per unique branch!
+            created_in_this_run: set[tuple[str, str]] = set()  # D-R6-03 & D-R7-01: ONLY aliases created in THIS run!
 
             with v2_store.transaction():
                 for row in v1_rows:
-                    legacy_id = str(row.get("id") or "")
-                    if not legacy_id:
+                    raw_legacy_id = str(row.get("id") or "")
+                    if not raw_legacy_id:
                         if row.get("protected"):
                             raise MigrationError("Malformed protected V1 row with missing id.")
                         skipped.append({"legacy_id": None, "reason": "missing_id"})
                         continue
 
-                    branch = str(row.get("branch") or "main")
+                    # B6-SEC-08: Redact secrets in V1 `id`, `branch`, and `supersedes_id` before persistence!
+                    legacy_id, sec_lid = claims.redact_secrets(raw_legacy_id)
+                    if sec_lid:
+                        legacy_id = f"{legacy_id}_{sha256_text(raw_legacy_id)[:8]}"
+                    raw_branch = str(row.get("branch") or "main")
+                    branch, sec_br = claims.redact_secrets(raw_branch)
                     scope = scopes_by_branch.get(branch)
                     if scope is None:
                         scope = v2_store.ensure_scope(worktree, branch, snap_tok, index_state="partial")
                         scopes_by_branch[branch] = scope
-                    claim_id = f"legacy.{source_store_ns}.{legacy_id}"
 
-                    # Check idempotency via legacy_alias (D4-17, D4-18, D-R5-09A & D-R5-09B):
+                    # D-R6-08: Disambiguate duplicate `legacy_id` across DIFFERENT branches so Branch 2's
+                    # distinct text is NEVER overwritten with Branch 1's text!
+                    alias_lookup_id = legacy_id
+                    claim_id = f"legacy.{source_store_ns}.{legacy_id}"
                     existing_alias = v2_store.conn.execute(
-                        "SELECT claim_id, version FROM legacy_alias WHERE source_store = ? AND legacy_id = ?",
-                        (source_store_ns, legacy_id),
+                        "SELECT claim_id, version, meta_json FROM legacy_alias WHERE source_store = ? AND legacy_id = ?",
+                        (source_store_ns, alias_lookup_id),
                     ).fetchone()
+                    if existing_alias is not None:
+                        ex_meta = {}
+                        try:
+                            ex_meta = json.loads(existing_alias["meta_json"] or "{}")
+                        except ValueError:
+                            ex_meta = {}
+                        ex_branch = str(ex_meta.get("v1_branch") or "main")
+                        if ex_branch != branch:
+                            # Different branch sharing the same V1 `id`: use branch-qualified alias & claim_id!
+                            br_tag = sha256_text(branch)[:8]
+                            alias_lookup_id = f"{legacy_id}@{br_tag}"
+                            claim_id = f"legacy.{source_store_ns}.{legacy_id}.{br_tag}"
+                            existing_alias = v2_store.conn.execute(
+                                "SELECT claim_id, version, meta_json FROM legacy_alias WHERE source_store = ? AND legacy_id = ?",
+                                (source_store_ns, alias_lookup_id),
+                            ).fetchone()
+
+                    batch_key = (branch, alias_lookup_id)
+                    is_in_batch_dup = batch_key in created_in_this_run
+
+                    # Check idempotency via legacy_alias (D4-17, D4-18, D-R5-09A/B, D-R6-03 & D-R7-01):
                     if existing_alias is not None:
                         ex_cid = existing_alias["claim_id"]
                         ex_ver = int(existing_alias["version"])
@@ -331,9 +380,16 @@ def import_v1_store(
                             "SELECT state, pinned FROM active WHERE scope_id = ? AND claim_id = ? AND version = ?",
                             (scope.id, ex_cid, ex_ver),
                         ).fetchone()
-                        # D-R5-09B: If duplicate V1 id had Row 1 `abandoned` (`retired`) and Row 2 is
-                        # `active, protected=1`, create a new live version with Row 2's protected content!
-                        if ex_act is not None and ex_act["state"] == "retired" and row_pinned and v2_state_ex != "retired":
+                        # D-R5-09B & D-R6-03: ONLY rescue an in-batch duplicate V1 row (Row 1 abandoned +
+                        # Row 2 active protected); NEVER resurrect a claim that was corrected or explicitly
+                        # retired in V2 AFTER migration!
+                        if (
+                            is_in_batch_dup
+                            and ex_act is not None
+                            and ex_act["state"] == "retired"
+                            and row_pinned
+                            and v2_state_ex != "retired"
+                        ):
                             raw_t2 = str(row.get("text") or "").strip()
                             clean_t2, _ = claims.redact_secrets(raw_t2)
                             max_v_row = v2_store.conn.execute(
@@ -351,11 +407,11 @@ def import_v1_store(
                                     if n2 and (repo_root / n2).is_file():
                                         rs2.append(f"{n2}::{qn2}")
                             cond2 = {"scope": f"migrated from V1 branch:{branch}", "exception": None, "symbols": rs2, "files": rf2}
-                            ev2 = f"ev_leg_{source_store_ns}_{legacy_id}_v{new_v}"
+                            ev2 = f"ev_leg_{source_store_ns}_{alias_lookup_id}_v{new_v}"
                             v2_store.conn.execute(
                                 "INSERT OR IGNORE INTO evidence(id, kind, origin, source_digest, excerpt, observed_at) "
                                 "VALUES (?, 'legacy', ?, ?, ?, ?)",
-                                (ev2, f"v1:{source_store_ns}:{legacy_id}:dup_protected", sha256_text(clean_t2), clean_t2[:240], now_ms()),
+                                (ev2, f"v1:{source_store_ns}:{alias_lookup_id}:dup_protected", sha256_text(clean_t2), clean_t2[:240], now_ms()),
                             )
                             v2_store.conn.execute(
                                 "INSERT INTO claim(id, version, kind, wording, predicate_json, conditions_json, "
@@ -379,27 +435,27 @@ def import_v1_store(
                                 v2_store.conn.execute(
                                     "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                                     "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                    (scope.id, rk2, f"file:{f2}", f"legacy:{legacy_id}"),
+                                    (scope.id, rk2, f"file:{f2}", f"legacy:{alias_lookup_id}"),
                                 )
                             for s2 in rs2:
                                 v2_store.conn.execute(
                                     "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                                     "VALUES (?, ?, ?, 'binds', 'exact', ?)",
-                                    (scope.id, rk2, f"symbol:{s2}", f"legacy:{legacy_id}"),
+                                    (scope.id, rk2, f"symbol:{s2}", f"legacy:{alias_lookup_id}"),
                                 )
                                 if "::" in s2:
                                     v2_store.conn.execute(
                                         "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                                         "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                        (scope.id, rk2, f"file:{s2.split('::', 1)[0]}", f"legacy:{legacy_id}"),
+                                        (scope.id, rk2, f"file:{s2.split('::', 1)[0]}", f"legacy:{alias_lookup_id}"),
                                     )
                             v2_store.conn.execute(
                                 "UPDATE legacy_alias SET version = ? WHERE source_store = ? AND legacy_id = ?",
-                                (new_v, source_store_ns, legacy_id),
+                                (new_v, source_store_ns, alias_lookup_id),
                             )
                             already_imported += 1
                             protected_preserved += 1
-                            legacy_to_v2[legacy_id] = (ex_cid, new_v, scope.id)
+                            legacy_to_v2[raw_legacy_id] = (ex_cid, new_v, scope.id)
                             continue
                         if ex_act is None:
                             v2_store.conn.execute(
@@ -421,34 +477,34 @@ def import_v1_store(
                                     v2_store.conn.execute(
                                         "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                                         "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                        (scope.id, rk_ex, f"file:{rf}", f"legacy:{legacy_id}"),
+                                        (scope.id, rk_ex, f"file:{rf}", f"legacy:{alias_lookup_id}"),
                                     )
                                 for rs in c_ex.get("symbols") or []:
                                     v2_store.conn.execute(
                                         "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                                         "VALUES (?, ?, ?, 'binds', 'exact', ?)",
-                                        (scope.id, rk_ex, f"symbol:{rs}", f"legacy:{legacy_id}"),
+                                        (scope.id, rk_ex, f"symbol:{rs}", f"legacy:{alias_lookup_id}"),
                                     )
                                     # D-R5-09A: Also insert `binds_file` for symbol-only rules on 2nd worktree!
                                     if "::" in rs:
                                         v2_store.conn.execute(
                                             "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                                             "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                            (scope.id, rk_ex, f"file:{rs.split('::', 1)[0]}", f"legacy:{legacy_id}"),
+                                            (scope.id, rk_ex, f"file:{rs.split('::', 1)[0]}", f"legacy:{alias_lookup_id}"),
                                         )
                             eff_pin = row_pinned
                         else:
                             eff_pin = int(ex_act["pinned"])
-                            if row_pinned and not eff_pin:
+                            if row_pinned and not eff_pin and ex_act["state"] != "retired":
                                 v2_store.conn.execute(
                                     "UPDATE active SET pinned = 1 WHERE scope_id = ? AND claim_id = ? AND version = ?",
                                     (scope.id, ex_cid, ex_ver),
                                 )
                                 eff_pin = 1
                         already_imported += 1
-                        if row_pinned and eff_pin == 1:
+                        if row_pinned and (eff_pin == 1 or ex_act is not None):
                             protected_preserved += 1
-                        legacy_to_v2[legacy_id] = (ex_cid, ex_ver, scope.id)
+                        legacy_to_v2[raw_legacy_id] = (ex_cid, ex_ver, scope.id)
                         continue
 
                     v2_kind, v2_state, skip_reason = _map_v1_row(row)
@@ -504,8 +560,10 @@ def import_v1_store(
                                 created_ms = now_ms()
                     clean_author, sec_auth = claims.redact_secrets(str(row.get("author") or ""))
                     clean_source, sec_src = claims.redact_secrets(str(row.get("source") or ""))
+                    raw_sup = row.get("supersedes_id")
+                    clean_sup, sec_sup = (claims.redact_secrets(str(raw_sup)) if raw_sup is not None else (None, False))
                     legacy_meta = {
-                        "legacy_id": legacy_id,
+                        "legacy_id": alias_lookup_id,
                         "source_store": source_store_ns,
                         "v1_kind": row.get("kind"),
                         "v1_status": row.get("status"),
@@ -514,10 +572,10 @@ def import_v1_store(
                         "v1_source": clean_source,
                         "v1_evidence": row.get("evidence") or "stated",
                         "v1_uses": row.get("uses") or 0,
-                        "v1_supersedes_id": row.get("supersedes_id"),
+                        "v1_supersedes_id": clean_sup,
                         "v1_blob_shas": blob_shas,
                         "v1_protected": bool(pinned),
-                        "had_secret_redacted": bool(had_sec or sec_auth or sec_src or sec_fl or sec_sl or sec_bs),
+                        "had_secret_redacted": bool(had_sec or sec_auth or sec_src or sec_fl or sec_sl or sec_bs or sec_lid or sec_br or sec_sup),
                     }
                     conditions = {
                         "scope": f"migrated from V1 branch:{branch}",
@@ -529,8 +587,8 @@ def import_v1_store(
                         "legacy_meta": legacy_meta,
                     }
 
-                    ev_id = f"ev_leg_{source_store_ns}_{legacy_id}"
-                    ev_origin = f"v1:{source_store_ns}:{legacy_id}:{clean_author or 'unknown'}"
+                    ev_id = f"ev_leg_{source_store_ns}_{alias_lookup_id}"
+                    ev_origin = f"v1:{source_store_ns}:{alias_lookup_id}:{clean_author or 'unknown'}"
                     v2_store.conn.execute(
                         "INSERT OR IGNORE INTO evidence(id, kind, origin, source_digest, excerpt, observed_at) "
                         "VALUES (?, 'legacy', ?, ?, ?, ?)",
@@ -552,8 +610,9 @@ def import_v1_store(
                     v2_store.conn.execute(
                         "INSERT INTO legacy_alias(source_store, legacy_id, claim_id, version, meta_json) "
                         "VALUES (?, ?, ?, 1, ?)",
-                        (source_store_ns, legacy_id, claim_id, canonical_json(legacy_meta)),
+                        (source_store_ns, alias_lookup_id, claim_id, canonical_json(legacy_meta)),
                     )
+                    created_in_this_run.add(batch_key)
 
                     # Bind resolved files AND resolved symbols in dep graph (D-05 & D4-19)!
                     rule_key = f"rule:{claim_id}@1"
@@ -565,20 +624,20 @@ def import_v1_store(
                         v2_store.conn.execute(
                             "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                             "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                            (scope.id, rule_key, f"file:{rf}", f"legacy:{legacy_id}"),
+                            (scope.id, rule_key, f"file:{rf}", f"legacy:{alias_lookup_id}"),
                         )
                     for rs in resolved_symbols:
                         v2_store.conn.execute(
                             "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                             "VALUES (?, ?, ?, 'binds', 'exact', ?)",
-                            (scope.id, rule_key, f"symbol:{rs}", f"legacy:{legacy_id}"),
+                            (scope.id, rule_key, f"symbol:{rs}", f"legacy:{alias_lookup_id}"),
                         )
                         if "::" in rs:
                             fp = rs.split("::", 1)[0]
                             v2_store.conn.execute(
                                 "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                                 "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                (scope.id, rule_key, f"file:{fp}", f"legacy:{legacy_id}"),
+                                (scope.id, rule_key, f"file:{fp}", f"legacy:{alias_lookup_id}"),
                             )
                     for ua in unbound_anchors:
                         # D4-19: Never prefix `::` symbol anchors as `file:`!
@@ -589,26 +648,27 @@ def import_v1_store(
                         v2_store.conn.execute(
                             "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                             "VALUES (?, ?, ?, ?, 'unknown', ?)",
-                            (scope.id, rule_key, ua_key, ua_role, f"legacy_unbound:{legacy_id}"),
+                            (scope.id, rule_key, ua_key, ua_role, f"legacy_unbound:{alias_lookup_id}"),
                         )
 
-                    legacy_to_v2[legacy_id] = (claim_id, 1, scope.id)
+                    legacy_to_v2[raw_legacy_id] = (claim_id, 1, scope.id)
                     imported_new += 1
 
-                # Preserve unresolved conflict pairs from V1 (B4-SEC-PATH-09: redact anchor!)
+                # Preserve unresolved conflict pairs from V1 (B4-SEC-PATH-09 & H03: redact anchor, preserve cross-branch conflicts explicitly!)
                 conflicts_imported = 0
                 for c in v1_conflicts:
                     a_id = str(c.get("a") or "")
                     b_id = str(c.get("b") or "")
                     if a_id in legacy_to_v2 and b_id in legacy_to_v2:
                         ca, va, sa = legacy_to_v2[a_id]
-                        cb, vb, _ = legacy_to_v2[b_id]
+                        cb, vb, sb = legacy_to_v2[b_id]
                         clean_anchor, _ = claims.redact_secrets(str(c.get("anchor") or ""))
+                        prefix_c = "v1_conflict" if sa == sb else "v1_cross_branch_conflict"
                         v2_store.conn.execute(
                             "INSERT OR IGNORE INTO conflict_pair("
                             "scope_id, claim_a, version_a, claim_b, version_b, reason, resolved, created_at) "
                             "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
-                            (sa, ca, va, cb, vb, f"v1_conflict:{clean_anchor}", now_ms()),
+                            (sa, ca, va, cb, vb, f"{prefix_c}:{clean_anchor}", now_ms()),
                         )
                         conflicts_imported += 1
 

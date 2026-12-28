@@ -50,24 +50,74 @@ HOST_CONTRACT_INSTRUCTION = """\
 _PATCH_FILE_PATTERNS = [
     re.compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$", re.MULTILINE),
     re.compile(r"^\*\*\*\s+Move\s+to:\s*(.+?)\s*$", re.MULTILINE),
-    re.compile(r"^\+\+\+\s+(?:b/)?([^\s\t]+)", re.MULTILINE),
-    re.compile(r"^---\s+(?:a/)?([^\s\t]+)", re.MULTILINE),
+    re.compile(r"^\+\+\+\s+(.+?)(?:\t.*)?$", re.MULTILINE),
+    re.compile(r"^---\s+(.+?)(?:\t.*)?$", re.MULTILINE),
 ]
 
 
 def parse_apply_patch_paths(command_text: str) -> list[str]:
-    """Extract affected relative file paths from Codex `apply_patch` text without executing it."""
+    """Extract affected relative file paths from Codex `apply_patch` text without executing it (RT6-C14)."""
     if not command_text:
         return []
     found: list[str] = []
-    for pat in _PATCH_FILE_PATTERNS:
+    for idx, pat in enumerate(_PATCH_FILE_PATTERNS):
         for m in pat.finditer(command_text):
             raw = m.group(1).strip().strip("'\"")
+            if idx == 2 and raw.startswith("b/"):
+                raw = raw[2:]
+            elif idx == 3 and raw.startswith("a/"):
+                raw = raw[2:]
             if not raw or raw == "/dev/null":
                 continue
             if raw not in found:
                 found.append(raw)
     return found
+
+
+def _resolve_hook_path(raw_path: str, repo_root: Path, invoke_dir: Optional[Path] = None) -> Optional[str]:
+    """Resolve a relative hook path against `invoke_dir` first when invoked from a subdirectory (RT6-C07)."""
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if not p.is_absolute() and invoke_dir is not None and invoke_dir.resolve() != repo_root.resolve():
+        sub_norm = gitmeta.normalize_rel_path(str(invoke_dir / raw_path), repo_root)
+        root_norm = gitmeta.normalize_rel_path(raw_path, repo_root)
+        if sub_norm and (repo_root / sub_norm).exists():
+            return sub_norm
+        if root_norm and (repo_root / root_norm).exists():
+            return root_norm
+        if sub_norm:
+            return sub_norm
+    return gitmeta.normalize_rel_path(raw_path, repo_root)
+
+
+_NON_CODE_SHELL_EXTS = frozenset({
+    ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".pyc", ".pyo", ".so", ".dylib",
+    ".bin", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".gz", ".tar",
+})
+
+
+def _extract_shell_candidate_paths(command: str, repo_root: Path, invoke_dir: Optional[Path] = None) -> list[str]:
+    """Best-effort, non-executing extraction of existing repo-relative source file paths referenced in a Bash command (RT6-C08 / RT7-C06)."""
+    if not command:
+        return []
+    import shlex
+    cands: list[str] = []
+    try:
+        toks = shlex.split(command)
+    except ValueError:
+        toks = re.findall(r"[^\s'\"`<>|;&]+", command)
+    extra_toks = re.findall(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}", command)
+    for raw in [*toks, *extra_toks]:
+        cleaned = raw.strip().strip("'\"`,;:()[]{}")
+        if not cleaned or cleaned.startswith("-"):
+            continue
+        if Path(cleaned).suffix.lower() in _NON_CODE_SHELL_EXTS:
+            continue
+        norm = _resolve_hook_path(cleaned, repo_root, invoke_dir)
+        if norm and (repo_root / norm).is_file() and norm not in cands:
+            cands.append(norm)
+    return cands
 
 
 def decode_claude_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]:
@@ -89,6 +139,7 @@ def decode_claude_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any
                 paths.append(ed["file_path"])
 
     ambiguous_shell = tool_name.lower() in ("bash", "shell", "terminal")
+    command_text = str(tool_input.get("command") or "")
     if ev_low in ("sessionstart", "session_start"):
         kind = "session_start"
     elif ev_low in ("userpromptsubmit", "user_prompt_submit", "user_prompt"):
@@ -112,6 +163,7 @@ def decode_claude_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any
         "turn_ref": str(raw.get("turn_ref") or raw.get("turn_id") or f"{session_id}.{now_ms()}"),
         "prompt": str(raw.get("prompt") or raw.get("user_prompt") or ""),
         "tool_name": tool_name,
+        "command": command_text,
         "paths": list(dict.fromkeys(paths)),
         "is_read": is_read,
         "is_write": is_write,
@@ -168,6 +220,7 @@ def decode_codex_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]
         "turn_ref": str(raw.get("turn_ref") or raw.get("turn_id") or f"{session_id}.{now_ms()}"),
         "prompt": str(raw.get("prompt") or raw.get("input") or ""),
         "tool_name": tool_name,
+        "command": cmd_text,
         "paths": list(dict.fromkeys(paths)),
         "is_read": is_read,
         "is_write": is_write,
@@ -185,10 +238,12 @@ def process_host_event(
     event: dict[str, Any],
     *,
     budget_chars: int = config.DEFAULT_CONTEXT_CHARS,
+    invoke_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Handle one decoded host event without ever launching a model check or paid LLM."""
     kind = event["kind"]
-    session_id = event["session_id"]
+    # B6-SEC-04: Redact secrets in `session_id` before persisting to `hook_delivery` or `read_observation`!
+    session_id, _ = claims.redact_secrets(str(event["session_id"]))
 
     if kind == "session_start":
         # C16: Reconcile committed HEAD advances AND working-tree edits/renames on session start!
@@ -213,7 +268,8 @@ def process_host_event(
 
     if kind == "user_prompt":
         prompt_text = event.get("prompt", "")
-        turn_ref = event["turn_ref"]
+        # B6-SEC-03a: Redact secrets in `turn_ref` before persisting or echoing!
+        turn_ref, had_tr_secret = claims.redact_secrets(str(event["turn_ref"]))
         clean_prompt, had_secret = claims.redact_secrets(prompt_text)
         try:
             digest = store.register_turn(scope.id, turn_ref, "user", clean_prompt)
@@ -228,28 +284,32 @@ def process_host_event(
             "host": event["host"],
             "turn_ref": turn_ref,
             "turn_digest": digest,
-            "secret_redacted": had_secret,
+            "secret_redacted": had_secret or had_tr_secret,
             "rejected_immutable_conflict": rejected_conflict,
             "checker_launched": False,
         }
 
     if kind == "pre_edit":
         norm_paths = [
-            p for p in (gitmeta.normalize_rel_path(x, repo_root) for x in event.get("paths") or [])
+            p for p in (_resolve_hook_path(x, repo_root, invoke_dir) for x in event.get("paths") or [])
             if p
         ]
-        if not norm_paths:
+        cmd_str = str(event.get("command") or "")
+        is_ambig_shell = bool(event.get("ambiguous_shell", False))
+        if not norm_paths and is_ambig_shell and cmd_str:
+            norm_paths = _extract_shell_candidate_paths(cmd_str, repo_root, invoke_dir)
+        if not norm_paths and not is_ambig_shell:
             return {
                 "event": "pre_edit",
                 "host": event["host"],
                 "delivered": False,
                 "reason": "no_target_files_resolved",
-                "ambiguous_shell": event.get("ambiguous_shell", False),
+                "ambiguous_shell": False,
             }
         delivered_blocks: list[dict[str, Any]] = []
         skipped_dedup: list[str] = []
-        # Req 5, RT12 & C4-02: Reconcile committed & external working-tree writers before delivering pre-edit context!
-        # Reload `scope` even on reconciliation error (and mark dirty) so stale `index_state='current'` is NEVER served!
+        # Req 5, RT12, C4-02 & RT6-C08: Reconcile committed & external working-tree writers before delivering
+        # pre-edit context — INCLUDING on `PreToolUse(Bash)`!
         reconcile_gap: Optional[str] = None
         try:
             from . import worker as worker_mod
@@ -264,6 +324,61 @@ def process_host_event(
             scope = store.get_scope(scope.id) or Scope(
                 id=scope.id, worktree=scope.worktree, ref=scope.ref, snapshot=scope.snapshot, index_state="dirty"
             )
+        if not norm_paths and is_ambig_shell:
+            ctx = context.query_context(
+                store,
+                scope,
+                repo_root=repo_root,
+                query=cmd_str or event.get("prompt") or None,
+                budget_chars=budget_chars,
+            )
+            if not ctx["items"]:
+                ctx = context.query_context(
+                    store,
+                    scope,
+                    repo_root=repo_root,
+                    budget_chars=budget_chars,
+                )
+            if reconcile_gap and reconcile_gap not in ctx["gaps"]:
+                ctx["gaps"].append(reconcile_gap)
+            # RT7-C09: Enforce per-session `hook_delivery` deduplication for `<shell>` Bash fallback too!
+            rcpt_obj = store.get_receipt(ctx["receipt"], kind="receipt") if ctx.get("receipt") else None
+            app_sig = rcpt_obj["payload"].get("applicable_signature") if rcpt_obj else None
+            shell_target_key = f"shell:{sha256_text(cmd_str)[:16]}"
+            shell_sig = sha256_text(
+                canonical_json({
+                    "snapshot": scope.snapshot,
+                    "items": [(it["claim_id"], it["version"], it["state"], it.get("evidence_summary")) for it in ctx["items"]],
+                    "overflow_count": ctx.get("overflow_count", 0),
+                    "applicable_signature": app_sig,
+                    "gaps": ctx["gaps"],
+                })
+            )
+            prev_sh = store.conn.execute(
+                "SELECT delivery_digest FROM hook_delivery WHERE scope_id = ? AND session_id = ? AND target_key = ?",
+                (scope.id, session_id, shell_target_key),
+            ).fetchone()
+            if prev_sh is not None and prev_sh["delivery_digest"] == shell_sig:
+                skipped_dedup.append("<shell>")
+            elif ctx["items"] or ctx["gaps"]:
+                with store.transaction():
+                    store.conn.execute(
+                        "INSERT INTO hook_delivery(scope_id, session_id, target_key, delivery_digest, delivered_at) "
+                        "VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(scope_id, session_id, target_key) DO UPDATE SET "
+                        "delivery_digest=excluded.delivery_digest, delivered_at=excluded.delivered_at",
+                        (scope.id, session_id, shell_target_key, shell_sig, now_ms()),
+                    )
+                delivered_blocks.append({"file": "<shell>", "context": ctx})
+            return {
+                "event": "pre_edit",
+                "host": event["host"],
+                "delivered": bool(delivered_blocks),
+                "blocks": delivered_blocks,
+                "deduplicated_files": skipped_dedup,
+                "ambiguous_shell": True,
+                "checker_launched": False,
+            }
         for rel in norm_paths:
             if (repo_root / rel).is_file():
                 if store.get_node(scope.id, f"file:{rel}") is None:
@@ -273,7 +388,7 @@ def process_host_event(
                 scope,
                 repo_root=repo_root,
                 file_path=rel,
-                query=event.get("prompt") or None,
+                query=(event.get("prompt") or (cmd_str if is_ambig_shell else None)) or None,
                 budget_chars=budget_chars,
             )
             if reconcile_gap and reconcile_gap not in ctx["gaps"]:
@@ -319,7 +434,7 @@ def process_host_event(
 
     if kind == "post_tool":
         norm_paths = [
-            p for p in (gitmeta.normalize_rel_path(x, repo_root) for x in event.get("paths") or [])
+            p for p in (_resolve_hook_path(x, repo_root, invoke_dir) for x in event.get("paths") or [])
             if p
         ]
         if event.get("is_read") and norm_paths:
@@ -453,11 +568,21 @@ def _claude_hooks_config() -> dict[str, Any]:
 def _codex_hooks_config() -> dict[str, Any]:
     return {
         "hooks": {
-            "SessionStart": [{"type": "command", "command": "omni-memory hook codex SessionStart"}],
-            "UserPromptSubmit": [{"type": "command", "command": "omni-memory hook codex UserPromptSubmit"}],
-            "PreToolUse": [{"matcher": "apply_patch|shell", "type": "command", "command": "omni-memory hook codex PreToolUse"}],
-            "PostToolUse": [{"matcher": "apply_patch|shell|read_file", "type": "command", "command": "omni-memory hook codex PostToolUse"}],
-            "Stop": [{"type": "command", "command": "omni-memory hook codex Stop"}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "omni-memory hook codex SessionStart"}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "omni-memory hook codex UserPromptSubmit"}]}],
+            "PreToolUse": [
+                {
+                    "matcher": "apply_patch|shell",
+                    "hooks": [{"type": "command", "command": "omni-memory hook codex PreToolUse"}],
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "apply_patch|shell|read_file",
+                    "hooks": [{"type": "command", "command": "omni-memory hook codex PostToolUse"}],
+                }
+            ],
+            "Stop": [{"hooks": [{"type": "command", "command": "omni-memory hook codex Stop"}]}],
         }
     }
 
@@ -754,8 +879,10 @@ def remove_host_adapter(
     if not rows:
         return {"host": host, "dry_run": dry_run, "removed": [], "preserved": [], "message": "No active recorded V2 adapter install."}
 
+    # D-R6-11: Plan all removals & backup every file BEFORE mutating disk so read-only targets roll back atomically!
     removed: list[str] = []
     preserved: list[str] = []
+    planned_ops: list[tuple[str, Path, Optional[str], Optional[str]]] = []
     for r in rows:
         target = Path(r["target_path"])
         try:
@@ -765,9 +892,7 @@ def remove_host_adapter(
             continue
         meta = json.loads(r["meta_json"])
         if not target.is_file():
-            if not dry_run:
-                with store.transaction():
-                    store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+            planned_ops.append((r["id"], target, "db_only", None))
             continue
 
         cur_text = target.read_text(encoding="utf-8")
@@ -794,50 +919,58 @@ def remove_host_adapter(
                     data["hooks"] = new_hooks
                 else:
                     data.pop("hooks", None)
-            if not dry_run:
-                if not data and not meta.get("existed"):
-                    target.unlink()
-                else:
-                    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-                with store.transaction():
-                    store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+            if not data and not meta.get("existed"):
+                planned_ops.append((r["id"], target, "unlink", None))
+            else:
+                planned_ops.append((r["id"], target, "write", json.dumps(data, indent=2) + "\n"))
             removed.append(str(target))
         else:
-            # Static instruction file (Req 14 & D-11):
-            # - If created solely by us and unmodified, unlink it.
-            # - Otherwise strip ONLY our unmodified single well-formed V2 marker block, preserving user prose/edits!
             cur_sha = sha256_text(cur_text)
             start_m = "<!-- OMNI-MEMORY-V2:START -->"
             end_m = "<!-- OMNI-MEMORY-V2:END -->"
             expected_block_sha = meta.get("block_sha256") or sha256_text(HOST_CONTRACT_INSTRUCTION.strip())
             if cur_sha == r["installed_sha256"] and not meta.get("existed"):
-                if not dry_run:
-                    target.unlink()
-                    with store.transaction():
-                        store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+                planned_ops.append((r["id"], target, "unlink", None))
                 removed.append(str(target))
             elif cur_text.count(start_m) == 1 and cur_text.count(end_m) == 1 and cur_text.find(start_m) < cur_text.find(end_m):
                 s_pos = cur_text.find(start_m)
                 e_pos = cur_text.find(end_m) + len(end_m)
                 block_text = cur_text[s_pos:e_pos].strip()
                 if sha256_text(block_text) != expected_block_sha:
-                    # User modified inside our marker block -> preserve user edits!
                     preserved.append(f"{target}:modified_by_user_preserved")
                     continue
                 before = cur_text[:s_pos].rstrip()
                 after = cur_text[e_pos:].lstrip()
                 cleaned = "\n\n".join(part for part in (before, after) if part)
                 cleaned = (cleaned + "\n") if cleaned else ""
-                if not dry_run:
-                    if not cleaned and not meta.get("existed"):
-                        target.unlink()
-                    else:
-                        target.write_text(cleaned, encoding="utf-8")
-                    with store.transaction():
-                        store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (r["id"],))
+                if not cleaned and not meta.get("existed"):
+                    planned_ops.append((r["id"], target, "unlink", None))
+                else:
+                    planned_ops.append((r["id"], target, "write", cleaned))
                 removed.append(str(target))
             else:
                 preserved.append(f"{target}:modified_by_user_preserved")
+
+    if not dry_run and planned_ops:
+        backups: list[tuple[Path, bytes]] = []
+        try:
+            for _, target, action, new_text in planned_ops:
+                if action in ("write", "unlink") and target.is_file():
+                    backups.append((target, target.read_bytes()))
+                if action == "unlink":
+                    target.unlink()
+                elif action == "write" and new_text is not None:
+                    target.write_text(new_text, encoding="utf-8")
+        except OSError:
+            for bpath, bbytes in reversed(backups):
+                try:
+                    bpath.write_bytes(bbytes)
+                except OSError:
+                    pass
+            raise
+        with store.transaction():
+            for row_id, _, _, _ in planned_ops:
+                store.conn.execute("UPDATE adapter_install SET active = 0 WHERE id = ?", (row_id,))
 
     return {"host": host, "dry_run": dry_run, "removed": removed, "preserved": preserved}
 
@@ -905,24 +1038,23 @@ def _handle_hook_cli_inner(args: argparse.Namespace) -> int:
             return 0
 
     decoded = decode_codex_payload(event_hint, payload_obj) if host == "codex" else decode_claude_payload(event_hint, payload_obj)
-    root = gitmeta.worktree_root(Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd())
+    invoke_dir = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd()
+    root = gitmeta.worktree_root(invoke_dir)
     settings = config.load_settings(store_dir=getattr(args, "store_dir", None))
     db_path, repo_id = store_path_for_repo(root, settings)
     with V2Store(db_path, repo_root=root, repo_id=repo_id) as store:
         ref = gitmeta.current_ref(root)
         snap = gitmeta.snapshot_token(root)
         scope = store.ensure_scope(root, ref, snap, index_state="partial")
-        out = process_host_event(store, scope, root, decoded, budget_chars=settings.context_chars)
+        out = process_host_event(store, scope, root, decoded, budget_chars=settings.context_chars, invoke_dir=invoke_dir)
         envelope: dict[str, Any] = {"contract": CONTRACT_VERSION, "data": out}
-        # Req 14: Emit host-compatible delivery envelope (`hookSpecificOutput` for Claude Code, `systemMessage` for Codex)
+        # Req 14: Emit host-compatible delivery envelope (`hookSpecificOutput.additionalContext` for BOTH Claude & Codex)
         additional_ctx = _render_host_additional_context(out)
-        if host == "claude" and event_hint:
+        if host in ("claude", "codex") and event_hint:
             envelope["hookSpecificOutput"] = {
                 "hookEventName": event_hint,
                 "additionalContext": additional_ctx,
             }
-        elif host == "codex" and additional_ctx:
-            envelope["systemMessage"] = additional_ctx
         sys.stdout.write(json.dumps(envelope, ensure_ascii=False) + "\n")
     return 0
 
@@ -937,7 +1069,9 @@ def _render_host_additional_context(out: dict[str, Any]) -> str:
             ctx = blk.get("context") or {}
             for it in ctx.get("items") or []:
                 if it.get("expand_before_relying"):
-                    exc = f" (Exception: {it['exception']})" if it.get("exception") else ""
+                    exc = f" (Exception: {it['exception']})" if it.get("exception") else (
+                        " (Has exception — expand before relying)" if it.get("has_exception") else ""
+                    )
                     lines.append(f"- [{it['claim_id']} v{it['version']}] {it['notice']}{exc}")
                 else:
                     exc = f" (Exception: {it['exception']})" if it.get("exception") else ""
@@ -945,17 +1079,26 @@ def _render_host_additional_context(out: dict[str, Any]) -> str:
                         f"- [{it['claim_id']} v{it['version']} {it['authority']}/{it['state']}] "
                         f"{it['wording']}{exc} — {it['evidence_summary']}"
                     )
-                # D4-09: Always surface counterexample witness steps & active disputes in host additionalContext!
+                # D4-09 & D-R6-06: Always surface counterexample witness steps & active disputes in host
+                # additionalContext — INCLUDING when `expand_before_relying=True`!
                 w = it.get("witness")
+                ws = it.get("witness_summary")
                 if isinstance(w, dict):
                     steps = w.get("steps") or []
                     step_names = [str(s.get("action") or s.get("binding") or "") for s in steps if isinstance(s, dict)]
                     vprop = w.get("violated_property") or w.get("property") or ""
                     w_summary = " -> ".join(s for s in step_names if s) or canonical_json(w)[:160]
                     lines.append(f"  Counterexample witness ({vprop}): {w_summary}")
+                elif isinstance(ws, dict):
+                    vprop = ws.get("violated_property") or ""
+                    acts = " -> ".join(str(a) for a in (ws.get("actions") or []) if a)
+                    lines.append(f"  Counterexample witness ({vprop}): {acts or 'see claim detail'}")
+                elif it.get("has_witness"):
+                    lines.append("  Counterexample witness present — expand claim before relying")
                 disputes = it.get("disputes") or []
-                if disputes:
-                    lines.append(f"  Disputes: {len(disputes)} open conflict(s)")
+                dcount = len(disputes) if disputes else int(it.get("disputes_count") or 0)
+                if dcount:
+                    lines.append(f"  Disputes: {dcount} open conflict(s)")
             if ctx.get("overflow_count"):
                 lines.append(
                     f"  Overflow: {ctx['overflow_count']} additional obligation(s) not shown — "

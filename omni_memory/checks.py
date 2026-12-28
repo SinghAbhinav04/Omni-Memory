@@ -373,8 +373,9 @@ def run_compiled_check(
         total_ms += t_ms
         parsed = parse_tlc_output(t_out, t_rc, t_to, source_map=compiled.source_map)
 
-        # 3. Positive-control non-vacuity reachability check (independent of safety verdict!)
+        # 3. Positive-control non-vacuity & per-action reachability checks (independent of safety verdict!)
         trigger_reachable: Optional[bool] = None
+        dead_actions: list[str] = []
         if check_non_vacuity and parsed["verdict"] == "complete":
             rem_r = max(2, budget_s - int(total_ms / 1000))
             r_argv = [
@@ -393,6 +394,27 @@ def run_compiled_check(
             if not trigger_reachable:
                 parsed["verdict"] = "partial"
                 parsed["termination"] = "vacuous_no_step_reachable"
+            elif isinstance(compiled.action_reach_cfgs, dict) and compiled.action_reach_cfgs:
+                # RT6-A02 / RT6-A03: Verify EVERY action in a multi-action model can actually fire within
+                # `steps < max_steps` so a single unrelated firing action can never mask dead/buggy actions!
+                for aname, acfg in compiled.action_reach_cfgs.items():
+                    apath = work / f"{compiled.module_name}_Reach_{aname}.cfg"
+                    apath.write_text(acfg, encoding="utf-8")
+                    rem_a = max(2, budget_s - int(total_ms / 1000))
+                    a_argv = [
+                        java, *jvm_opts, "-cp", jar,
+                        "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
+                        "-config", apath.name, tla_file.name,
+                    ]
+                    a_rc, a_out, a_to, a_ms = _run_process_tree(a_argv, cwd=work, env=env, timeout_s=rem_a)
+                    total_ms += a_ms
+                    a_parsed = parse_tlc_output(a_out, a_rc, a_to, source_map=compiled.source_map)
+                    inv_nm = f"ActionUnreached_{aname}"
+                    if not (a_parsed["verdict"] == "counterexample" and a_parsed.get("violated_property") == inv_nm):
+                        dead_actions.append(aname)
+                if dead_actions:
+                    parsed["verdict"] = "partial"
+                    parsed["termination"] = "dead_action_unreachable"
         elif parsed["verdict"] == "counterexample":
             trigger_reachable = True
 
@@ -424,6 +446,7 @@ def run_compiled_check(
                 "sany_ok": True,
                 "coverage_mode": "full",
                 "trigger_reachable": trigger_reachable,
+                "dead_actions": dead_actions,
                 "states_generated": parsed["states_generated"],
                 "distinct_states": parsed["distinct_states"],
                 "queue_remaining": parsed["queue_remaining"],

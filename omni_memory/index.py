@@ -97,6 +97,11 @@ _NON_PY_SQL_DML_RE = re.compile(
     r"(?:[`\"'\[]?[A-Za-z_][A-Za-z0-9_]*[`\"'\]]?\.)?[`\"'\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"'\]]?",
     re.IGNORECASE,
 )
+_NON_PY_SQL_DYN_RE = re.compile(
+    r"\b(?:UPDATE(?:\s+OR\s+\w+)?|INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|DELETE\s+FROM)\s+"
+    r"(?:\$\{|\{\s*[A-Za-z_]|['\"`]\s*\+|\$+[A-Za-z_]|%[sd])",
+    re.IGNORECASE,
+)
 _NON_PY_SQL_READ_RE = re.compile(
     r"\bFROM\s+(?:[`\"'\[]?[A-Za-z_][A-Za-z0-9_]*[`\"'\]]?\.)?[`\"'\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"'\]]?",
     re.IGNORECASE,
@@ -249,13 +254,21 @@ def index_single_file(
         )
         if lang in UNSUPPORTED_CODE_LANGS and role in ("source", "generated", "vendor"):
             prov = f"index:{norm}"
-            # C-R5-08: Strip SQL block/line comments before extracting table names so `UPDATE /* c */ pool` matches!
-            scan_text = effects._strip_sql_comments(text) if lang == "sql" else text
+            # C-R5-08, RT6-C13 & RT7-C08: Strip language-appropriate line comments (`//` in JS/TS/C-family
+            # BEFORE SQL stripping so `// don't` never corrupts `in_sq`, plus `/* ... */` and SQL `--`)!
+            if lang == "sql":
+                scan_text = effects._strip_sql_comments(text)
+            else:
+                no_slash_line = re.sub(r"(?<!:)//[^\r\n]*", " ", text)
+                no_block = re.sub(r"/\*[\s\S]*?\*/", " ", no_slash_line)
+                scan_text = re.sub(r"--[^\r\n]*", " ", no_block)
             write_tbls: set[str] = set()
             for m in _NON_PY_SQL_DML_RE.finditer(scan_text):
                 tbl = (m.group(1) or "").lower()
                 if tbl and tbl.upper() not in effects._SQL_RESERVED:
                     write_tbls.add(tbl)
+            if _NON_PY_SQL_DYN_RE.search(scan_text):
+                write_tbls.add("dynamic")
             read_tbls: set[str] = set()
             if lang == "sql":
                 for m in _NON_PY_SQL_READ_RE.finditer(scan_text):
@@ -278,6 +291,12 @@ def index_single_file(
                     "VALUES (?, ?, ?, 'reads', 'possible', ?)",
                     (scope.id, file_key, res_key, prov),
                 )
+        # RT6-C15: Re-confirm file-only rule bindings when file is indexed
+        store.conn.execute(
+            "UPDATE dep SET resolution = 'exact' "
+            "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND role IN ('binds', 'binds_file') AND dependency = ?",
+            (scope.id, file_key),
+        )
     return {
         "changed": True,
         "cache_hit": False,
@@ -313,6 +332,13 @@ def _clear_file_nodes_and_edges(store: V2Store, scope_id: str, rel_path: str) ->
 def _remove_file_projection(store: V2Store, scope_id: str, rel_path: str) -> None:
     with store.transaction():
         _clear_file_nodes_and_edges(store, scope_id, rel_path)
+        # RT6-C15: Also downgrade file-only rule bindings (`file:<rel_path>`) to `unknown` when the file is deleted!
+        store.conn.execute(
+            "UPDATE dep SET resolution = 'unknown' "
+            "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND role IN ('binds', 'binds_file') "
+            "AND dependency = ? AND resolution = 'exact'",
+            (scope_id, f"file:{rel_path}"),
+        )
         # C21: Prune incoming `calls` edges targeting deleted symbols in this file!
         store.conn.execute(
             "DELETE FROM dep WHERE scope_id = ? AND role = 'calls' AND dependency LIKE ?",
@@ -345,6 +371,12 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
             "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(scope_id, key) DO UPDATE SET digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
             (scope_id, file_key, fx.digest, fx.rel_path, canonical_json(file_facts)),
+        )
+        # RT6-C15: Re-confirm file-only bindings when file exists
+        store.conn.execute(
+            "UPDATE dep SET resolution = 'exact' "
+            "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND role IN ('binds', 'binds_file') AND dependency = ?",
+            (scope_id, file_key),
         )
 
         # If syntax error: invalidate current published targets depending on this file (keep historical results!)
@@ -386,6 +418,8 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                 "bases": sym.bases,
                 "class_attr_defaults": sym.class_attr_defaults,
                 "self_exec_aliases": sym.self_exec_aliases,
+                "property_attrs": sym.property_attrs,
+                "init_attr_values": sym.init_attr_values,
                 "is_pure_passthrough_wrapper": sym.is_pure_passthrough_wrapper,
                 "extractor_version": effects.EXTRACTOR_VERSION,
             }
@@ -459,6 +493,8 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                     )
 
             # Intra-file call edges (exact only when unambiguous!)
+            local_by_qual = {s.qualname: s.symbol_key for s in fx.symbols}
+            local_kind_by_key = {s.symbol_key: s.kind for s in fx.symbols}
             for cname in sym.calls:
                 short = cname.split(".")[-1]
                 targets = local_by_name.get(short, [])
@@ -468,6 +504,17 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                         "VALUES (?, ?, ?, 'calls', 'exact', ?)",
                         (scope_id, sym.symbol_key, targets[0], prov),
                     )
+                    # RT6-C10: Instantiating a local class links to `__init__`/`__enter__`/`__exit__`/`__call__`!
+                    if local_kind_by_key.get(targets[0]) == "class":
+                        cls_qn = targets[0].split("::", 1)[1]
+                        for dunder in ("__init__", "__enter__", "__exit__", "__call__"):
+                            dk = local_by_qual.get(f"{cls_qn}.{dunder}")
+                            if dk and dk != sym.symbol_key:
+                                store.conn.execute(
+                                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                    "VALUES (?, ?, ?, 'calls', 'possible', ?)",
+                                    (scope_id, sym.symbol_key, dk, prov),
+                                )
                 elif len(targets) > 1:
                     for tgt in targets:
                         if tgt != sym.symbol_key:
@@ -476,6 +523,17 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                                 "VALUES (?, ?, ?, 'calls', 'possible', ?)",
                                 (scope_id, sym.symbol_key, tgt, prov),
                             )
+            # RT6-C12: Intra-file callback/dispatch table references (`HANDLERS = {"go": inner_write}`)!
+            for rname in sym.referenced_names:
+                if "." in rname:
+                    continue
+                for tgt in local_by_name.get(rname, []):
+                    if tgt != sym.symbol_key:
+                        store.conn.execute(
+                            "INSERT OR IGNORE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'calls', 'possible', ?)",
+                            (scope_id, sym.symbol_key, tgt, prov),
+                        )
 
 
 def _resolve_import_module_to_file(
@@ -552,7 +610,9 @@ def link_cross_file_calls(
     class_methods_writes: dict[tuple[str, str], list[tuple[str, list[str]]]] = {}
     class_methods_by_name: dict[str, dict[str, list[str]]] = {}  # cls_name -> method_name -> [sym_key]
     class_defaults_by_key: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}  # (rel_path, cls_name) -> (sym_key, defaults)
+    class_defaults_by_name: dict[str, dict[str, Any]] = {}  # cls_name -> defaults
     class_exec_aliases_by_name: dict[str, set[str]] = {}  # cls_name -> {self_exec_alias}
+    class_props_by_name: dict[str, tuple[str, set[str]]] = {}  # cls_name -> (sym_key, {prop_attr})
     sym_facts_by_key: dict[str, tuple[str, dict[str, Any]]] = {}
     sym_by_short_name: dict[str, list[str]] = {}
 
@@ -573,8 +633,12 @@ def link_cross_file_calls(
                     class_bases[(p, qn)] = list(facts["bases"])
                 if facts.get("class_attr_defaults"):
                     class_defaults_by_key[(p, qn)] = (sr["key"], dict(facts["class_attr_defaults"]))
+                    class_defaults_by_name.setdefault(qn, {}).update(facts["class_attr_defaults"])
                 if facts.get("self_exec_aliases"):
                     class_exec_aliases_by_name.setdefault(qn, set()).update(facts["self_exec_aliases"])
+                if facts.get("property_attrs"):
+                    prev_sk, prev_ps = class_props_by_name.get(qn, (sr["key"], set()))
+                    class_props_by_name[qn] = (prev_sk, prev_ps | set(facts["property_attrs"]))
             elif "." in qn:
                 cls_nm, meth_nm = qn.rsplit(".", 1)
                 class_methods_by_name.setdefault(cls_nm, {}).setdefault(meth_nm, []).append(sr["key"])
@@ -614,6 +678,34 @@ def link_cross_file_calls(
                 found = _resolve_exported_symbol(tgt_f, orig_name, seen)
                 if found:
                     return found
+        return None
+
+    # RT6-C12: Recursive aliased submodule re-export resolver (`from . import db as sub_alias` in `pkg/__init__.py`)!
+    def _resolve_exported_module(file_path: str, name: str, seen: set[tuple[str, str]]) -> Optional[str]:
+        if (file_path, name) in seen:
+            return None
+        seen.add((file_path, name))
+        for imp in file_imports.get(file_path) or []:
+            mod = str(imp.get("module") or "")
+            orig_name = str(imp.get("name") or "")
+            asname = str(imp.get("asname") or orig_name)
+            imp_kind = str(imp.get("kind") or ("from" if orig_name != mod else "import"))
+            if asname != name:
+                continue
+            if imp_kind == "import":
+                tgt_f = _resolve_import_module_to_file(mod, file_path, indexed_py_files)
+                if tgt_f:
+                    return tgt_f
+            else:
+                sub_mod = f"{mod}{orig_name}" if mod.endswith(".") else (f"{mod}.{orig_name}" if mod else orig_name)
+                sub_f = _resolve_import_module_to_file(sub_mod, file_path, indexed_py_files)
+                if sub_f:
+                    return sub_f
+                tgt_f = _resolve_import_module_to_file(mod, file_path, indexed_py_files)
+                if tgt_f:
+                    found_m = _resolve_exported_module(tgt_f, orig_name, seen)
+                    if found_m:
+                        return found_m
         return None
 
     paths_to_link = set(target_paths) if target_paths is not None else indexed_py_files
@@ -734,6 +826,11 @@ def link_cross_file_calls(
                         sym_found = _resolve_exported_symbol(tgt_file, name, set())
                         if sym_found:
                             direct_alias[asname] = sym_found
+                            continue
+                        # RT6-C12: Follow aliased submodule re-export (`from . import db as sub_alias`)!
+                        reexp_mod = _resolve_exported_module(tgt_file, name, set())
+                        if reexp_mod:
+                            mod_alias[asname] = reexp_mod
                             continue
                     sub_mod = f"{mod}.{name}" if mod and not mod.endswith(".") else f"{mod}{name}"
                     sub_file = _resolve_import_module_to_file(sub_mod, rel_path, indexed_py_files)
@@ -895,6 +992,25 @@ def link_cross_file_calls(
                         added += 1
                         if caller_is_prod:
                             called_fixture_or_example_syms.add(tgt_key)
+                        # RT6-C10: When calling/instantiating an imported class (`with PoolGuard(conn):` or
+                        # `u = PoolUpdater(conn); u()`), link `__init__`, `__enter__`, `__exit__`, `__call__`!
+                        tgt_info = sym_facts_by_key.get(tgt_key)
+                        if tgt_info and tgt_info[1].get("kind") == "class":
+                            t_cls_file, t_cls_facts = tgt_info
+                            t_cls_qn = str(t_cls_facts.get("qualname") or "")
+                            cls_chain = [t_cls_qn] + sorted(_ancestor_classes(t_cls_file, t_cls_qn))
+                            for c_nm in cls_chain:
+                                for dunder in ("__init__", "__enter__", "__exit__", "__call__"):
+                                    for d_sk in class_methods_by_name.get(c_nm, {}).get(dunder, []):
+                                        if d_sk != sym_key:
+                                            store.conn.execute(
+                                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                                "VALUES (?, ?, ?, 'calls', 'possible', ?)",
+                                                (scope_id, sym_key, d_sk, prov),
+                                            )
+                                            added += 1
+                                            if caller_is_prod:
+                                                called_fixture_or_example_syms.add(d_sk)
 
         # C4-21: If a production `source` file imports/calls a symbol in an `example`/`fixture` file,
         # emit that symbol's resource `writes` / `unresolved_writer` edges so it is never silently blind!
@@ -956,13 +1072,16 @@ def link_cross_file_calls(
                                 "VALUES (?, ?, ?, 'writes', 'exact', ?)",
                                 (scope_id, anc_key, sym_key, prov),
                             )
-            # C-R5-04: Subclass class-body default overrides (`class AdminPool(Pool): pending = 10`) ->
+            # C-R5-04 & RT6-A09: Subclass class-body default overrides (`class AdminPool(Pool): pending = 10`
+            # OR `class ZeroCapPool(BasePool): capacity = 0` when ancestor had a different default!) ->
             # flag ancestor `field:attr.<Anc>.<attr>` as an unresolved/overriding writer!
             if (sub_path, sub_cls) in class_defaults_by_key and file_roles_map.get(sub_path, "source") in ("source", "generated", "vendor"):
                 sub_cls_sk, sub_defs = class_defaults_by_key[(sub_path, sub_cls)]
                 for attr_nm, dval in sub_defs.items():
-                    if dval != 0:
-                        for anc in ancestor_names:
+                    for anc in ancestor_names:
+                        anc_defs = class_defaults_by_name.get(anc) or {}
+                        differs_from_anc = (attr_nm in anc_defs and anc_defs[attr_nm] != dval)
+                        if dval != 0 or differs_from_anc:
                             anc_key = f"field:attr.{anc}.{attr_nm}"
                             _ensure_resource_node(store, scope_id, anc_key, {"kind": "state_field"})
                             store.conn.execute(
@@ -970,6 +1089,31 @@ def link_cross_file_calls(
                                 "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
                                 (scope_id, anc_key, sub_cls_sk, prov),
                             )
+            # RT6-A05 / RT6-C04: Propagate inherited `@property`/`@setter` descriptors along class hierarchy!
+            for anc in ancestor_names:
+                anc_prop_entry = class_props_by_name.get(anc)
+                if anc_prop_entry:
+                    anc_prop_sk, anc_props = anc_prop_entry
+                    for pattr in anc_props:
+                        sub_pkey = f"field:attr.{sub_cls}.{pattr}"
+                        _ensure_resource_node(store, scope_id, sub_pkey, {"kind": "state_field"})
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
+                            (scope_id, sub_pkey, anc_prop_sk, prov),
+                        )
+            sub_prop_entry = class_props_by_name.get(sub_cls)
+            if sub_prop_entry:
+                sub_prop_sk, sub_props = sub_prop_entry
+                for pattr in sub_props:
+                    for anc in ancestor_names:
+                        anc_pkey = f"field:attr.{anc}.{pattr}"
+                        _ensure_resource_node(store, scope_id, anc_pkey, {"kind": "state_field"})
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
+                            (scope_id, anc_pkey, sub_prop_sk, prov),
+                        )
             # 2) P-A05c: Ancestor writes -> Subclass fields (catches `BasePool.bypass_confirm` mutating
             #    an attribute `ChildPool.hold` only reads!)
             # 3) C4-07: Sibling-base mixin writes (`class AdminPool(BumpMixin, Pool): pass`) -> co-inherited
@@ -1147,6 +1291,7 @@ def index_repository(
     python_files = 0
     other_code_files = 0
     skipped_external = 0
+    skipped_paths: list[str] = []
     truncated = len(ordered) > max_files
 
     for rel in ordered[:max_files]:
@@ -1154,6 +1299,7 @@ def index_repository(
         if res.get("skipped"):
             if res.get("skipped") in ("out_of_root", "too_large", "read_error"):
                 skipped_external += 1
+                skipped_paths.append(rel)
             continue
         indexed += 1
         if res.get("cache_hit"):
@@ -1165,6 +1311,9 @@ def index_repository(
             python_files += 1
         elif lang in UNSUPPORTED_CODE_LANGS:
             other_code_files += 1
+
+    # RT6-C01: Persist skipped large/symlink/unreadable paths so subsequent edits NEVER promote `partial` -> `current`!
+    store.set_meta(f"scope_skipped_files:{scope.id}", sorted(set(skipped_paths)))
 
     # C-R5-01: Discover and index local `.gitignore`d Python modules imported by production files at `init`!
     if not truncated:

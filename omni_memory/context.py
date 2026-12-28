@@ -405,6 +405,38 @@ def _find_related_keys(
                 if endpoint.startswith("field:") or endpoint.startswith("resource:"):
                     resources.add(endpoint)
 
+    # RT6-C09 & RT7-C07: Bridge `field:attr.<Class>.<attr>` <-> `field:attr.*.<attr>` AND
+    # `field:state.<NAME>` <-> `field:attr.*.<NAME>` / `field:state.<NAME>.*` so external attribute
+    # mutators, module globals (`state.PENDING += 1`), and dict `.setdefault`/`.pop` link bidirectionally!
+    for ep in list(resources):
+        if ep.startswith("field:attr."):
+            parts = ep.split(".")
+            if len(parts) >= 3:
+                attr_nm = parts[-1]
+                if parts[1] == "*":
+                    for cr in store.conn.execute(
+                        "SELECT key FROM node WHERE scope_id = ? AND key LIKE ?",
+                        (scope.id, f"field:attr.%.{attr_nm}"),
+                    ).fetchall():
+                        resources.add(cr["key"])
+                    resources.add(f"field:state.{attr_nm}")
+                else:
+                    resources.add(f"field:attr.*.{attr_nm}")
+                    resources.add(f"field:state.{attr_nm}")
+        elif ep.startswith("field:state."):
+            sparts = ep.split(".")
+            if len(sparts) == 2:
+                resources.add(f"field:attr.*.{sparts[1]}")
+            elif len(sparts) == 3:
+                if sparts[2] == "*":
+                    for cr in store.conn.execute(
+                        "SELECT key FROM node WHERE scope_id = ? AND key LIKE ?",
+                        (scope.id, f"field:state.{sparts[1]}.%"),
+                    ).fetchall():
+                        resources.add(cr["key"])
+                else:
+                    resources.add(f"field:state.{sparts[1]}.*")
+
     resource_linked_keys: set[str] = set(resources) | (expanded_actors - direct_keys)
     shared_writers: list[dict[str, Any]] = []
     if resources:
@@ -431,21 +463,26 @@ def _find_related_keys(
     return direct_keys, resource_linked_keys, shared_writers
 
 
-def _item_char_cost(item: dict[str, Any]) -> int:
-    parts = [
-        item.get("claim_id", ""),
-        item.get("wording", ""),
-        item.get("scope", ""),
-        str(item.get("exception") or ""),
-        item.get("evidence_summary", ""),
-    ]
-    if item.get("witness"):
-        parts.append(canonical_json(item["witness"])[:300])
-    return sum(len(p) for p in parts) + 48
+def _extract_custom_conditions(item: dict[str, Any]) -> dict[str, Any]:
+    """Preserve non-empty custom activation/condition metadata (e.g. `extra`, `activation_scope`, `reason`) in compact items."""
+    raw = item.get("conditions")
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(raw.get("extra"), dict) and raw["extra"]:
+        out.update(raw["extra"])
+    elif raw.get("extra") not in (None, "", [], {}):
+        out["extra"] = raw["extra"]
+    for k in ("activation_scope", "reason", "distinguishing_case"):
+        v = raw.get(k)
+        if v not in (None, "", [], {}):
+            out[k] = v
+    return out
 
 
 def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dict[str, Any]:
-    """Never truncate negation or exceptions. If over budget, return ID + expand flag + compact warning metadata (D4-09)."""
+    """Never truncate negation, exceptions, or activation conditions. If over budget, emit compact pointer (D4-09)."""
+    custom_conds = _extract_custom_conditions(item)
     if expand_required:
         out_c: dict[str, Any] = {
             "claim_id": item["claim_id"],
@@ -456,6 +493,7 @@ def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dic
             "pinned": item["pinned"],
             "expand_before_relying": True,
             "has_exception": bool(item.get("exception")),
+            "has_conditions": bool(custom_conds),
             "has_witness": bool(item.get("witness")),
             "disputes_count": len(item.get("disputes") or []),
             "notice": "Mandatory rule exceeds context budget; run `omni-memory context --claim "
@@ -471,7 +509,12 @@ def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dic
                 "actions": steps[:6],
             }
         return out_c
-    return {
+    slim_ev = [
+        {k: ev[k] for k in ("id", "kind", "origin", "excerpt") if k in ev and ev[k] is not None}
+        for ev in (item.get("evidence") or [])[:2]
+        if isinstance(ev, dict)
+    ]
+    out: dict[str, Any] = {
         "claim_id": item["claim_id"],
         "version": item["version"],
         "kind": item["kind"],
@@ -483,7 +526,7 @@ def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dic
         "pinned": item["pinned"],
         "symbols": item["symbols"],
         "files": item["files"],
-        "evidence": item["evidence"][:3],
+        "evidence": slim_ev,
         "model_status": _slim_stage(item["model_status"]),
         "trace_status": _slim_stage(item["trace_status"]),
         "evidence_summary": item["evidence_summary"],
@@ -493,6 +536,14 @@ def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dic
         "unresolved_writers": item["unresolved_writers"],
         "snapshot": item["snapshot"],
     }
+    if custom_conds:
+        out["conditions"] = custom_conds
+    return out
+
+
+def _item_char_cost(item: dict[str, Any], *, expand_required: bool = False) -> int:
+    """Measure true serialized JSON size of the emitted item so `used_chars` matches serialized `items` JSON."""
+    return len(canonical_json(_compact_item(item, expand_required=expand_required)))
 
 
 def _slim_stage(st: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -515,7 +566,7 @@ def _applicable_signature(
     items: list[dict[str, Any]],
     shared_writers: list[dict[str, Any]],
 ) -> str:
-    """Digest over all applicable obligations, verdicts, disputes, and shared writers (Req 8)."""
+    """Digest over all applicable obligations, verdicts, dispute identities, and shared writers (Req 8 / D-R6-09)."""
     sig_doc = {
         "items": sorted(
             (
@@ -524,7 +575,19 @@ def _applicable_signature(
                 it["state"],
                 (it.get("model_status") or {}).get("published") if isinstance(it.get("model_status"), dict) else None,
                 (it.get("trace_status") or {}).get("published") if isinstance(it.get("trace_status"), dict) else None,
-                len(it.get("disputes") or []),
+                tuple(
+                    sorted(
+                        (
+                            str(d.get("claim_a") or ""),
+                            int(d.get("version_a") or 0),
+                            str(d.get("claim_b") or ""),
+                            int(d.get("version_b") or 0),
+                            str(d.get("reason") or ""),
+                        )
+                        for d in (it.get("disputes") or [])
+                        if isinstance(d, dict)
+                    )
+                ),
                 tuple(sorted(it.get("unresolved_writers") or [])),
             )
             for it in items
@@ -774,22 +837,25 @@ def query_context(
             or (it.get("model_status") or {}).get("verdict") == "counterexample"
             or it["state"] == "disputed"
         )
-        cost = _item_char_cost(it)
+        compact_full = _compact_item(it, expand_required=False)
+        cost = len(canonical_json(compact_full)) + (1 if selected else 2)
         if len(selected) >= max_items:
             overflow.append(it)
             continue
         if used_chars + cost > budget_chars:
-            if is_mandatory and (not selected or used_chars + 120 <= budget_chars):
-                # Never truncate negation or exceptions: emit compact expand-before-relying pointer
-                # AND include in overflow so `--cursor` can retrieve the full untruncated rule!
-                selected.append(_compact_item(it, expand_required=True))
+            compact_ptr = _compact_item(it, expand_required=True)
+            ptr_cost = len(canonical_json(compact_ptr)) + (1 if selected else 2)
+            if is_mandatory and (not selected or used_chars + ptr_cost <= budget_chars):
+                # Never truncate negation, exceptions, or activation conditions: emit compact
+                # expand-before-relying pointer AND include in overflow for `--cursor`!
+                selected.append(compact_ptr)
                 selected_full.append(it)
                 overflow.append(it)
-                used_chars += 120
+                used_chars += ptr_cost
             else:
                 overflow.append(it)
             continue
-        selected.append(_compact_item(it, expand_required=False))
+        selected.append(compact_full)
         selected_full.append(it)
         used_chars += cost
 
@@ -798,6 +864,10 @@ def query_context(
     input_digests = _input_digests_for_receipt(store, scope, selected_full + overflow, norm_file, repo_root)
     app_sig = _applicable_signature(ordered, shared_writers)
     if overflow:
+        max_ver_by_claim: dict[str, int] = {}
+        for it in ordered:
+            cid_k = it["claim_id"]
+            max_ver_by_claim[cid_k] = max(max_ver_by_claim.get(cid_k, 0), int(it["version"]))
         cursor_token = store.put_receipt(
             scope.id,
             "cursor",
@@ -808,6 +878,7 @@ def query_context(
                 "symbol": norm_symbol,
                 "query": query,
                 "applicable_signature": app_sig,
+                "max_ver_by_claim": max_ver_by_claim,
                 "file_digests": input_digests,
                 "remaining": [
                     {"claim_id": it["claim_id"], "version": it["version"], "state": it["state"], "pinned": int(it["pinned"])}
@@ -952,11 +1023,16 @@ def resume_cursor(
             stale_reason = "obligations_changed_pull_fresh_context"
 
     if not stale:
+        # D-R6-01: Compare against `max_ver_by_claim` (highest version already present at cursor creation time!)
+        # instead of `entry["version"]` so an already-existing disputed `v2` alongside `v1 (active)` NEVER
+        # permanently deadlocks cursor pagination!
+        max_seen_map = payload.get("max_ver_by_claim") or {}
         for entry in payload.get("remaining") or []:
+            baseline_ver = int(max_seen_map.get(entry["claim_id"], entry["version"]))
             newer = store.conn.execute(
                 "SELECT 1 FROM active WHERE scope_id = ? AND claim_id = ? AND version > ? "
                 "AND state IN ('active','disputed','candidate') LIMIT 1",
-                (scope.id, entry["claim_id"], int(entry["version"])),
+                (scope.id, entry["claim_id"], baseline_ver),
             ).fetchone()
             if newer is not None:
                 stale = True
@@ -1045,6 +1121,10 @@ def revalidate_receipt(
         if rec_res.get("drifted_paths"):
             for dp in rec_res["drifted_paths"]:
                 mismatches.append(f"repo_drifted:{dp}")
+
+    # D-R6-09: Detect `index_state` degradation (`current -> partial` / `dirty` / `unsupported`)!
+    if payload.get("index_state") and payload["index_state"] != scope.index_state:
+        mismatches.append(f"index_state_changed:{payload['index_state']}->{scope.index_state}")
 
     # Check live file bytes (catches successive dirty edits!)
     if repo_root:

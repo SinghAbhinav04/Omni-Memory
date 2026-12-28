@@ -669,17 +669,28 @@ def _infer_return_slot_vars(
     slot_vars: list[Optional[str]] = [None] * arity
     used: set[str] = set()
 
-    # Pass 1: Anchor slots that return a bare parameter name on at least one branch (e.g. fallback `return confirmed, pending`)
+    # Pass 1: Anchor slots that return a bare parameter name on at least one branch
+    # (RT6-A04: NEVER anchor to a bare fallback param like `return floor` when non-bare branches
+    # mutate a DIFFERENT param like `return score - 1` without referencing `floor`!)
     for i in range(arity):
         bare_names = {elts[i] for _, elts, _ in raw_paths if isinstance(elts[i], str) and elts[i] in params}
         if len(bare_names) == 1:
             cand = next(iter(bare_names))
+            non_bare_id_sets = [
+                _expr_idents(elts[i]) & set(params)
+                for _, elts, _ in raw_paths
+                if not (isinstance(elts[i], str) and elts[i] in params)
+            ]
+            non_bare_with_params = [s for s in non_bare_id_sets if s]
+            if non_bare_with_params and not all(cand in s for s in non_bare_with_params):
+                continue
             if cand in used:
                 return None
             slot_vars[i] = cand
             used.add(cand)
 
-    # Pass 2: For remaining slots, check if a single unused parameter uniquely anchors all expressions in that slot
+    # Pass 2: For remaining slots, check if a single unused parameter uniquely anchors all expressions
+    # (or all non-bare mutating expressions, e.g. `score - 1` with fallback `return floor` -> `score`)
     for i in range(arity):
         if slot_vars[i] is not None:
             continue
@@ -691,6 +702,20 @@ def _infer_return_slot_vars(
             slot_vars[i] = cand
             used.add(cand)
             continue
+        non_bare_id_sets = [
+            _expr_idents(elts[i]) & set(params)
+            for _, elts, _ in raw_paths
+            if not (isinstance(elts[i], str) and elts[i] in params)
+        ]
+        non_bare_with_params = [s for s in non_bare_id_sets if s]
+        if non_bare_with_params:
+            nb_common = set.intersection(*non_bare_with_params)
+            nb_avail = nb_common - used
+            if len(nb_avail) == 1:
+                cand = next(iter(nb_avail))
+                slot_vars[i] = cand
+                used.add(cand)
+                continue
         # Pass 3: Fallback positional match ONLY when all slots are literals (e.g. enum/bool state machine
         # `def approve(status): if status == 'draft': return 'approved'`), no type clash, and arity <= len(params)
         if arity == 1 and params[0] not in used:
@@ -774,14 +799,77 @@ def _extract_param_defaults(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[
     return defaults_map
 
 
-def _extract_guarded_transition(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> Optional[dict[str, Any]]:
+def _extract_init_attr_values(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, Any]:
+    """Extract constant attribute initializers (`self.pending = 0`, `self.capacity = 5`) from `__init__` (RT6-A06 / RT7-A01).
+
+    Any conditional branch (`if`/`try`/`for`/`with`), `AugAssign` (`self.pending += 10`), or
+    non-constant RHS marks `__UNSAFE_INIT__` so synthesis refuses soundly instead of dropping mutations!
+    """
+    vals: dict[str, Any] = {}
+    body = list(fn.body)
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]
+    for st in body:
+        if isinstance(st, ast.Pass):
+            continue
+        if isinstance(st, ast.Assign):
+            for t in st.targets:
+                if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                    if isinstance(st.value, ast.Constant) and isinstance(st.value.value, (int, bool, str)):
+                        vals[t.attr] = st.value.value
+                    elif (
+                        isinstance(st.value, ast.UnaryOp)
+                        and isinstance(st.value.op, ast.USub)
+                        and isinstance(st.value.operand, ast.Constant)
+                        and isinstance(st.value.operand.value, int)
+                        and not isinstance(st.value.operand.value, bool)
+                    ):
+                        vals[t.attr] = -st.value.operand.value
+                    else:
+                        vals[t.attr] = "__NONCONST__"
+                        vals["__UNSAFE_INIT__"] = True
+                else:
+                    vals["__UNSAFE_INIT__"] = True
+        elif isinstance(st, ast.AnnAssign) and st.value is not None:
+            t = st.target
+            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
+                if isinstance(st.value, ast.Constant) and isinstance(st.value.value, (int, bool, str)):
+                    vals[t.attr] = st.value.value
+                else:
+                    vals[t.attr] = "__NONCONST__"
+                    vals["__UNSAFE_INIT__"] = True
+            else:
+                vals["__UNSAFE_INIT__"] = True
+        else:
+            # RT7-A01: `if`/`for`/`while`/`try`/`with`/`AugAssign`/calls inside `__init__` cannot be silently ignored!
+            vals["__UNSAFE_INIT__"] = True
+            for sub in ast.walk(st):
+                if isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == "self":
+                    vals[sub.attr] = "__NONCONST__"
+    return vals
+
+
+def _extract_guarded_transition(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    class_property_attrs: Optional[set[str]] = None,
+) -> Optional[dict[str, Any]]:
     """Sound exhaustive guarded-transition extractor for pure Python functions and class methods.
 
     Accounts for EVERY reachable control-flow branch (`if`, `elif`, `else`, and
     fallthrough). Only proven identity/no-op branches (`updates == {}`) are
     omitted; ALL mutating branches are preserved in `"branches"`. Any
-    unsupported expression, decorator, or namespace collision causes sound refusal (`None`).
+    unsupported expression, decorator, `@property` mutation, `__init__` constructor,
+    or namespace collision causes sound refusal (`None`).
     """
+    # RT6-A06: `__init__` is a constructor (folded into Init), NEVER a repeatable transition action!
+    if fn.name == "__init__":
+        return None
     # A-08: Arbitrary decorators can wrap/alter behavior completely -> sound refusal!
     for dec in fn.decorator_list:
         if not (isinstance(dec, ast.Name) and dec.id == "staticmethod"):
@@ -814,6 +902,9 @@ def _extract_guarded_transition(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> O
                     return None
                 self_attrs.add(n.attr)
         if self_attrs:
+            # RT6-A05 / RT6-C04: Refuse synthesis if method accesses any `@property` / `@setter` descriptor!
+            if class_property_attrs and (self_attrs & class_property_attrs):
+                return None
             # A-03: If a parameter shares a name with ANY `self.<attr>`, refuse cleanly to prevent collision!
             if set(params) & self_attrs:
                 return None
@@ -991,6 +1082,8 @@ class SymbolExtract:
     bases: list[str] = field(default_factory=list)
     class_attr_defaults: dict[str, Any] = field(default_factory=dict)
     self_exec_aliases: list[str] = field(default_factory=list)
+    property_attrs: list[str] = field(default_factory=list)
+    init_attr_values: dict[str, Any] = field(default_factory=dict)
     is_pure_passthrough_wrapper: bool = False
 
 
@@ -1262,15 +1355,27 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
     ) -> tuple[list[str], list[str], list[str], list[str], list[dict[str, Any]], list[dict[str, Any]], bool, bool, bool, bool]:
         local_strs: dict[str, Optional[str]] = dict(initial_strs)
         # A-R5-04: Pre-scan nested functions for `nonlocal q` so closure mutations invalidate `local_strs[q]`!
+        # RT6-C11: Also collect `global <name>` declarations AND imported symbol aliases (`from state import STATE as S`)!
         nonlocal_mutated: set[str] = set()
+        global_vars: set[str] = set()
         for top_s in stmts:
             for sub_n in ast.walk(top_s):
                 if isinstance(sub_n, ast.Nonlocal):
                     nonlocal_mutated.update(sub_n.names)
+                elif isinstance(sub_n, ast.Global):
+                    global_vars.update(sub_n.names)
         for nl_name in nonlocal_mutated:
             local_strs[nl_name] = None
 
+        imported_name_map: dict[str, str] = {}
+        for imp in imports:
+            if imp.get("kind") == "from" and imp.get("name") and imp.get("name") != "*":
+                as_nm = str(imp.get("asname") or imp.get("name"))
+                imported_name_map[as_nm] = str(imp["name"])
+
         exec_aliases: set[str] = set()
+        code_exec_aliases: set[str] = set()  # RT7-C02: `e = exec`, `e = builtins.eval`
+        db_var_aliases: set[str] = set()  # RT7-C03: `with Session() as s:`
         partial_exec_args: dict[str, Optional[ast.AST]] = {}
         exec_containers: set[str] = set()
         dynamic_sql_vars: set[str] = set()
@@ -1287,6 +1392,7 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
         saw_read_before_await = False
         saw_write_after_await = False
         in_tx = False
+        ever_in_tx = False
 
         def _add_write(key: str) -> None:
             nonlocal saw_write_after_await
@@ -1340,6 +1446,17 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
         def _record_target_write(tgt: ast.AST, rhs_node: Optional[ast.AST], in_branch: bool) -> None:
             for leaf in _iter_assign_targets(tgt):
                 if isinstance(leaf, ast.Name):
+                    # RT6-C11 & RT7-C07: Track `global X; X = ...` module-level state mutations (bridged to `attr.*`)!
+                    if leaf.id in global_vars:
+                        orig_g = imported_name_map.get(leaf.id, leaf.id)
+                        _add_write(f"field:state.{orig_g}")
+                        _add_write(f"field:attr.*.{orig_g}")
+                    # RT7-C02: Track aliased `exec`/`eval`/`compile` (`e = exec`, `e = builtins.eval`)!
+                    if (
+                        (isinstance(rhs_node, ast.Name) and rhs_node.id in ("exec", "eval", "compile"))
+                        or (isinstance(rhs_node, ast.Attribute) and rhs_node.attr in ("exec", "eval", "compile"))
+                    ):
+                        code_exec_aliases.add(leaf.id)
                     # Track aliased `.execute` (`run = conn.execute`, `fn = partial(conn.execute, q)`) (A-08 / C08 / C-R5-02)
                     if _is_exec_callable_expr_static(rhs_node):
                         exec_aliases.add(leaf.id)
@@ -1433,7 +1550,12 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                             _add_write(f"field:attr.*.{sk}")
                     elif isinstance(leaf.value, ast.Name):
                         sub_key = _subscript_key(leaf)
-                        _add_write(f"field:state.{leaf.value.id}.{sub_key}")
+                        canon_nm = imported_name_map.get(leaf.value.id, leaf.value.id)
+                        _add_write(f"field:state.{canon_nm}.{sub_key}")
+                    elif isinstance(leaf.value, ast.Attribute) and leaf.value.attr != "__dict__":
+                        # RT6-C11: Module-qualified subscript mutation `state.STATE['pending'] = 5`!
+                        sub_key = _subscript_key(leaf)
+                        _add_write(f"field:state.{leaf.value.attr}.{sub_key}")
 
         def _handle_sql_call(expr: ast.Call, sql_arg: ast.AST, shadowed: frozenset[str]) -> None:
             nonlocal saw_write_after_await
@@ -1540,6 +1662,11 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
             elif isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Load):
                 if expr.id not in referenced_names:
                     referenced_names.append(expr.id)
+                if expr.id in global_vars:
+                    orig_g = imported_name_map.get(expr.id, expr.id)
+                    for gkey in (f"field:state.{orig_g}", f"field:attr.*.{orig_g}"):
+                        if gkey not in state_reads:
+                            state_reads.append(gkey)
             elif isinstance(expr, ast.Attribute) and isinstance(expr.ctx, ast.Load):
                 # C-R5-06: Record dotted attribute chains (`db.hold`, `auth.require_auth`) in `referenced_names`!
                 full_attr = _extract_attr_name_str(expr)
@@ -1549,15 +1676,46 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                     key = f"field:attr.{class_name}.{expr.attr}"
                     if key not in state_reads:
                         state_reads.append(key)
-            elif isinstance(expr, ast.Subscript) and isinstance(expr.ctx, ast.Load) and isinstance(expr.value, ast.Name):
-                sub_key = _subscript_key(expr)
-                key = f"field:state.{expr.value.id}.{sub_key}"
-                if key not in state_reads:
-                    state_reads.append(key)
+            elif isinstance(expr, ast.Subscript) and isinstance(expr.ctx, ast.Load):
+                if isinstance(expr.value, ast.Name):
+                    sub_key = _subscript_key(expr)
+                    canon_nm = imported_name_map.get(expr.value.id, expr.value.id)
+                    key = f"field:state.{canon_nm}.{sub_key}"
+                    if key not in state_reads:
+                        state_reads.append(key)
+                elif isinstance(expr.value, ast.Attribute) and expr.value.attr != "__dict__":
+                    sub_key = _subscript_key(expr)
+                    key = f"field:state.{expr.value.attr}.{sub_key}"
+                    if key not in state_reads:
+                        state_reads.append(key)
             elif isinstance(expr, ast.Call):
                 cname = _call_name(expr)
                 if cname and cname not in calls:
                     calls.append(cname)
+                # RT6-C05 & RT7-C02: Direct, aliased, or `getattr(..., 'exec'|'eval'|'compile')` calls!
+                is_getattr_code_exec = (
+                    isinstance(expr.func, ast.Call)
+                    and isinstance(expr.func.func, ast.Name)
+                    and expr.func.func.id == "getattr"
+                    and len(expr.func.args) >= 2
+                    and isinstance(expr.func.args[1], ast.Constant)
+                    and expr.func.args[1].value in ("exec", "eval", "compile")
+                )
+                if (
+                    cname in ("exec", "eval", "compile", "builtins.exec", "builtins.eval", "builtins.compile")
+                    or (isinstance(expr.func, ast.Name) and expr.func.id in code_exec_aliases)
+                    or is_getattr_code_exec
+                ):
+                    unresolved_writers.append({
+                        "resource": "field:sql.dynamic",
+                        "reason": "dynamic_exec_eval",
+                        "line": getattr(expr, "lineno", default_line),
+                    })
+                    unresolved_writers.append({
+                        "resource": "field:attr.dynamic",
+                        "reason": "dynamic_exec_eval",
+                        "line": getattr(expr, "lineno", default_line),
+                    })
                 # C-R5-07: Inline `importlib.import_module("db").hold(...)` -> record `db.hold` in calls!
                 if isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Call):
                     inner_cn = _call_name(expr.func.value)
@@ -1664,9 +1822,41 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                                 "reason": "dynamic_dict_update",
                                 "line": getattr(expr, "lineno", default_line),
                             })
+                    elif isinstance(recv, ast.Name) or (isinstance(recv, ast.Attribute) and recv.attr != "__dict__"):
+                        # RT6-C11: Module/imported state dict `.update({'pending': 99})` or `state.STATE.update(...)`!
+                        base_nm = (
+                            imported_name_map.get(recv.id, recv.id)
+                            if isinstance(recv, ast.Name)
+                            else recv.attr
+                        )
+                        rec_k = False
+                        if expr.args and isinstance(expr.args[0], ast.Dict):
+                            for k_node in expr.args[0].keys:
+                                if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                                    _add_write(f"field:state.{base_nm}.{k_node.value}")
+                                    rec_k = True
+                        for kw in expr.keywords:
+                            if kw.arg:
+                                _add_write(f"field:state.{base_nm}.{kw.arg}")
+                                rec_k = True
+                        if not rec_k and (expr.args or expr.keywords):
+                            _add_write(f"field:state.{base_nm}.*")
+                # RT7-C07: Dict mutator methods `.setdefault(k, v)`, `.pop(k, ...)`, `.popitem()`, `.clear()`!
+                if isinstance(expr.func, ast.Attribute) and expr.func.attr in ("setdefault", "pop", "popitem", "clear"):
+                    recv = expr.func.value
+                    if isinstance(recv, ast.Name) or (isinstance(recv, ast.Attribute) and recv.attr != "__dict__"):
+                        base_nm = (
+                            imported_name_map.get(recv.id, recv.id)
+                            if isinstance(recv, ast.Name)
+                            else recv.attr
+                        )
+                        if expr.func.attr in ("setdefault", "pop") and expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+                            _add_write(f"field:state.{base_nm}.{expr.args[0].value}")
+                        else:
+                            _add_write(f"field:state.{base_nm}.*")
 
-                # Direct `.execute` / aliased `run(...)` / `self.run(...)` / `fns[0](...)` /
-                # `getattr(conn, m)(...)` / `partial(conn.execute, ...)()` (P-S04 / C4-06 / A-R5-06 / C-R5-02)
+                # Direct `.execute` / ORM driver exec (`exec_driver_sql`, `session.scalars`, `db.run`) / aliased `run(...)` /
+                # `self.run(...)` / `fns[0](...)` / `getattr(conn, m)(...)` / `partial(conn.execute, ...)()` (P-S04 / RT6-A08 / RT6-C06 / RT7-C03)
                 is_partial_exec = (
                     isinstance(expr.func, ast.Call)
                     and _call_name(expr.func) in ("partial", "functools.partial")
@@ -1687,11 +1877,11 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                 getattr_is_exec = False
                 if is_dynamic_getattr_call and isinstance(expr.func, ast.Call):
                     m_arg = expr.func.args[1]
-                    if isinstance(m_arg, ast.Constant) and m_arg.value in ("execute", "executemany", "executescript"):
+                    if isinstance(m_arg, ast.Constant) and m_arg.value in ("execute", "executemany", "executescript", "exec_driver_sql"):
                         getattr_is_exec = True
                     elif isinstance(m_arg, ast.Name):
                         m_val = local_strs.get(m_arg.id)
-                        if m_val in ("execute", "executemany", "executescript") or m_val is None:
+                        if m_val in ("execute", "executemany", "executescript", "exec_driver_sql") or m_val is None:
                             # Dynamic method name on a call with args: treat as potential SQL exec if arg looks SQL/unknown!
                             if expr.args and (
                                 _rhs_has_sql_dml_text(expr.args[0])
@@ -1699,8 +1889,24 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                                 or isinstance(expr.args[0], ast.Call)
                             ):
                                 getattr_is_exec = True
+                # RT6-C06 & RT7-C03: Detect DB driver / ORM SQL execution methods (`exec_driver_sql`, `scalars`,
+                # `with Session() as s: s.run(...)`, `my_repo.query(...)`, etc.)
+                _DB_RECV_NAMES = ("conn", "db", "cur", "cursor", "session", "sess", "tx", "engine", "sql", "sqlite", "pg", "repo")
+                is_orm_db_exec = False
+                if isinstance(expr.func, ast.Attribute):
+                    if expr.func.attr in (
+                        "execute", "executemany", "executescript", "exec_driver_sql",
+                        "exec_sql", "execute_sql", "raw_sql", "run_sql", "scalars", "scalar",
+                    ):
+                        is_orm_db_exec = True
+                    elif expr.func.attr in ("run", "raw", "exec", "query"):
+                        recv_s = (_extract_attr_name_str(expr.func.value) or "").lower()
+                        recv_tail = recv_s.split(".")[-1]
+                        is_db_alias = isinstance(expr.func.value, ast.Name) and expr.func.value.id in db_var_aliases
+                        if (is_db_alias or any(tok in recv_tail for tok in _DB_RECV_NAMES)) and (expr.args or expr.keywords):
+                            is_orm_db_exec = True
                 is_sql_exec = (
-                    (isinstance(expr.func, ast.Attribute) and expr.func.attr in ("execute", "executemany", "executescript"))
+                    is_orm_db_exec
                     or (isinstance(expr.func, ast.Name) and expr.func.id in exec_aliases)
                     or is_container_exec
                     or (
@@ -1730,6 +1936,15 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                                 break
                     if sql_arg is not None:
                         _handle_sql_call(expr, sql_arg, shadowed)
+                    elif any(kw.arg is None for kw in expr.keywords) or any(isinstance(a, ast.Starred) for a in expr.args):
+                        # RT6-A08: `db.execute(**payload)` or `db.execute(*args)` -> dynamic SQL unresolved writer!
+                        unresolved_writers.append({
+                            "resource": "field:sql.dynamic",
+                            "reason": "dynamic_sql_kwargs",
+                            "line": getattr(expr, "lineno", default_line),
+                        })
+                        if has_await:
+                            saw_write_after_await = True
                 else:
                     for call_arg in expr.args:
                         if _inspect_indirect_sql_arg(call_arg, expr, shadowed):
@@ -1740,7 +1955,7 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                                 break
 
         def _walk_stmt(stmt: ast.AST, in_branch: bool = False) -> None:
-            nonlocal has_await, saw_read_before_await, saw_write_after_await, in_tx
+            nonlocal has_await, saw_read_before_await, saw_write_after_await, in_tx, ever_in_tx
 
             # Nested functions/classes inside a function body (A-08 / C08):
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1801,8 +2016,12 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                     for ex, sh in _iter_shallow_exprs_with_shadow(item.context_expr, include_lambdas=True, yield_root=True):
                         _process_expr(ex, sh)
                     txt = ast.unparse(item.context_expr) if hasattr(ast, "unparse") else ""
-                    if any(k in txt.lower() for k in ("conn", "db", "tx", "transaction", "cursor")):
+                    if any(k in txt.lower() for k in ("conn", "db", "tx", "transaction", "cursor", "session", "engine")):
                         in_tx = True
+                        ever_in_tx = True
+                        # RT7-C03: Track `with Session() as s:` variable aliases!
+                        if isinstance(item.optional_vars, ast.Name):
+                            db_var_aliases.add(item.optional_vars.id)
                     # P-S03: Invalidate `local_strs` and record attr writes on `item.optional_vars`!
                     if item.optional_vars is not None:
                         _record_target_write(item.optional_vars, None, in_branch)
@@ -1839,6 +2058,20 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                 if isinstance(tgt, ast.Name):
                     # A-07: `sql += ...` invalidates literal string certainty!
                     local_strs[tgt.id] = None
+                    if tgt.id in global_vars:
+                        orig_g = imported_name_map.get(tgt.id, tgt.id)
+                        for gkey in (f"field:state.{orig_g}", f"field:attr.*.{orig_g}"):
+                            if gkey not in state_reads:
+                                state_reads.append(gkey)
+                            _add_write(gkey)
+                    if isinstance(stmt.op, ast.BitOr) and tgt.id not in dunder_dict_aliases:
+                        canon_nm = imported_name_map.get(tgt.id, tgt.id)
+                        if isinstance(stmt.value, ast.Dict):
+                            for k_node in stmt.value.keys:
+                                if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                                    _add_write(f"field:state.{canon_nm}.{k_node.value}")
+                        else:
+                            _add_write(f"field:state.{canon_nm}.*")
                     if tgt.id in dunder_dict_aliases:
                         _record_dunder_dict_merge(dunder_dict_aliases[tgt.id], stmt.value, getattr(stmt, "lineno", default_line))
                 elif isinstance(tgt, ast.Attribute):
@@ -1872,7 +2105,14 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                         _add_write(f"field:attr.*.{sk}" if not sk.startswith("*") else "field:attr.dynamic")
                     elif isinstance(tgt.value, ast.Name):
                         sub_key = _subscript_key(tgt)
-                        key = f"field:state.{tgt.value.id}.{sub_key}"
+                        canon_nm = imported_name_map.get(tgt.value.id, tgt.value.id)
+                        key = f"field:state.{canon_nm}.{sub_key}"
+                        if key not in state_reads:
+                            state_reads.append(key)
+                        _add_write(key)
+                    elif isinstance(tgt.value, ast.Attribute) and tgt.value.attr != "__dict__":
+                        sub_key = _subscript_key(tgt)
+                        key = f"field:state.{tgt.value.attr}.{sub_key}"
                         if key not in state_reads:
                             state_reads.append(key)
                         _add_write(key)
@@ -1916,13 +2156,14 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
 
         return (
             calls, referenced_names, state_reads, state_writes, sql_effects, unresolved_writers,
-            has_await, saw_read_before_await, saw_write_after_await, in_tx,
+            has_await, saw_read_before_await, saw_write_after_await, ever_in_tx,
         )
 
     def _visit_fn(
         fn: ast.FunctionDef | ast.AsyncFunctionDef,
         class_name: Optional[str],
         class_self_exec_aliases: Optional[set[str]] = None,
+        class_property_attrs: Optional[set[str]] = None,
     ) -> None:
         qual = f"{class_name}.{fn.name}" if class_name else fn.name
         is_async = isinstance(fn, ast.AsyncFunctionDef)
@@ -1951,6 +2192,18 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
             initial_self_exec_aliases=class_self_exec_aliases,
         )
 
+        # RT6-A05 / RT6-C04: If this method writes/reads a `@property` / `@setter` on its class,
+        # flag `unresolved_writer` so descriptor side-effects can NEVER produce a false safe model!
+        if class_name and class_property_attrs:
+            for pattr in sorted(class_property_attrs):
+                pkey = f"field:attr.{class_name}.{pattr}"
+                if pkey in state_writes or pkey in state_reads:
+                    unresolved_writers.append({
+                        "resource": pkey,
+                        "reason": "property_descriptor_access",
+                        "line": fn.lineno,
+                    })
+
         # C4-10: Incorporate resolved SQL effects & unresolved writers (which reflect module-level SQL
         # string constants!) into `sem_digest` so editing `ADMIN_SQL` invalidates peer writer digest!
         if sql_effects or unresolved_writers:
@@ -1971,7 +2224,8 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
         else:
             atomicity = "atomic"
 
-        gt = _extract_guarded_transition(fn) if not is_async else None
+        gt = _extract_guarded_transition(fn, class_property_attrs=class_property_attrs) if not is_async else None
+        init_vals = _extract_init_attr_values(fn) if (class_name and fn.name == "__init__") else {}
         symbols.append(
             SymbolExtract(
                 qualname=qual,
@@ -1990,6 +2244,7 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                 unresolved_writers=unresolved_writers,
                 guarded_transition=gt,
                 in_transaction=in_tx,
+                init_attr_values=init_vals,
                 is_pure_passthrough_wrapper=_is_pure_passthrough_wrapper(fn),
             )
         )
@@ -1997,6 +2252,25 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
     def _visit_class(cls_node: ast.ClassDef, prefix: Optional[str]) -> None:
         qual_cls = f"{prefix}.{cls_node.name}" if prefix else cls_node.name
         base_names = [b for b in (_extract_attr_name_str(bn) for bn in cls_node.bases) if b]
+
+        # RT6-A05, RT6-C04 & RT7-A04/C04: Detect `@property`, `@cached_property`, `@functools.cached_property`,
+        # `@<attr>.setter`/`.deleter`/`.getter`, and `attr = property(...)`!
+        cls_property_attrs: set[str] = set()
+        for item in cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in item.decorator_list:
+                    if isinstance(dec, ast.Name) and dec.id in ("property", "cached_property"):
+                        cls_property_attrs.add(item.name)
+                    elif isinstance(dec, ast.Attribute) and dec.attr in ("setter", "deleter", "getter", "cached_property"):
+                        if dec.attr != "cached_property" and isinstance(dec.value, ast.Name):
+                            cls_property_attrs.add(dec.value.id)
+                        cls_property_attrs.add(item.name)
+            elif isinstance(item, ast.Assign) and isinstance(item.value, ast.Call):
+                fn_nm = _call_name(item.value)
+                if fn_nm in ("property", "builtins.property", "cached_property", "functools.cached_property"):
+                    for t in item.targets:
+                        if isinstance(t, ast.Name):
+                            cls_property_attrs.add(t.id)
 
         # P-S04 / C4-06: Pre-scan `__init__` and sibling methods for `self.<alias> = conn.execute`!
         cls_self_exec_aliases: set[str] = set()
@@ -2063,6 +2337,13 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
             if cls_body_stmts
             else ([], [], [], [], [], [], False, False, False, False)
         )
+        # RT6-A05 / RT6-C04: Emit unresolved_writer on the class node for every `@property`/`@setter`!
+        for pattr in sorted(cls_property_attrs):
+            c_uw.append({
+                "resource": f"field:attr.{qual_cls}.{pattr}",
+                "reason": "property_descriptor_defined",
+                "line": cls_node.lineno,
+            })
         symbols.append(
             SymbolExtract(
                 qualname=qual_cls,
@@ -2083,11 +2364,17 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                 bases=base_names,
                 class_attr_defaults=class_attr_defaults,
                 self_exec_aliases=sorted(cls_self_exec_aliases),
+                property_attrs=sorted(cls_property_attrs),
             )
         )
         for item in cls_node.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _visit_fn(item, qual_cls, class_self_exec_aliases=cls_self_exec_aliases)
+                _visit_fn(
+                    item,
+                    qual_cls,
+                    class_self_exec_aliases=cls_self_exec_aliases,
+                    class_property_attrs=cls_property_attrs,
+                )
             elif isinstance(item, ast.ClassDef):
                 _visit_class(item, qual_cls)
 

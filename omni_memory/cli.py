@@ -119,9 +119,12 @@ def _open_repo_context(
         ).fetchone()
         branch_recreated = False
         if existing_row is not None and info.is_repo and info.ref not in ("local", "unborn") and not info.ref.startswith("detached:"):
-            cur_orig = V2Store._read_branch_reflog_origin(info.common_dir, info.ref)
+            cur_orig, last_rl = V2Store._read_branch_reflog_info(info.common_dir, info.ref)
             prev_orig = store.get_meta(f"scope_branch_origin:{existing_row['id']}")
+            prev_tip = store.get_meta(f"scope_branch_tip:{existing_row['id']}")
             if cur_orig and prev_orig and cur_orig != prev_orig:
+                branch_recreated = True
+            elif info.head and prev_tip and info.head != prev_tip and last_rl and ("\treset: moving to " in last_rl or "\tbranch: Reset to " in last_rl):
                 branch_recreated = True
         if existing_row is not None and not branch_recreated:
             snap = existing_row["snapshot"] or gitmeta.fast_context_snapshot(info, fast_focus_paths)
@@ -277,19 +280,52 @@ def _cmd_init(args: argparse.Namespace) -> int:
         store.close()
 
 
+def _resolve_cli_file_path(raw_path: Optional[str], invoke_dir: Path, repo_root: Path) -> Optional[str]:
+    """Resolve a user-supplied `--file` path relative to `invoke_dir` (cwd / `--repo` subdir) first (RT6-C07)."""
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if not p.is_absolute() and invoke_dir.resolve() != repo_root.resolve():
+        sub_norm = gitmeta.normalize_rel_path(str(invoke_dir / raw_path), repo_root)
+        root_norm = gitmeta.normalize_rel_path(raw_path, repo_root)
+        if sub_norm and (repo_root / sub_norm).exists():
+            return sub_norm
+        if root_norm and (repo_root / root_norm).exists():
+            return root_norm
+        if sub_norm:
+            return sub_norm
+    return gitmeta.normalize_rel_path(raw_path, repo_root) or raw_path
+
+
+def _resolve_cli_symbol(raw_sym: Optional[str], invoke_dir: Path, repo_root: Path) -> Optional[str]:
+    """Resolve a user-supplied `--symbol file.py::fn` relative to `invoke_dir` first (RT6-C07)."""
+    if not raw_sym:
+        return None
+    s = raw_sym.strip()
+    if "::" in s:
+        fp, qn = s.split("::", 1)
+        resolved_fp = _resolve_cli_file_path(fp, invoke_dir, repo_root)
+        if resolved_fp:
+            return f"{resolved_fp}::{qn}"
+    return s
+
+
 def _cmd_context(args: argparse.Namespace) -> int:
     from . import context, worker as worker_mod
 
     t0 = time.monotonic()
+    invoke_dir = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd()
     # Fast-path warm context pull ONLY for pure file-focused pulls (C20)
     use_fast = bool(args.file) and not args.receipt and not args.export and not args.claim and not args.cursor
     focus_list: Optional[list[str]] = None
     if use_fast:
-        info_pre = gitmeta.probe_repo(Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd())
-        nf = gitmeta.normalize_rel_path(args.file, info_pre.worktree)
+        info_pre = gitmeta.probe_repo(invoke_dir)
+        nf = _resolve_cli_file_path(args.file, invoke_dir, info_pre.worktree)
         focus_list = [nf] if nf else []
 
     root, settings, store, scope = _open_repo_context(args, fast_focus_paths=focus_list)
+    eff_file = _resolve_cli_file_path(args.file, invoke_dir, root) if args.file else None
+    eff_symbol = _resolve_cli_symbol(args.symbol, invoke_dir, root) if args.symbol else None
     warnings: list[str] = []
     try:
         # Req 4, 5, A-13, C01: Reconcile freshness BEFORE ALL context branches
@@ -353,8 +389,8 @@ def _cmd_context(args: argparse.Namespace) -> int:
             return 0
 
         # Prioritize active file indexing if file is not yet indexed
-        if args.file:
-            norm_f = gitmeta.normalize_rel_path(args.file, root)
+        if eff_file:
+            norm_f = gitmeta.normalize_rel_path(eff_file, root)
             if norm_f and (root / norm_f).is_file():
                 if store.get_node(scope.id, f"file:{norm_f}") is None:
                     from . import index as index_mod
@@ -365,8 +401,8 @@ def _cmd_context(args: argparse.Namespace) -> int:
             store,
             scope,
             repo_root=root,
-            file_path=args.file,
-            symbol=args.symbol,
+            file_path=eff_file,
+            symbol=eff_symbol,
             query=args.query,
             budget_chars=settings.context_chars,
         )

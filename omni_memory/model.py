@@ -869,6 +869,7 @@ def synthesize_ir_for_claim(
     # Load extracted facts for all bound symbols and shared writers — NEVER silently drop an unmodelable or missing symbol!
     transitions: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     sql_actions: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    explicit_init_values: dict[str, Any] = {}
     unmodelable_writers: list[str] = []
     missing_symbols: list[str] = []
     atomicity_issues: list[str] = []
@@ -886,6 +887,26 @@ def synthesize_ir_for_claim(
 
         has_gt = bool(facts.get("guarded_transition"))
         sql_writes = [e for e in (facts.get("sql_effects") or []) if e.get("kind") == "write"]
+
+        # RT6-A06 & RT7-A01: `__init__` is a constructor folded into Init/Constants, EXCEPT:
+        # 1. If `__init__` contains SQL writes, NEVER skip them — model/check them like any SQL writer!
+        # 2. If `__init__` has conditional branches/AugAssign/calls (`__UNSAFE_INIT__`), refuse soundly!
+        if str(facts.get("qualname") or "").endswith(".__init__") and not sql_writes:
+            iv_map = facts.get("init_attr_values") or {}
+            if iv_map.get("__UNSAFE_INIT__"):
+                raise IRValidationError(
+                    "unmodeled_class_init",
+                    f"Constructor {sk} contains conditional or non-constant initialization that cannot be soundly folded.",
+                )
+            for ik, iv in iv_map.items():
+                if ik in explicit_init_values and explicit_init_values[ik] != iv:
+                    raise IRValidationError(
+                        "conflicting_class_init",
+                        f"Conflicting constructor initializers for '{ik}' across classes ({explicit_init_values[ik]!r} vs {iv!r}).",
+                    )
+                explicit_init_values[ik] = iv
+            continue
+
         if has_gt and sql_writes:
             raise IRValidationError(
                 "mixed_python_and_sql_unsupported",
@@ -894,12 +915,61 @@ def synthesize_ir_for_claim(
         if has_gt:
             transitions.append((sk, facts, facts["guarded_transition"]))
         elif sql_writes:
-            for eff in sql_writes:
-                if eff["op"] == "UPDATE" and eff.get("assignments"):
-                    sql_actions.append((sk, facts, eff))
+            # RT6-A12 & RT7-A06: Multi-statement SQL inside an atomic `with conn:` transaction MUST NOT be split
+            # into independently interleaving TLA+ actions. Compose ONLY when all statements share `in_transaction`,
+            # same table, same WHERE guard, disjoint columns, AND NO later statement's RHS OR WHERE clause reads a
+            # column already written by an earlier statement in the transaction; otherwise refuse soundly!
+            all_in_tx = all(bool(e.get("in_transaction")) for e in sql_writes)
+            if len(sql_writes) > 1 and (all_in_tx or facts.get("in_transaction")):
+                all_upd = all(e.get("op") == "UPDATE" and e.get("assignments") for e in sql_writes)
+                tables = {e.get("table") for e in sql_writes}
+                wheres = {(e.get("where") or "").strip().lower() for e in sql_writes}
+                if all_upd and len(tables) == 1 and len(wheres) == 1:
+                    merged_assigns: dict[str, str] = {}
+                    merged_cols: list[str] = []
+                    can_compose = True
+                    _SQL_W_STOP = {"and", "or", "not", "true", "false", "null", "is"}
+                    for eff in sql_writes:
+                        written_so_far = {k.lower() for k in merged_assigns}
+                        # RT7-A06: Refuse parallel composition if this statement's WHERE reads an earlier-written column!
+                        w_ids = {
+                            t.lower()
+                            for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(eff.get("where") or ""))
+                        } - _SQL_W_STOP
+                        if w_ids & written_so_far:
+                            can_compose = False
+                            break
+                        eff_assigns = eff.get("assignments") or {}
+                        for col, rhs_txt in eff_assigns.items():
+                            c_low = col.lower()
+                            if c_low in written_so_far:
+                                can_compose = False
+                                break
+                            rhs_ids = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", str(rhs_txt))}
+                            if rhs_ids & written_so_far:
+                                can_compose = False
+                                break
+                            merged_assigns[col] = rhs_txt
+                            if col not in merged_cols:
+                                merged_cols.append(col)
+                        if not can_compose:
+                            break
+                    if can_compose and merged_assigns:
+                        composed_eff = dict(sql_writes[0])
+                        composed_eff["assignments"] = merged_assigns
+                        composed_eff["columns"] = merged_cols
+                        sql_actions.append((sk, facts, composed_eff))
+                    else:
+                        unmodelable_writers.append(f"{sk}:multi_statement_transaction")
                 else:
-                    # INSERT, INSERT OR REPLACE, DELETE cannot be silently dropped! (RT01)
-                    unmodelable_writers.append(f"{sk}:{eff['op']}:{eff.get('table')}")
+                    unmodelable_writers.append(f"{sk}:multi_statement_transaction")
+            else:
+                for eff in sql_writes:
+                    if eff["op"] == "UPDATE" and eff.get("assignments"):
+                        sql_actions.append((sk, facts, eff))
+                    else:
+                        # INSERT, INSERT OR REPLACE, DELETE cannot be silently dropped! (RT01)
+                        unmodelable_writers.append(f"{sk}:{eff['op']}:{eff.get('table')}")
         elif (
             sk in wrapper_symbol_keys
             and facts.get("is_pure_passthrough_wrapper")
@@ -937,13 +1007,14 @@ def synthesize_ir_for_claim(
 
     # Path A: Synthesize from pure Python guarded transitions (e.g. booking.py::hold/confirm/release)
     if transitions:
-        # Union of state vars and constant vars across transitions
+        # RT6-A06: Order-independent union of state_vars FIRST, then const_vars excluding all state_vars!
         state_vars: list[str] = []
         const_vars: list[str] = []
         for _, _, gt in transitions:
             for v in gt["state_vars"]:
                 if v not in state_vars:
                     state_vars.append(v)
+        for _, _, gt in transitions:
             for c in gt["const_vars"]:
                 if c not in const_vars and c not in state_vars:
                     const_vars.append(c)
@@ -965,9 +1036,9 @@ def synthesize_ir_for_claim(
         extra_consts = extra.get("constants") if isinstance(extra.get("constants"), dict) else {}
         pred_idents = _collect_expr_identifiers(predicate)
 
-        # P-A08 & A-R5-07: Load class-body / @dataclass default attribute values from owning class
-        # AND walk its ancestor `bases` chain across the scope so inherited defaults (`BasePool.pending = 10`) apply!
-        owner_class_defaults: dict[str, Any] = {}
+        # P-A08, A-R5-07 & RT6-A06: Load class-body / @dataclass defaults AND `__init__` attr initializers
+        # from owning class and its ancestor chain (`__init__` overrides class-body defaults!).
+        owner_class_defaults: dict[str, Any] = dict(explicit_init_values)
         cls_nodes_by_name: dict[str, list[dict[str, Any]]] = {}
         for cnr in store.conn.execute(
             "SELECT key, facts_json FROM node WHERE scope_id = ? AND key LIKE 'symbol:%'",
@@ -983,6 +1054,41 @@ def synthesize_ir_for_claim(
             if "." in qn and "::" in sk:
                 fpath = sk.removeprefix("symbol:").split("::", 1)[0]
                 cls_qn = qn.rsplit(".", 1)[0]
+                # Also load owning class's `__init__` initializers if present (RT7-A01: refuse unsafe `__init__`!)
+                init_node = store.get_node(scope.id, f"symbol:{fpath}::{cls_qn}.__init__")
+                if init_node is not None:
+                    init_f = init_node["facts"]
+                    if any(e.get("kind") == "write" for e in (init_f.get("sql_effects") or [])):
+                        raise IRValidationError(
+                            "unmodeled_class_init",
+                            f"Constructor {cls_qn}.__init__ performs SQL writes that cannot be folded into static Init.",
+                        )
+                    iv_map = init_f.get("init_attr_values") or {}
+                    if iv_map.get("__UNSAFE_INIT__"):
+                        raise IRValidationError(
+                            "unmodeled_class_init",
+                            f"Constructor {cls_qn}.__init__ contains conditional or non-constant initialization.",
+                        )
+                    for ik, iv in iv_map.items():
+                        owner_class_defaults.setdefault(ik, iv)
+                # RT7-A01: Also check if ANY subclass of `cls_qn` in this scope overrides `__init__`!
+                for cnr_sub in store.conn.execute(
+                    "SELECT key, path, facts_json FROM node WHERE scope_id = ? AND key LIKE 'symbol:%'",
+                    (scope.id,),
+                ).fetchall():
+                    sf = json.loads(cnr_sub["facts_json"])
+                    if sf.get("kind") == "class" and cls_qn.split(".")[-1] in [b.split(".")[-1] for b in (sf.get("bases") or [])]:
+                        sub_init = store.get_node(scope.id, f"symbol:{cnr_sub['path']}::{sf['qualname']}.__init__")
+                        if sub_init is not None:
+                            s_iv = sub_init["facts"].get("init_attr_values") or {}
+                            if s_iv.get("__UNSAFE_INIT__") or any(
+                                k in (set(state_vars) | set(const_vars)) and s_iv[k] != owner_class_defaults.get(k)
+                                for k in s_iv
+                            ):
+                                raise IRValidationError(
+                                    "conflicting_subclass_init",
+                                    f"Subclass {sf['qualname']}.__init__ overrides initialized attributes of {cls_qn}.",
+                                )
                 cnode = store.get_node(scope.id, f"symbol:{fpath}::{cls_qn}")
                 if cnode is not None:
                     # BFS from child -> ancestors so child defaults win over parent defaults!
@@ -1007,7 +1113,7 @@ def synthesize_ir_for_claim(
             all_c = set(gt.get("const_vars") or []) | set(gt.get("param_const_vars") or [])
             defaults_map = gt.get("defaults") or {}
             for c in all_c:
-                if c in extra_consts:
+                if c in extra_consts or c in owner_class_defaults:
                     continue
                 if c in defaults_map:
                     dval = defaults_map[c]
@@ -1022,22 +1128,20 @@ def synthesize_ir_for_claim(
                         f"Constant/parameter '{c}' in {sk} is not a claim invariant constant; cannot freeze.",
                     )
 
-        # P-A01 & P-A02: Default constants to 1 when no positive guard offset literal is present
-        # (preserving minimal `capacity = 1` counterexamples), and scale to `max_guard_lit + 1` (up to 4)
-        # whenever an action guard uses an offset like `pending + 1 < capacity` so the branch is reachable!
-        # Always use `max_steps >= max(4, max_const_int + 2)` so 3-step `hold -> confirm -> hold` is caught!
+        # P-A01, P-A02, RT6-A01 & RT6-A02: Default constants to 1 when no positive guard offset literal
+        # is present, and scale for `add/sub/lt/le/gt/ge/eq/ne` guard thresholds AND multi-step pipelines!
         def _max_guard_offset(expr: Any) -> int:
             best = 0
             if isinstance(expr, list) and expr:
                 op = expr[0]
-                if op in ("add", "sub") and len(expr) == 3:
+                if op in ("add", "sub", "lt", "le", "gt", "ge", "eq") and len(expr) == 3:
                     for ch in expr[1:]:
                         if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
                             best = max(best, ch)
-                elif op in ("lt", "le", "gt", "ge") and len(expr) == 3:
+                elif op == "ne" and len(expr) == 3:
                     for ch in expr[1:]:
-                        if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
-                            best = max(best, ch)
+                        if isinstance(ch, int) and not isinstance(ch, bool) and ch >= 1:
+                            best = max(best, ch + 1)
                 for ch in expr[1:]:
                     best = max(best, _max_guard_offset(ch))
             return best
@@ -1053,8 +1157,11 @@ def synthesize_ir_for_claim(
 
         max_guard_lit = 0
         max_upd_lit = 1
+        total_branches = 0
         for _, _, gt in transitions:
-            for br in gt.get("branches") or [gt]:
+            brs = gt.get("branches") or [gt]
+            total_branches += len(brs)
+            for br in brs:
                 max_guard_lit = max(max_guard_lit, _max_guard_offset(br["guard"]))
                 for uexpr in br["updates"].values():
                     max_upd_lit = max(max_upd_lit, _max_int_literal(uexpr))
@@ -1087,7 +1194,14 @@ def synthesize_ir_for_claim(
                 "bounds_exceed_auto_search_limit",
                 f"Constant value {max_const_int} exceeds bounded automatic search depth; supply explicit search bounds.",
             )
-        max_steps = max(4, min(24, max_const_int + 2))
+        # RT6-A02 & RT7-A03: Multi-stage pipelines (`a -> b -> c -> overflow`) need up to
+        # `max(2, len(state_vars)) * max_guard_lit + max_const_int` steps so downstream overflow fires!
+        pipeline_steps = (
+            (max(2, len(state_vars)) * max_guard_lit + max_const_int)
+            if (total_branches >= 2 and max_guard_lit >= 1)
+            else 4
+        )
+        max_steps = max(4, min(24, max(max_const_int + 2, pipeline_steps)))
 
         variables: dict[str, Any] = {}
         init: dict[str, Any] = {}
@@ -1197,10 +1311,14 @@ def synthesize_ir_for_claim(
             best = 0
             if isinstance(expr, list) and expr:
                 op = expr[0]
-                if op in ("add", "sub", "lt", "le", "gt", "ge") and len(expr) == 3:
+                if op in ("add", "sub", "lt", "le", "gt", "ge", "eq") and len(expr) == 3:
                     for ch in expr[1:]:
                         if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
                             best = max(best, ch)
+                elif op == "ne" and len(expr) == 3:
+                    for ch in expr[1:]:
+                        if isinstance(ch, int) and not isinstance(ch, bool) and ch >= 1:
+                            best = max(best, ch + 1)
                 for ch in expr[1:]:
                     best = max(best, _sql_max_guard_offset(ch))
             return best
@@ -1450,12 +1568,29 @@ def apply_model_proposal(
     if not isinstance(ir, dict):
         raise claims.ClaimError("missing_ir", "propose_model requires 'ir' or 'patch'.")
 
-    # B4-SEC-PATH-06: Recursively redact secrets in assumptions/exclusions before persisting!
-    ir = dict(ir)
+    # B4-SEC-PATH-06 & B6-SEC-01a..d / 02: Strip extra top-level IR keys, redact assumptions/exclusions,
+    # and reject ANY embedded secret inside identifiers, enums, init values, properties, or action bindings!
+    _ALLOWED_IR_KEYS = frozenset({
+        "ir_version", "module", "constants", "variables", "init", "actions",
+        "assumptions", "exclusions", "search", "properties", "canaries",
+    })
+    extra_ir_keys = set(ir.keys()) - _ALLOWED_IR_KEYS
+    ir = {k: v for k, v in ir.items() if k in _ALLOWED_IR_KEYS}
     if isinstance(ir.get("assumptions"), list):
         ir["assumptions"] = [claims.redact_secrets(str(x))[0] for x in ir["assumptions"]]
     if isinstance(ir.get("exclusions"), list):
         ir["exclusions"] = [claims.redact_secrets(str(x))[0] for x in ir["exclusions"]]
+    _, had_ir_secret = claims._redact_recursive(ir)
+    if had_ir_secret:
+        raise claims.ClaimError(
+            "secret_in_model_ir",
+            "Model IR contains a secret-like credential inside identifiers, values, or bindings; rejected before persistence.",
+        )
+    if extra_ir_keys:
+        raise claims.ClaimError(
+            "unsupported_ir_fields",
+            f"Model IR contains unsupported top-level fields: {sorted(extra_ir_keys)}",
+        )
 
     # Ensure model proposal preserves the claim's stated predicate unmodified BEFORE validate_ir
     # so property stripping/mutation always reports `property_mutation_forbidden`!
@@ -1505,6 +1640,14 @@ def apply_model_proposal(
         def _sample_envs(var_list: list[str]) -> list[dict[str, Any]]:
             if not var_list:
                 return [dict(prop_consts_env)]
+            # RT6-A14b: Always include concrete `ir["init"]` so multi-variable guards satisfied at `init`
+            # (like `a==3 /\ b==3 /\ c==3 /\ d==3` on `[0,10]`) are never falsely rejected as deadlocked!
+            init_map = ir.get("init") or {}
+            init_env = dict(prop_consts_env)
+            for vn in var_list:
+                if vn in init_map:
+                    iv = init_map[vn]
+                    init_env[vn] = iv[1] if (isinstance(iv, list) and len(iv) == 2 and iv[0] == "enum") else iv
             vlists: list[list[Any]] = []
             total = 1
             for vn in var_list:
@@ -1516,9 +1659,11 @@ def apply_model_proposal(
                 else:
                     lo, hi = d["lo"], d["hi"]
                     vals = list(range(lo, hi + 1)) if (hi - lo) <= 6 else [lo, lo + 1, (lo + hi) // 2, hi - 1, hi]
+                    if vn in init_env and init_env[vn] not in vals:
+                        vals.append(init_env[vn])
                 total *= len(vals)
                 vlists.append(vals)
-            envs: list[dict[str, Any]] = []
+            envs: list[dict[str, Any]] = [init_env]
             if total <= 512:
                 for combo in _iter_product(*vlists):
                     e = dict(prop_consts_env)
@@ -1535,7 +1680,6 @@ def apply_model_proposal(
             return envs
 
         any_prop_mutating_sat = False
-        max_actual_step_delta = 1
         for act in ir_actions:
             if act.get("guard") is False:
                 raise claims.ClaimError(
@@ -1578,8 +1722,54 @@ def apply_model_proposal(
                         continue
                     if uk in prop_var_ids and nv != env.get(uk):
                         any_prop_mutating_sat = True
-                    if isinstance(nv, int) and not isinstance(nv, bool) and isinstance(env.get(uk), int) and not isinstance(env.get(uk), bool):
-                        max_actual_step_delta = max(max_actual_step_delta, abs(nv - env[uk]))
+
+        # RT6-A11 & RT7-A07: Compute BOTH `max_pos_step_delta` (upward only — never fooled by negative jumps
+        # `0 -> -50`!) AND `max_reached_int` STRICTLY over states REACHABLE from `ir["init"]` within `new_steps`!
+        max_pos_step_delta = 1
+        prop_var_order = sorted(prop_domains.keys())
+        init_state_map = dict(prop_consts_env)
+        max_reached_int = 0
+        for vn in prop_var_order:
+            iv = (ir.get("init") or {}).get(vn)
+            val_i = iv[1] if (isinstance(iv, list) and len(iv) == 2 and iv[0] == "enum") else iv
+            init_state_map[vn] = val_i
+            if isinstance(val_i, int) and not isinstance(val_i, bool):
+                max_reached_int = max(max_reached_int, val_i)
+        bfs_steps = int((ir.get("search") or {}).get("max_successful_actions", 2))
+        bfs_q: list[tuple[dict[str, Any], int]] = [(init_state_map, 0)]
+        bfs_seen: set[tuple[Any, ...]] = {tuple(init_state_map.get(v) for v in prop_var_order)}
+        while bfs_q and len(bfs_seen) <= 512:
+            cur_st, depth = bfs_q.pop(0)
+            if depth >= bfs_steps:
+                continue
+            for act in ir_actions:
+                try:
+                    if not bool(_eval_expr_for_prop(act.get("guard"), cur_st)):
+                        continue
+                except Exception:
+                    continue
+                nxt_st = dict(cur_st)
+                in_dom = True
+                for uk, ue in (act.get("updates") or {}).items():
+                    try:
+                        nv = _eval_expr_for_prop(ue, cur_st)
+                    except Exception:
+                        in_dom = False
+                        break
+                    if isinstance(nv, int) and not isinstance(nv, bool) and isinstance(cur_st.get(uk), int) and not isinstance(cur_st.get(uk), bool):
+                        pos_diff = nv - cur_st[uk]
+                        if pos_diff > 0:
+                            max_pos_step_delta = max(max_pos_step_delta, pos_diff)
+                        max_reached_int = max(max_reached_int, nv)
+                    d = prop_domains.get(uk)
+                    if d and d["type"] == "int" and (not isinstance(nv, int) or isinstance(nv, bool) or not (d["lo"] <= nv <= d["hi"])):
+                        in_dom = False
+                    nxt_st[uk] = nv
+                if in_dom:
+                    sig = tuple(nxt_st.get(v) for v in prop_var_order)
+                    if sig not in bfs_seen:
+                        bfs_seen.add(sig)
+                        bfs_q.append((nxt_st, depth + 1))
         if prop_var_ids and not any_prop_mutating_sat:
             raise claims.ClaimError(
                 "deadlocked_action_forbidden",
@@ -1654,13 +1844,13 @@ def apply_model_proposal(
                     "bounds_weakening_forbidden",
                     f"Unauthenticated model proposal requires search.max_successful_actions >= 2 (got {new_steps}).",
                 )
-            # B4-PM-05 & B-R5-03: Even when `ref_ir is None`, reject inflated constants using TRUE evaluated
-            # `max_actual_step_delta` (never trusting dead `if(0 == 1, 100, ...)` AST literals!)
+            # B4-PM-05, B-R5-03 & RT7-A07: Reject inflated constants using upward reachable BFS bounds!
             new_consts = ir.get("constants") or {}
             new_init = ir.get("init") or {}
             max_init = max((v for v in new_init.values() if isinstance(v, int) and not isinstance(v, bool)), default=0)
+            max_allowed_const = max(max_reached_int + 1, max_init + new_steps * max_pos_step_delta + 1)
             for ck, nv in new_consts.items():
-                if isinstance(nv, int) and not isinstance(nv, bool) and nv > max_init + new_steps * max_actual_step_delta + 1:
+                if isinstance(nv, int) and not isinstance(nv, bool) and nv > max_allowed_const:
                     raise claims.ClaimError(
                         "bounds_weakening_forbidden",
                         f"Constant '{ck}={nv}' exceeds reachable bound within max_successful_actions={new_steps}; cannot falsify invariant.",
@@ -1860,30 +2050,38 @@ def compare_model_and_property_change(
     v_no = matrix["new_model_old_prop"]["verdict"]
     v_nn = matrix["new_model_new_prop"]["verdict"]
 
-    # Exact 4-cell classification (Req 9 & A-12):
-    # - `only_new_pair_passes`: ONLY (new_model, new_prop) passes; ALL 3 other cells fail!
-    # - `both_original_pairs_pass`: BOTH (old_model, old_prop) AND (new_model, new_prop) pass
-    #   while cross-pairings fail -> genuine paired behavior+intent shift!
-    # - `property_weakened`: new_model breaks old_prop while new_prop lets BOTH old & new pass!
+    # RT6-A13: A `TypeOK` domain overflow is NOT a property verdict — treat any cell that failed `TypeOK`
+    # as non-decisive (`inconclusive`, `requires_independent_intent_evidence = True`) so `old_model` overflowing
+    # `TypeOK` can NEVER mask a weakened `new_prop` as `behavior_fixed_for_new_property`!
+    def _is_typeok_fail(cell: dict[str, Any]) -> bool:
+        w = cell.get("witness")
+        return cell.get("verdict") == "counterexample" and isinstance(w, dict) and w.get("violated_property") == "TypeOK"
+
+    any_typeok_overflow = any(_is_typeok_fail(c) for c in matrix.values())
+
+    # Exact 4-cell classification (Req 9, A-12 & RT6-A13):
     only_new_passes = (
-        v_nn == "complete"
+        not any_typeok_overflow
+        and v_nn == "complete"
         and v_oo == "counterexample"
         and v_on == "counterexample"
         and v_no == "counterexample"
     )
     both_original_pass = (
-        v_oo == "complete"
+        not any_typeok_overflow
+        and v_oo == "complete"
         and v_nn == "complete"
         and v_on == "counterexample"
         and v_no == "counterexample"
     )
     property_weakened = (
-        v_nn == "complete"
+        not any_typeok_overflow
+        and v_nn == "complete"
         and v_on == "complete"
         and v_no == "counterexample"
         and v_oo in ("complete", "counterexample")
     )
-    decisive_cells = all(v in ("complete", "counterexample") for v in (v_oo, v_on, v_no, v_nn))
+    decisive_cells = (not any_typeok_overflow) and all(v in ("complete", "counterexample") for v in (v_oo, v_on, v_no, v_nn))
     if not decisive_cells:
         classification = "inconclusive"
     elif both_original_pass:
@@ -1905,6 +2103,7 @@ def compare_model_and_property_change(
         "only_new_pair_passes": only_new_passes,
         "both_original_pairs_pass": both_original_pass,
         "property_weakening_suspect": property_weakened,
+        "typeok_overflow_detected": any_typeok_overflow,
         "matrix": matrix,
         "distinguishing_witness": (
             matrix["new_model_old_prop"]["witness"]

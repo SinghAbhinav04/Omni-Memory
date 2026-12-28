@@ -1523,24 +1523,44 @@ def eval_v07_v08_reuse_and_economics(tmp: Path, settings_ok: config.Settings) ->
                 inc_tla_bytes += sum(len(tla.compile_ir(model.synthesize_ir_for_claim(st, sc, "svc.cap", cur_ver, repo_root=r8)).tla_source.encode("utf-8")) for _ in outs)
             _run_full_rebuild_step(st, sc, cur_ver)
 
-        # 5 REAL SQLite shared-resource writers touching the `seats` table!
+        # 5 REAL SQLite shared-resource writer changes touching the `seats` table!
         for i in range(5):
             wf = f"writer_{i}.py"
-            if i < 2:
-                # Guarded writer adding a real new SQL action on `seats`
+            if i == 0:
                 (r8 / wf).write_text(
-                    f"def extra_hold_{i}(conn):\n"
+                    "def extra_hold_0(conn):\n"
+                    "    conn.execute('UPDATE seats SET pending = pending + 1 WHERE confirmed + pending < capacity')\n",
+                    encoding="utf-8",
+                )
+            elif i == 1:
+                (r8 / wf).write_text(
+                    "def extra_release_1(conn):\n"
+                    "    conn.execute('UPDATE seats SET pending = pending - 1 WHERE pending > 0')\n",
+                    encoding="utf-8",
+                )
+            elif i == 2:
+                # Real guard regression on writer_0 (missing pending in guard) -> triggers real TLC recheck!
+                wf = "writer_0.py"
+                (r8 / wf).write_text(
+                    "def extra_hold_0(conn):\n"
+                    "    conn.execute('UPDATE seats SET pending = pending + 1 WHERE confirmed < capacity')\n",
+                    encoding="utf-8",
+                )
+            elif i == 3:
+                # Fix writer_0 guard back -> exact cache hit on previously checked guarded model!
+                wf = "writer_0.py"
+                (r8 / wf).write_text(
+                    "def extra_hold_0(conn):\n"
                     "    conn.execute('UPDATE seats SET pending = pending + 1 WHERE confirmed + pending < capacity')\n",
                     encoding="utf-8",
                 )
             else:
-                # Re-touching an already-present guarded writer with a formatting comment
-                (r8 / "writer_0.py").write_text(
-                    f"# writer fmt {i}\ndef extra_hold_0(conn):\n"
-                    "    conn.execute('UPDATE seats SET pending = pending + 1 WHERE confirmed + pending < capacity')\n",
+                # Add a 3rd guarded writer on `seats` -> real new action checked by TLC!
+                (r8 / wf).write_text(
+                    "def extra_confirm_4(conn):\n"
+                    "    conn.execute('UPDATE seats SET confirmed = confirmed + 1, pending = pending - 1 WHERE pending > 0')\n",
                     encoding="utf-8",
                 )
-                wf = "writer_0.py"
             inv = worker.on_paths_changed(st, sc, r8, [wf], settings=s8)
             if inv["queued_jobs"]:
                 outs = worker.drain_jobs(st, sc.id, s8, ignore_hour_budget=True)
@@ -1806,6 +1826,13 @@ def main() -> int:
 
     out_gates, engineering_complete = evaluate_gate_statuses(template_gates, results)
 
+    # Sanitize local filesystem paths in toolchain metadata before persisting report JSON
+    tc_public = dict(tc)
+    if tc_public.get("java_path"):
+        tc_public["java_path"] = Path(str(tc_public["java_path"])).name
+    if tc_public.get("tla_jar_path"):
+        tc_public["tla_jar_path"] = Path(str(tc_public["tla_jar_path"])).name
+
     report_json = {
         "version": 1,
         "engineering_complete": engineering_complete,
@@ -1815,7 +1842,7 @@ def main() -> int:
             "machine": platform.machine(),
             "python": platform.python_version(),
             "git": subprocess.run(["git", "--version"], capture_output=True, text=True).stdout.strip(),
-            "toolchain": tc,
+            "toolchain": tc_public,
             "provider_spend_usd": 0.0,
         },
         "gates": out_gates,

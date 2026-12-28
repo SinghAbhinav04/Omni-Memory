@@ -332,17 +332,34 @@ class V2Store:
     # ── Scope management ────────────────────────────────────────────────
 
     @staticmethod
-    def _read_branch_reflog_origin(common_dir: Path, ref: str) -> Optional[str]:
-        """Read first line of `.git/logs/refs/heads/<ref>` in pure Python (0 subprocesses!) to detect branch delete+recreate (D-R5-05 / D-R5-11)."""
+    def _strip_epoch_suffix(ref: str) -> str:
+        """Strip internal `#e<epoch>` disambiguation suffix so logical `Scope.ref` is always clean (D-R6-12)."""
+        if "#e" in ref:
+            base, tail = ref.rsplit("#e", 1)
+            if tail.isdigit():
+                return base
+        return ref
+
+    @staticmethod
+    def _read_branch_reflog_info(common_dir: Path, ref: str) -> tuple[Optional[str], Optional[str]]:
+        """Read `(origin_sig, last_line)` from `.git/logs/refs/heads/<ref>` in pure Python (0 subprocesses!).
+
+        Includes file inode (`st_ino`) in `origin_sig` so even same-second `git branch -D` + recreate
+        on the identical commit is detected immediately (D-R5-05 / D-R5-11 / D-R6-07).
+        """
         log_file = common_dir / "logs" / "refs" / "heads" / ref
         if not log_file.is_file():
-            return None
+            return None, None
         try:
+            st = log_file.stat()
             with log_file.open("r", encoding="utf-8", errors="replace") as fh:
-                first_line = fh.readline().strip()
-            return first_line or None
+                lines = [ln.strip() for ln in fh if ln.strip()]
+            if not lines:
+                return None, None
+            origin_sig = f"{st.st_ino}:{lines[0]}"
+            return origin_sig, lines[-1]
         except OSError:
-            return None
+            return None, None
 
     def ensure_scope(
         self,
@@ -355,14 +372,14 @@ class V2Store:
     ) -> Scope:
         wt_path = Path(worktree).resolve()
         wt = str(wt_path)
+        ref = self._strip_epoch_suffix(ref)
         epoch_key = f"branch_epoch:{wt}:{ref}"
         epoch = int(self.get_meta(epoch_key, "0") or "0")
         eff_ref = ref if epoch == 0 else f"{ref}#e{epoch}"
         sid = scope_id_for(wt, eff_ref)
 
-        # D4-06, D-R5-04, D-R5-05 & D-R5-11: Detect deleted-and-recreated unrelated branch in pure Python
-        # (0 git subprocesses!) via first-line reflog origin! Store `eff_ref` in `scope.ref` so
-        # `UNIQUE(worktree, ref)` never collides, and return logical `ref` on the `Scope` object.
+        # D4-06, D-R5-04/05/11 & D-R6-07: Detect deleted-and-recreated (including same-second via inode!)
+        # OR `git checkout -B` force-reset to an unrelated commit!
         is_named_branch = ref not in ("local", "unborn") and not ref.startswith("detached:")
         cur_head = ""
         cur_origin: Optional[str] = None
@@ -370,9 +387,25 @@ class V2Store:
             info = gitmeta.probe_repo(wt_path)
             if info.is_repo:
                 cur_head = info.head if info.ref == ref else ""
-                cur_origin = self._read_branch_reflog_origin(info.common_dir, ref)
+                cur_origin, last_reflog = self._read_branch_reflog_info(info.common_dir, ref)
                 prev_origin = self.get_meta(f"scope_branch_origin:{sid}")
+                prev_tip = self.get_meta(f"scope_branch_tip:{sid}")
+                bump_epoch = False
                 if cur_origin and prev_origin and cur_origin != prev_origin:
+                    bump_epoch = True
+                elif (
+                    cur_head
+                    and prev_tip
+                    and cur_head != prev_tip
+                    and last_reflog
+                    and ("\treset: moving to " in last_reflog or "\tbranch: Reset to " in last_reflog)
+                ):
+                    # Force-reset (`git checkout -B` / `git reset --hard`) to a commit that does NOT
+                    # have `prev_tip` as an ancestor is an unrelated branch lineage -> isolate!
+                    rc_anc, _ = gitmeta._git(wt_path, "merge-base", "--is-ancestor", prev_tip, cur_head)
+                    if rc_anc != 0:
+                        bump_epoch = True
+                if bump_epoch:
                     epoch += 1
                     self.set_meta(epoch_key, str(epoch))
                     eff_ref = f"{ref}#e{epoch}"
@@ -486,7 +519,7 @@ class V2Store:
         return Scope(
             id=row["id"],
             worktree=row["worktree"],
-            ref=row["ref"],
+            ref=self._strip_epoch_suffix(row["ref"]),
             snapshot=row["snapshot"],
             index_state=row["index_state"],
         )
@@ -510,7 +543,7 @@ class V2Store:
             Scope(
                 id=r["id"],
                 worktree=r["worktree"],
-                ref=r["ref"],
+                ref=self._strip_epoch_suffix(r["ref"]),
                 snapshot=r["snapshot"],
                 index_state=r["index_state"],
             )
@@ -648,36 +681,58 @@ class V2Store:
         text: str,
         max_excerpt: int = 4000,
     ) -> str:
-        """Record authenticated turn metadata (digest + bounded redacted excerpt) immutably (B-03 / B4-SEC-PATH-05).
+        """Record authenticated turn metadata (digest + bounded redacted excerpt) immutably (B-03 / B4-SEC-PATH-05 / B6-TRUNC-01).
 
         Existing `turn_ref` entries are immutable: re-registering identical text is idempotent,
         but attempting to overwrite an existing `turn_ref` with different text raises ValueError.
         """
         from . import claims as claims_mod
 
+        clean_turn_ref, _ = claims_mod.redact_secrets(str(turn_ref))
         redacted_text, _ = claims_mod.redact_secrets(text)
         digest = sha256_text(text)
-        excerpt = redacted_text.strip()[:max_excerpt]
+        stripped = redacted_text.strip()
+        if len(stripped) <= max_excerpt:
+            excerpt = stripped
+        else:
+            # B6-TRUNC-01: Preserve BOTH head AND tail when truncating long turns, and check the full text
+            # for hypothetical/retraction/question/negation/exception qualifiers so trailing retractions are NEVER lost!
+            tail_budget = min(600, max_excerpt // 4)
+            head_budget = max(100, max_excerpt - tail_budget - 40)
+            mid = stripped[head_budget:-tail_budget]
+            import re as _re_trunc
+            mid_has_qual = (
+                claims_mod.is_hypothetical_statement(stripped)
+                or bool(claims_mod._SUFFIX_QUALIFIER_RE.search(mid))
+                or bool(claims_mod._EXCEPTION_CLAUSE_RE.search(mid))
+                or bool(claims_mod._STRICT_NEGATION_RE.search(mid))
+                or bool(_re_trunc.search(r"\b(?:if|when|unless|only\s+if|only\s+when)\b", mid, _re_trunc.IGNORECASE))
+            )
+            marker = "\n[TRUNCATED_QUALIFIER?]\n" if mid_has_qual else "\n[...]\n"
+            excerpt = f"{stripped[:head_budget]}{marker}{stripped[-tail_budget:]}"[:max_excerpt]
         with self.transaction():
             existing = self.conn.execute(
                 "SELECT text_digest FROM turn_registry WHERE scope_id = ? AND turn_ref = ?",
-                (scope_id, turn_ref),
+                (scope_id, clean_turn_ref),
             ).fetchone()
             if existing is not None:
                 if existing["text_digest"] == digest:
                     return digest
-                raise ValueError(f"turn_ref '{turn_ref}' already exists with different content (immutable).")
+                raise ValueError(f"turn_ref '{clean_turn_ref}' already exists with different content (immutable).")
             self.conn.execute(
                 "INSERT INTO turn_registry(scope_id, turn_ref, speaker, text_digest, text_excerpt, observed_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (scope_id, turn_ref, speaker, digest, excerpt, now_ms()),
+                (scope_id, clean_turn_ref, speaker, digest, excerpt, now_ms()),
             )
         return digest
 
     def get_turn(self, scope_id: str, turn_ref: str) -> Optional[dict[str, Any]]:
+        from . import claims as claims_mod
+
+        clean_turn_ref, _ = claims_mod.redact_secrets(str(turn_ref))
         row = self.conn.execute(
             "SELECT * FROM turn_registry WHERE scope_id = ? AND turn_ref = ?",
-            (scope_id, turn_ref),
+            (scope_id, clean_turn_ref),
         ).fetchone()
         return dict(row) if row else None
 

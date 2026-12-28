@@ -161,28 +161,74 @@ def reconcile_scope_freshness(
         for br in bound_rows:
             check_paths.add(br["dependency"].removeprefix("file:"))
 
-        # C4-13 & C4-23a: Also re-hash indexed files on small/medium repos (<=200 files) AND any
-        # explicitly indexed gitignored files so `.gitignore` edits & `trustctime=false` edits are caught!
+        # RT6-C03 & RT7-C01: Include files containing shared-resource writers (`writes`/`unresolved_writer`)
+        # via indexed joins (NO unindexed `OR` join across 10,000-file call graphs!), AND when
+        # `core.trustctime = false` is explicitly configured in `.git/config`, re-hash all indexed files!
+        writer_file_rows = store.conn.execute(
+            "SELECT DISTINCT n.path FROM dep d "
+            "JOIN node n ON n.scope_id = d.scope_id AND n.key = d.dependency "
+            "WHERE d.scope_id = ? AND d.role IN ('writes', 'unresolved_writer') "
+            "AND n.path IS NOT NULL",
+            (scope.id,),
+        ).fetchall()
+        for wfr in writer_file_rows:
+            check_paths.add(wfr["path"])
+
+        trustctime_disabled = False
+        try:
+            git_cfg_text = (info.common_dir / "config").read_text(encoding="utf-8", errors="replace").lower()
+            if re.search(r"trustctime\s*=\s*false", git_cfg_text):
+                trustctime_disabled = True
+        except OSError:
+            pass
+
+        # C4-13 & C4-23a: Also re-hash indexed files on small/medium repos (<=200 files), OR whenever
+        # `core.trustctime=false`, AND any explicitly indexed gitignored files!
         idx_file_rows = store.conn.execute(
             "SELECT path FROM node WHERE scope_id = ? AND key LIKE 'file:%' AND path IS NOT NULL",
             (scope.id,),
         ).fetchall()
-        if len(idx_file_rows) <= 200:
+        if len(idx_file_rows) <= 200 or trustctime_disabled:
             for ir_f in idx_file_rows:
                 check_paths.add(ir_f["path"])
-        extra_idx_raw = store.get_meta(f"extra_indexed:{scope.id}")
+
+        # RT7-C05: Also inspect previously skipped >1.5MB / out-of-root symlink files so deleting or fixing
+        # them triggers `on_paths_changed` and recovers `index_state='current'`!
+        try:
+            prev_skipped = json.loads(store.get_meta(f"scope_skipped_files:{scope.id}", "[]") or "[]")
+        except ValueError:
+            prev_skipped = []
+        for sp in prev_skipped:
+            sp_path = repo_root / sp
+            if not sp_path.exists() and not sp_path.is_symlink():
+                drifted.add(str(sp))
+            elif sp_path.is_file() and not sp_path.is_symlink():
+                try:
+                    if sp_path.stat().st_size <= 1_500_000:
+                        drifted.add(str(sp))
+                except OSError:
+                    pass
+        extra_key = f"extra_indexed:{scope.id}"
+        extra_idx_set: set[str] = set()
+        extra_idx_raw = store.get_meta(extra_key)
         if extra_idx_raw:
             try:
                 for xp in json.loads(extra_idx_raw):
+                    extra_idx_set.add(str(xp))
                     check_paths.add(str(xp))
             except ValueError:
                 pass
 
-        # C4-13 & C-R5-01: Discover local `.gitignore`d Python modules imported by production files
-        # (including relative dot imports & package `__init__.py`, with no 200-file cutoff!)
+        # C4-13, C-R5-01 & RT6-C02: Discover local `.gitignore`d Python modules imported by production files
+        # AND persist them to `extra_indexed:{scope.id}` so subsequent edits on >200-file repos are ALWAYS caught!
+        discovered_gitignored: list[str] = []
         if len(idx_file_rows) <= 2000:
-            for cand_rel in index.discover_imported_gitignored_files(store, scope.id, repo_root):
+            discovered_gitignored = index.discover_imported_gitignored_files(store, scope.id, repo_root)
+            for cand_rel in discovered_gitignored:
                 check_paths.add(cand_rel)
+                extra_idx_set.add(cand_rel)
+            if discovered_gitignored:
+                store.set_meta(extra_key, sorted(extra_idx_set))
 
         # D4-04: Detect unstaged OS renames (`mv a.py b.py`) by matching deleted indexed file digests
         # against newly added untracked files when git status didn't emit an `R` entry!
@@ -228,6 +274,27 @@ def reconcile_scope_freshness(
         renames=renames,
         settings=settings,
     )
+    # RT6-C02: Fixed-point loop for multi-hop post-init `.gitignore`d import chains (`app.py -> ign_a.py -> ign_b.py`)!
+    if info.is_repo:
+        extra_key = f"extra_indexed:{scope.id}"
+        try:
+            cur_extra = set(json.loads(store.get_meta(extra_key, "[]") or "[]"))
+        except ValueError:
+            cur_extra = set()
+        for _ in range(4):
+            more_ig = index.discover_imported_gitignored_files(store, scope.id, repo_root)
+            if not more_ig:
+                break
+            cur_extra.update(more_ig)
+            store.set_meta(extra_key, sorted(cur_extra))
+            drifted.update(more_ig)
+            inv_res = on_paths_changed(
+                store,
+                scope,
+                repo_root,
+                sorted(more_ig),
+                settings=settings,
+            )
     if info.head:
         store.set_meta(f"indexed_head:{scope.id}", info.head)
     return {"drifted_paths": sorted(drifted), "reconciled": True, "invalidation": inv_res}
@@ -268,16 +335,17 @@ def _rebind_renamed_files(
     store: V2Store,
     scope_id: str,
     renames: Iterable[tuple[str, str]],
+    touched_paths: Optional[Iterable[str]] = None,
 ) -> list[tuple[str, str]]:
-    """Update scope-local rule bindings in `dep` when a file is renamed (D-06: never mutate immutable `claim`!)."""
+    """Update scope-local rule bindings in `dep` after indexing renamed/split files (D-06 & D-R6-05).
+
+    Verifies that each bound symbol actually exists in the rename destination; if a multi-commit file
+    split + `git mv` moved the symbol into a different touched file, rebinds to the true file!
+    """
     applied: list[tuple[str, str]] = []
+    touched_list = sorted(set(touched_paths or ()))
     for old_p, new_p in renames:
         with store.transaction():
-            store.conn.execute(
-                "UPDATE OR IGNORE dep SET dependency = ? "
-                "WHERE scope_id = ? AND dependency = ? AND dependent LIKE 'rule:%'",
-                (f"file:{new_p}", scope_id, f"file:{old_p}"),
-            )
             old_prefix = f"symbol:{old_p}::"
             new_prefix = f"symbol:{new_p}::"
             srows = store.conn.execute(
@@ -285,8 +353,30 @@ def _rebind_renamed_files(
                 "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND dependency LIKE ?",
                 (scope_id, f"{old_prefix}%"),
             ).fetchall()
+            rebound_rule_files: dict[str, set[str]] = {}
             for sr in srows:
-                new_dep = new_prefix + sr["dependency"].removeprefix(old_prefix)
+                qual = sr["dependency"].removeprefix(old_prefix)
+                cand_new_dep = new_prefix + qual
+                target_file = new_p
+                target_dep = cand_new_dep
+                target_res = sr["resolution"]
+                if store.get_node(scope_id, cand_new_dep) is not None:
+                    target_res = "exact"
+                elif touched_list:
+                    # D-R6-05: Symbol wasn't in git's heuristic rename target (e.g. file split + `git mv`):
+                    # search other touched/added files for exact symbol match!
+                    ph = ",".join("?" * len(touched_list))
+                    matches = store.conn.execute(
+                        f"SELECT key, path FROM node WHERE scope_id = ? AND path IN ({ph}) "
+                        f"AND key LIKE ?",
+                        (scope_id, *touched_list, f"symbol:%::{qual}"),
+                    ).fetchall()
+                    if len(matches) == 1:
+                        target_dep = matches[0]["key"]
+                        target_file = matches[0]["path"]
+                        target_res = "exact"
+                    else:
+                        target_res = "unknown"
                 store.conn.execute(
                     "DELETE FROM dep WHERE scope_id = ? AND dependent = ? AND dependency = ? AND role = ?",
                     (scope_id, sr["dependent"], sr["dependency"], sr["role"]),
@@ -294,8 +384,29 @@ def _rebind_renamed_files(
                 store.conn.execute(
                     "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (scope_id, sr["dependent"], new_dep, sr["role"], sr["resolution"], sr["provenance"]),
+                    (scope_id, sr["dependent"], target_dep, sr["role"], target_res, sr["provenance"]),
                 )
+                rebound_rule_files.setdefault(sr["dependent"], set()).add(target_file)
+
+            # Update `file:<old_p>` bindings (`binds` / `binds_file`) to match the true target file(s)
+            frows = store.conn.execute(
+                "SELECT dependent, role, resolution, provenance FROM dep "
+                "WHERE scope_id = ? AND dependency = ? AND dependent LIKE 'rule:%'",
+                (scope_id, f"file:{old_p}"),
+            ).fetchall()
+            for fr in frows:
+                dest_files = rebound_rule_files.get(fr["dependent"]) or {new_p}
+                store.conn.execute(
+                    "DELETE FROM dep WHERE scope_id = ? AND dependent = ? AND dependency = ? AND role = ?",
+                    (scope_id, fr["dependent"], f"file:{old_p}", fr["role"]),
+                )
+                for df in sorted(dest_files):
+                    f_res = "exact" if store.get_node(scope_id, f"file:{df}") is not None else "unknown"
+                    store.conn.execute(
+                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (scope_id, fr["dependent"], f"file:{df}", fr["role"], f_res, fr["provenance"]),
+                    )
         applied.append((old_p, new_p))
     return applied
 
@@ -347,16 +458,86 @@ def on_paths_changed(
     new_snap = gitmeta.snapshot_token(repo_root)
     store.set_scope_state(scope.id, "dirty", snapshot=new_snap)
 
-    # Handle renames in rule bindings
-    if rename_pairs:
-        _rebind_renamed_files(store, scope.id, rename_pairs)
-
-    # Step 2: Re-extract changed files and refresh cross-file Python call edges (RT08)
+    # Step 2: Re-extract changed files, track skipped large/symlink files (RT6-C01), and refresh call edges (RT08)
+    skipped_key = f"scope_skipped_files:{scope.id}"
+    try:
+        skipped_set = set(json.loads(store.get_meta(skipped_key, "[]") or "[]"))
+    except ValueError:
+        skipped_set = set()
     parse_errors = 0
     for rel in norm_paths:
         res = index.index_single_file(store, scope, repo_root, rel, force=True)
+        if res.get("skipped") in ("out_of_root", "too_large", "read_error"):
+            skipped_set.add(rel)
+        elif not res.get("skipped"):
+            skipped_set.discard(rel)
+        elif res.get("deleted"):
+            skipped_set.discard(rel)
         if not res.get("parse_ok", True):
             parse_errors += 1
+    # Also check raw `changed_paths` for out-of-root symlinks that `normalize_rel_path` dropped! (RT6-C01)
+    for raw_p in changed_paths:
+        cand = (repo_root / raw_p) if not Path(raw_p).is_absolute() else Path(raw_p)
+        if cand.is_symlink() and gitmeta.normalize_rel_path(raw_p, repo_root) is None:
+            skipped_set.add(str(raw_p))
+    # Prune skipped paths that no longer exist on disk (neither regular file nor symlink)
+    live_skipped = set()
+    for sp in skipped_set:
+        sp_path = repo_root / sp
+        if sp_path.is_symlink() or sp_path.exists():
+            live_skipped.add(sp)
+    store.set_meta(skipped_key, sorted(live_skipped))
+
+    # D-R6-05 & D-R7-02: Rebind renamed/split files AFTER indexing so we verify where each symbol actually landed!
+    if rename_pairs:
+        _rebind_renamed_files(store, scope.id, rename_pairs, touched_paths=norm_paths)
+    # D-R7-02: Even when Git emits `D a.py, A b.py, A c.py` (`rename_pairs == []` below 50% similarity),
+    # rescue dangling `symbol:<deleted>::<qual>` rule bindings whose unique symbol moved into a touched file!
+    deleted_paths = [p for p in norm_paths if not (repo_root / p).is_file()]
+    surviving_touched = [p for p in norm_paths if (repo_root / p).is_file()]
+    if deleted_paths and surviving_touched:
+        ph_s = ",".join("?" * len(surviving_touched))
+        for del_p in deleted_paths:
+            old_pref = f"symbol:{del_p}::"
+            dangling_s = store.conn.execute(
+                "SELECT dependent, dependency, role, provenance FROM dep "
+                "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND dependency LIKE ? AND resolution = 'unknown'",
+                (scope.id, f"{old_pref}%"),
+            ).fetchall()
+            if not dangling_s:
+                continue
+            with store.transaction():
+                rebound_f_by_rule: dict[str, set[str]] = {}
+                for ds in dangling_s:
+                    qual = ds["dependency"].removeprefix(old_pref)
+                    matches = store.conn.execute(
+                        f"SELECT key, path FROM node WHERE scope_id = ? AND path IN ({ph_s}) AND key LIKE ?",
+                        (scope.id, *surviving_touched, f"symbol:%::{qual}"),
+                    ).fetchall()
+                    if len(matches) == 1:
+                        tgt_key = matches[0]["key"]
+                        tgt_path = matches[0]["path"]
+                        store.conn.execute(
+                            "DELETE FROM dep WHERE scope_id = ? AND dependent = ? AND dependency = ? AND role = ?",
+                            (scope.id, ds["dependent"], ds["dependency"], ds["role"]),
+                        )
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, ?, 'exact', ?)",
+                            (scope.id, ds["dependent"], tgt_key, ds["role"], ds["provenance"]),
+                        )
+                        rebound_f_by_rule.setdefault(ds["dependent"], set()).add(tgt_path)
+                for rk_d, dst_files in rebound_f_by_rule.items():
+                    store.conn.execute(
+                        "DELETE FROM dep WHERE scope_id = ? AND dependent = ? AND dependency = ? AND role IN ('binds','binds_file')",
+                        (scope.id, rk_d, f"file:{del_p}"),
+                    )
+                    for df in sorted(dst_files):
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
+                            (scope.id, rk_d, f"file:{df}", f"rebind:{del_p}"),
+                        )
     index.link_cross_file_calls(store, scope.id)
 
     new_edges = _load_all_edges(store, scope.id)
@@ -431,6 +612,28 @@ def on_paths_changed(
             except ValueError:
                 continue
 
+    # C02, RT07, RT6-C01 & D-R6-10: Compute honest final_state BEFORE cache reuse so a `partial` scope
+    # NEVER reuses a cached `complete` result!
+    any_parse_err = parse_errors > 0
+    has_other_code = False
+    for nr in store.conn.execute(
+        "SELECT facts_json FROM node WHERE scope_id = ? AND key LIKE 'file:%'",
+        (scope.id,),
+    ).fetchall():
+        nf = json.loads(nr["facts_json"])
+        if nf.get("parse_ok") is False:
+            any_parse_err = True
+        if nf.get("language") in index.UNSUPPORTED_CODE_LANGS:
+            has_other_code = True
+    is_truncated = store.get_meta(f"scope_truncated:{scope.id}") == "1"
+    full_indexed = store.get_meta(f"scope_full_indexed:{scope.id}") == "1"
+    has_skipped_files = bool(live_skipped)
+    final_state = (
+        "partial"
+        if (any_parse_err or has_other_code or is_truncated or not full_indexed or has_skipped_files)
+        else "current"
+    )
+
     reused_models: list[str] = []
     invalidated_claims: list[str] = []
     queued_jobs: list[str] = []
@@ -488,13 +691,15 @@ def on_paths_changed(
             invalidated_claims.append(f"{cid}@{ver}")
             continue
 
-        # Exact cache hit check (D4-10: exclude rejected zombie-worker results!)
+        # Exact cache hit check (D4-10 & D-R6-10: exclude rejected results AND never reuse `complete` in a `partial` scope!)
+        allowed_cached_v = ("complete", "counterexample") if final_state == "current" else ("counterexample",)
+        ph_cv = ",".join("?" * len(allowed_cached_v))
         cached_res = store.conn.execute(
-            "SELECT id FROM result WHERE input_key = ? AND stage = 'model' "
-            "AND verdict IN ('complete','counterexample') "
-            "AND COALESCE(json_extract(manifest_json, '$.stale_lease_rejected'), 0) = 0 "
-            "ORDER BY created_at DESC LIMIT 1",
-            (desired_key,),
+            f"SELECT id FROM result WHERE input_key = ? AND stage = 'model' "
+            f"AND verdict IN ({ph_cv}) "
+            f"AND COALESCE(json_extract(manifest_json, '$.stale_lease_rejected'), 0) = 0 "
+            f"ORDER BY created_at DESC LIMIT 1",
+            (desired_key, *allowed_cached_v),
         ).fetchone()
 
         if cached_res is not None:
@@ -545,23 +750,6 @@ def on_paths_changed(
             invalidated_claims.append(f"{cid}@{ver}")
             queued_jobs.append(job_id)
 
-    # C02 & RT07: Compute honest final_state across ALL indexed files in scope (never mask
-    # pre-existing SyntaxErrors, truncated indexes, or unsupported non-Python code/SQL files!)
-    any_parse_err = parse_errors > 0
-    has_other_code = False
-    for nr in store.conn.execute(
-        "SELECT facts_json FROM node WHERE scope_id = ? AND key LIKE 'file:%'",
-        (scope.id,),
-    ).fetchall():
-        nf = json.loads(nr["facts_json"])
-        if nf.get("parse_ok") is False:
-            any_parse_err = True
-        if nf.get("language") in index.UNSUPPORTED_CODE_LANGS:
-            has_other_code = True
-    is_truncated = store.get_meta(f"scope_truncated:{scope.id}") == "1"
-    # C-R2: Never promote an uninitialized scope (where index_repository never finished!) to `current`!
-    full_indexed = store.get_meta(f"scope_full_indexed:{scope.id}") == "1"
-    final_state = "partial" if (any_parse_err or has_other_code or is_truncated or not full_indexed) else "current"
     store.set_scope_state(scope.id, final_state, snapshot=new_snap)
     return {
         "changed_paths": norm_paths,
@@ -962,12 +1150,13 @@ def _execute_leased_job_inner(
         "detail": {**(outcome.get("detail") or {}), "model_origin": model_origin},
     }
 
-    # B-05c & B-R5-01: An unauthenticated `agent_proposed` model CANNOT mask a real counterexample
-    # found by deterministic AST synthesis on the claim's real bound symbols (ignoring synthetic
-    # `model_action` edges added by the proposal so an attacker cannot poison AST synthesis with
-    # an existing unmodelable symbol!).
+    # B-05c, B-R5-01 & RT6-A10: An unauthenticated `agent_proposed` model CANNOT mask a real counterexample
+    # found by deterministic AST synthesis on the claim's real bound symbols — OR on the proposal's own
+    # `actions[].binding` symbols when the claim itself was unanchored (`no_bound_symbols`)!
     cur_scope = store.get_scope(job["scope_id"])
     if model_origin == "agent_proposed" and outcome.get("verdict") == "complete" and cur_scope is not None:
+        ast_ir: Optional[dict[str, Any]] = None
+        ast_err: Optional[model.IRValidationError] = None
         try:
             ast_ir = model.synthesize_ir_for_claim(
                 store,
@@ -977,33 +1166,81 @@ def _execute_leased_job_inner(
                 repo_root=Path(cur_scope.worktree),
                 ignore_model_actions=True,
             )
-            if model.semantic_model_digest(ast_ir) != mdigest:
-                ast_comp = tla.compile_ir(ast_ir)
-                ast_out = checks.run_compiled_check(ast_comp, settings)
-                if ast_out.get("verdict") == "counterexample":
-                    outcome = {
-                        **outcome,
-                        "verdict": "partial",
-                        "status": "proposed_model_contradicts_source_ast",
-                        "witness": ast_out.get("witness"),
-                        "detail": {
-                            **(outcome.get("detail") or {}),
-                            "contradicts_deterministic_ast": True,
-                            "ast_verdict": "counterexample",
-                        },
-                    }
         except model.IRValidationError as exc_ast:
-            if exc_ast.code in ("missing_bound_symbol", "unknown_atomicity"):
+            if exc_ast.code == "no_bound_symbols":
+                # RT6-A10: Unanchored/file-only claim — cross-check the proposal's OWN bound symbols!
+                try:
+                    ast_ir = model.synthesize_ir_for_claim(
+                        store,
+                        cur_scope,
+                        job["claim_id"],
+                        job["version"],
+                        repo_root=Path(cur_scope.worktree),
+                        ignore_model_actions=False,
+                    )
+                except model.IRValidationError as exc_ast2:
+                    ast_err = exc_ast2
+            else:
+                ast_err = exc_ast
+
+        if ast_ir is not None and model.semantic_model_digest(ast_ir) != mdigest:
+            ast_comp = tla.compile_ir(ast_ir)
+            ast_out = checks.run_compiled_check(ast_comp, settings)
+            if ast_out.get("verdict") == "counterexample":
                 outcome = {
                     **outcome,
                     "verdict": "partial",
-                    "status": f"proposed_model_{exc_ast.code}",
+                    "status": "proposed_model_contradicts_source_ast",
+                    "witness": ast_out.get("witness"),
                     "detail": {
                         **(outcome.get("detail") or {}),
-                        "ast_crosscheck_error": exc_ast.code,
-                        "ast_crosscheck_message": exc_ast.message,
+                        "contradicts_deterministic_ast": True,
+                        "ast_verdict": "counterexample",
                     },
                 }
+        elif ast_err is not None and ast_err.code in ("missing_bound_symbol", "unknown_atomicity"):
+            outcome = {
+                **outcome,
+                "verdict": "partial",
+                "status": f"proposed_model_{ast_err.code}",
+                "detail": {
+                    **(outcome.get("detail") or {}),
+                    "ast_crosscheck_error": ast_err.code,
+                    "ast_crosscheck_message": ast_err.message,
+                },
+            }
+        elif ast_err is not None and ast_err.code == "unmodelable_shared_writer":
+            # RT7-A02: On an unanchored claim, a proposal cannot poison `ast_crosscheck` by bundling a
+            # buggy extractable function alongside an unmodelable helper (`pool.py::log_noop`)!
+            # Check whether the claim itself had no bound symbols, and cross-check every extractable action
+            # symbol individually (downgrading immediately if any extractable symbol violates the claim!).
+            rule_key_chk = f"rule:{job['claim_id']}@{job['version']}"
+            has_direct_sym_bind = store.conn.execute(
+                "SELECT 1 FROM dep WHERE scope_id = ? AND dependent = ? AND role = 'binds' AND dependency LIKE 'symbol:%' LIMIT 1",
+                (job["scope_id"], rule_key_chk),
+            ).fetchone() is not None
+            if not has_direct_sym_bind:
+                prop_acts = [a for a in (ir.get("actions") or []) if isinstance(a, dict) and a.get("binding")]
+                extractable_bindings = []
+                for pa in prop_acts:
+                    pn = store.get_node(job["scope_id"], f"symbol:{pa['binding']}")
+                    if pn is not None:
+                        pf = pn["facts"]
+                        if pf.get("guarded_transition") or any(e.get("kind") == "write" for e in (pf.get("sql_effects") or [])):
+                            extractable_bindings.append(pa["binding"])
+                # If an unanchored proposal mixes extractable code with unmodelable code, downgrade to `partial`
+                # so it can NEVER claim unverified `complete`!
+                if extractable_bindings:
+                    outcome = {
+                        **outcome,
+                        "verdict": "partial",
+                        "status": "proposed_model_unanchored_unmodelable_mix",
+                        "detail": {
+                            **(outcome.get("detail") or {}),
+                            "ast_crosscheck_error": ast_err.code,
+                            "extractable_bindings": extractable_bindings,
+                        },
+                    }
 
     # Downgrade `complete` -> `partial` if an unresolved writer targets a shared resource
     # OR if the scope index is not `current` (e.g. `.sql` triggers / non-Python writers / parse error) (C10)!
@@ -1546,12 +1783,55 @@ def import_trace_payload(
                 prev_after_state = None
                 continue
 
-            before_raw = ev.get("before") or {}
-            after_raw = ev.get("after") or {}
+            raw_b_val = ev.get("before")
+            raw_a_val = ev.get("after")
+            # RT6-A14a: Reject non-dict `before`/`after` cleanly as `partial` instead of crashing with TypeError!
+            if not isinstance(raw_b_val, dict) or not isinstance(raw_a_val, dict):
+                verdict = _escalate(verdict, "partial")
+                issues.append({"entity": ent, "seq": ev.get("seq"), "reason": "malformed_trace_state"})
+                prev_after_state = None
+                continue
+            before_raw = raw_b_val
+            after_raw = raw_a_val
             before_env = dict(consts)
             after_env = dict(consts)
             missing_fields = []
             domain_errors = []
+            # RT6-A07 & RT7-A05: Honor observed constant columns (e.g. `capacity: 1`) from trace events,
+            # strictly typecheck them (rejecting `True` as int or `"3"` as int!), flag one-sided `after`-only
+            # constants, and check constant continuity across consecutive events!
+            for c_name, c_model_val in consts.items():
+                src_c = field_map.get(c_name, c_name)
+                in_b = src_c in before_raw
+                in_a = src_c in after_raw
+                if in_a and not in_b:
+                    verdict = _escalate(verdict, "partial")
+                    issues.append({"entity": ent, "seq": ev.get("seq"), "reason": f"incomplete_constant_observation:{c_name}"})
+                if in_b:
+                    bv_c = before_raw[src_c]
+                    if (
+                        (type(c_model_val) is bool and type(bv_c) is not bool)
+                        or (type(c_model_val) is int and type(bv_c) is not int)
+                        or (isinstance(c_model_val, str) and not isinstance(bv_c, str))
+                    ):
+                        domain_errors.append({"const": c_name, "phase": "before", "val": bv_c})
+                    else:
+                        before_env[c_name] = bv_c
+                if in_a:
+                    av_c = after_raw[src_c]
+                    if (
+                        (type(c_model_val) is bool and type(av_c) is not bool)
+                        or (type(c_model_val) is int and type(av_c) is not int)
+                        or (isinstance(c_model_val, str) and not isinstance(av_c, str))
+                    ):
+                        domain_errors.append({"const": c_name, "phase": "after", "val": av_c})
+                    else:
+                        after_env[c_name] = av_c
+                elif in_b and not any(de.get("const") == c_name for de in domain_errors):
+                    after_env[c_name] = before_env[c_name]
+                if in_b and in_a and (before_raw[src_c] != after_raw[src_c] or type(before_raw[src_c]) is not type(after_raw[src_c])):
+                    verdict = _escalate(verdict, "mismatch")
+                    issues.append({"entity": ent, "seq": ev.get("seq"), "reason": f"constant_mutated_in_trace:{c_name}"})
             for ir_var in var_names:
                 src_field = field_map.get(ir_var, ir_var)
                 if src_field not in before_raw or src_field not in after_raw:
@@ -1571,7 +1851,7 @@ def import_trace_payload(
                 prev_after_state = None
                 continue
 
-            # Req 6: Enforce state continuity across consecutive events of the same entity!
+            # Req 6 & RT7-A05: Enforce BOTH variable AND observed constant continuity across consecutive events!
             if prev_after_state is not None:
                 discont = {
                     v: {"prev_after": prev_after_state[v], "curr_before": before_env[v]}
@@ -1586,9 +1866,26 @@ def import_trace_payload(
                         "reason": "discontinuous_trace_state",
                         "diffs": discont,
                     })
+                const_discont = {
+                    c: {"prev_after": prev_after_state[c], "curr_before": before_env[c]}
+                    for c in consts
+                    if c in prev_after_state and (prev_after_state[c] != before_env[c] or type(prev_after_state[c]) is not type(before_env[c]))
+                }
+                if const_discont:
+                    verdict = _escalate(verdict, "mismatch")
+                    issues.append({
+                        "entity": ent,
+                        "seq": ev.get("seq"),
+                        "reason": "constant_changed_across_events",
+                        "diffs": const_discont,
+                    })
             prev_after_state = {v: after_env[v] for v in var_names}
+            for c in consts:
+                prev_after_state[c] = after_env[c]
 
-            # A-10: Check TypeOK domains & strict types on before/after!
+            # A-10 & RT7-A05: Check TypeOK domains & strict constant/variable types; still evaluate
+            # predicates on valid-typed out-of-range ints (`pending=99` -> `counterexample`), while
+            # letting type errors (`capacity="3"` raising TypeError) stay cleanly at `mismatch`!
             if domain_errors:
                 verdict = _escalate(verdict, "mismatch")
                 issues.append({
@@ -1603,6 +1900,9 @@ def import_trace_payload(
                 for prop in props:
                     try:
                         prop_ok = bool(_eval_ir_expr(prop["expr"], env_to_check))
+                    except TypeError:
+                        # Type error (e.g. string constant/variable) is already recorded as `mismatch`
+                        prop_ok = True
                     except Exception:
                         prop_ok = False
                     if not prop_ok:
@@ -1910,6 +2210,9 @@ def import_specular_dir(
             "scripts_executed": 0,
         }
 
+    # B6-SEC-07a: Redact secrets from root_dir/name before persisting to external_artifact/evidence/claim!
+    clean_root_dir, _ = claims.redact_secrets(str(root_dir))
+    clean_root_name, _ = claims.redact_secrets(root_dir.name)
     imported_new = 0
     updated = 0
     ts = now_ms()
@@ -1918,7 +2221,7 @@ def import_specular_dir(
             ex = store.conn.execute(
                 "SELECT id, digest FROM external_artifact "
                 "WHERE scope_id = ? AND source_kind = 'specular' AND root_dir = ? AND rel_path = ?",
-                (scope.id, str(root_dir), art["rel_path"]),
+                (scope.id, clean_root_dir, art["rel_path"]),
             ).fetchone()
             if ex is None:
                 store.conn.execute(
@@ -1927,7 +2230,7 @@ def import_specular_dir(
                     (
                         new_id("ext_"),
                         scope.id,
-                        str(root_dir),
+                        clean_root_dir,
                         art["rel_path"],
                         art["artifact_type"],
                         art["digest"],
@@ -1943,16 +2246,16 @@ def import_specular_dir(
                 )
                 updated += 1
 
-        # Index modeling-brief.md as a versioned candidate proposal (D-12, D4-20, B4-SEC-PATH-08: redact secrets!)
+        # Index modeling-brief.md as a versioned candidate proposal (D-12, D4-20, B4-SEC-PATH-08, B6-SEC-07a, D-R6-13)
         brief = next((a for a in discovered if a["rel_path"] == "modeling-brief.md"), None)
         if brief is not None:
-            raw_brief = (root_dir / "modeling-brief.md").read_text(encoding="utf-8", errors="replace").strip()
+            raw_brief = (root_dir / "modeling-brief.md").read_text(encoding="utf-8", errors="replace").replace("\x00", "").strip()
             brief_text, _ = claims.redact_secrets(raw_brief)
             headline = (brief_text.splitlines()[0][:180] if brief_text else "(empty brief)")
             cid = f"specular.brief.{sha256_text(str(root_dir))[:10]}"
-            new_wording = f"Imported Specular modeling brief ({root_dir.name}): {headline}"
+            new_wording = f"Imported Specular modeling brief ({clean_root_name}): {headline}"
             new_cond = canonical_json({
-                "scope": f"external specular import: {root_dir.name}",
+                "scope": f"external specular import: {clean_root_name}",
                 "exception": None,
                 "externally_owned": True,
                 "reported_trace_coverage": reported_coverage,
@@ -1969,7 +2272,7 @@ def import_specular_dir(
                 store.conn.execute(
                     "INSERT OR IGNORE INTO evidence(id, kind, origin, source_digest, excerpt, observed_at) "
                     "VALUES (?, 'history', ?, ?, ?, ?)",
-                    (ev_id, f"specular:{root_dir.name}/modeling-brief.md", brief["digest"], brief_text[:240], ts),
+                    (ev_id, f"specular:{clean_root_name}/modeling-brief.md", brief["digest"], brief_text[:240], ts),
                 )
                 store.conn.execute(
                     "INSERT INTO claim(id, version, kind, wording, predicate_json, conditions_json, "
@@ -1990,7 +2293,7 @@ def import_specular_dir(
                 store.conn.execute(
                     "INSERT OR IGNORE INTO evidence(id, kind, origin, source_digest, excerpt, observed_at) "
                     "VALUES (?, 'history', ?, ?, ?, ?)",
-                    (ev_id, f"specular:{root_dir.name}/modeling-brief.md", brief["digest"], brief_text[:240], ts),
+                    (ev_id, f"specular:{clean_root_name}/modeling-brief.md", brief["digest"], brief_text[:240], ts),
                 )
                 store.conn.execute(
                     "INSERT INTO claim(id, version, kind, wording, predicate_json, conditions_json, "

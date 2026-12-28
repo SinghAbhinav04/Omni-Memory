@@ -32,9 +32,10 @@ RESERVED_FIELDS = frozenset({"authority", "verified", "result", "protected"})
 VALID_KINDS = frozenset({"rule", "reason", "observation", "hypothesis"})
 VALID_OPS = frozenset({"record", "correct", "retire", "propose_model", "import_trace"})
 
-# Detect common credential/secret shapes so they are never persisted verbatim (B-06 / B4-SEC-FMT).
+# Detect common credential/secret shapes so they are never persisted verbatim (B-06 / B4-SEC-FMT / B6-FMT / D-R6-04).
+# NOTE: Every pattern MUST stay O(N) linear time (no unbounded unanchored quantifiers before keywords!).
 _SECRET_PATTERNS = [
-    re.compile(r"(?:sk|rk)[-_](?:live|test|proj|ant)?[-_A-Za-z0-9]{16,}"),
+    re.compile(r"(?:sk|rk)[-_](?:live|test|proj|ant|svcacct)?[-_A-Za-z0-9]{16,}"),
     re.compile(r"whsec_[A-Za-z0-9]{16,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -45,35 +46,51 @@ _SECRET_PATTERNS = [
     re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
     re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"\bdapi[0-9a-fA-F]{16,}\b"),
+    re.compile(r"\bdo[pru]_v1_[0-9a-fA-F]{20,}\b"),
+    re.compile(r"\bhv[sb]\.[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bAGE-SECRET-KEY-1[A-Z0-9]{30,}\b"),
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-    re.compile(r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(r"(?i)\bAuthorization\s*:\s*(?:Bearer|Basic|Token|Digest|AWS4-HMAC-SHA256)[ \t]+[^\r\n]{8,}"),
+    re.compile(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]{16,}"),
     re.compile(r"(?i)\bcurl\s+(?:-[a-zA-Z]+\s+|--[a-z-]+\s+)*(?:-u|--user)\s+[^\s:'\"]+:[^\s'\"]+"),
     re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/_-]{16,}"),
-    re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:[^/\s@]+@[^\s\"']+"),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)"),
+    re.compile(r"(?<![A-Za-z0-9+.-])[a-zA-Z][a-zA-Z0-9+.-]{1,15}://[^/\s:@]{0,64}:[^/\s@]{1,128}@[^\s\"']+"),
+    re.compile(r"(?i)[?&](?:api[_-]?key|apikey|token|access[_-]?token|secret|auth|sig|signature|key)=[^&\s'\"#]{8,}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|$)"),
     re.compile(
-        r"(?i)['\"]?[A-Za-z0-9_-]*(?:api[_-]?key|secret(?:_access_key)?|access[_-]?key|password|passwd|db_pass|private[_-]?key|token|bearer)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9._/+=-]{8,}['\"]?"
+        r"(?i)['\"]?(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{0,32}(?:api[_-]?key|secret(?:_access_key)?|access[_-]?key|password|passwd|db_pass|private[_-]?key|token|bearer)['\"]?[ \t]*[:=][ \t]*(?:[|>][-+]?[ \t]*\r?\n[ \t]+|\r?\n[ \t]+)?(?:'[^'\r\n]{8,}'|\"[^\"\r\n]{8,}\"|[^\s'\"\\,;]{8,})"
     ),
 ]
 
-# Detect hypothetical/question/uncertain/reported-speech phrasing that must not be promoted to an active rule (B-04 / B4-NL / B-R5-08).
+# Detect hypothetical/question/uncertain/reported-speech/retracted/sarcastic phrasing that must not be promoted to an active rule (B-04 / B4-NL / B-R5-08 / B6-NL).
 _HYPOTHETICAL_PREFIX = re.compile(
     r"^\s*(could|should|would|might|may|can|what\s+if|if\s+we|suppose|hypothetically|maybe|perhaps|probably|possibly|"
-    r"assuming|imagine|wonder\s+if|is\s+it\s+true|previously\b|formerly\b|historically\b|wait[\s,\u2014-]+(?:are|is|do|should|could))\b",
+    r"assuming|imagine|wonder(?:ing)?\s+(?:if|whether)|curious\s+(?:if|whether)|is\s+it\s+true|"
+    r"previously\b|formerly\b|historically\b|for\s+the\s+sake\s+of\s+argument|as\s+a\s+thought\s+experiment|"
+    r"in\s+a\s+hypothetical|yeah\s+sure\b|before\s+we\b|"
+    r"wait[\s,\u2014-]+(?:are|is|do|should|could|no\b|actually))\b",
     re.IGNORECASE,
 )
 _HYPOTHETICAL_PHRASE = re.compile(
-    r"\b(not\s+sure|unsure|not\s+decided|undecided|let'?s\s+(?:discuss|check|think|explore|revisit|consider)|"
+    r"(?:\b(not\s+sure|unsure|not\s+decided|haven'?t\s+decided|have\s+not\s+decided|undecided|still\s+deciding|"
+    r"let'?s\s+(?:discuss|check|think|explore|revisit|consider|talk\s+about)|"
     r"brainstorm\w*|thinking\s+about|what\s+if|if\s+we\s+(?:ever|were|launch|decide|should|could)|"
-    r"hypothetically|suppose\s+we|wonder\s+(?:if|whether)|maybe\s+we|perhaps\s+we|could\s+we|should\s+we|"
-    r"would\s+we|might\s+we|we\s+might|in\s+theory|what\s+about|how\s+about|is\s+it\s+true\s+that|"
+    r"hypothetically|hypothetical\s+scenario|in\s+a\s+hypothetical|for\s+the\s+sake\s+of\s+argument|thought\s+experiment|"
+    r"suppose\s+we|wonder(?:ing)?\s+(?:if|whether)|curious\s+(?:if|whether)|maybe\s+we|perhaps\s+we|"
+    r"could\s+we|should\s+we|would\s+we|might\s+we|we\s+(?:could|might|may)\b|in\s+theory|"
+    r"what\s+about|how\s+about|is\s+it\s+true\s+that|before\s+we\s+(?:remove|drop|retire|change|delete|disable|decide)|"
     r"probably|possibly|asked\s+(?:whether|if)|suggested\s+(?:we|that)|claimed\s+(?:that\s+)?|"
-    r"[a-z]+\s+(?:thinks|believes|feels|suspects|guesses)\s+|we\s+rejected\b|ruled\s+out\b|"
-    r"previously,\s*|formerly,\s*|historically,\s*|"
+    r"[a-z]+\s+(?:thinks|believes|feels|suspects|guesses|wants\s+to|proposed|recommended)\s+|"
+    r"need\s+to\s+decide\b|decide\s+whether\b|we\s+rejected\b|ruled\s+out\b|"
+    r"previously,\s*|formerly,\s*|historically,\s*|last\s+quarter\b|"
     r"in\s+the\s+(?:legacy|old)\s+system|old\s+spec\s+said|used\s+to\s+(?:say|be)|"
     r"which\s+caused\s+outages?|decided\s+against|terrible\s+idea|bad\s+idea|should\s+avoid|"
-    r"instead\s+of|rather\s+than|i\s+(?:strongly\s+)?(?:disagree|oppose))\b",
+    r"instead\s+of|rather\s+than|i\s+(?:strongly\s+)?(?:disagree|oppose)|"
+    r"scratch\s+that|never\s*mind|forget\s+(?:i\s+said|that|about\s+that)|just\s+kidding|take\s+that\s+back|"
+    r"disregard\s+that|ignore\s+what\s+i\s+said|yeah\s+sure\b|"
+    r"wait[\s,\u2014-]+no\b|actually[\s,]+(?:scratch|never\s*mind|no\b|forget|don'?t|do\s+not)|"
+    r"(?:am\s+|i'?m\s+)?not\s+saying|not\s+claiming|don'?t\s+assume|do\s+not\s+assume|not\s+suggesting)\b|(?:^|\s)/s(?:\s|$))",
     re.IGNORECASE,
 )
 _NEGATION_OR_HEDGE_RE = re.compile(
@@ -84,10 +101,11 @@ _NEGATION_OR_HEDGE_RE = re.compile(
     re.IGNORECASE,
 )
 _SUFFIX_QUALIFIER_RE = re.compile(
-    r"\b(is\s+(?:completely\s+|totally\s+|strictly\s+|a\s+)?(?:false|wrong|incorrect|forbidden|prohibited|untrue|invalid|terrible|bad\s+idea|not\s+allowed)|"
+    r"(?:\b(is\s+(?:completely\s+|totally\s+|strictly\s+|a\s+)?(?:false|wrong|incorrect|forbidden|prohibited|untrue|invalid|terrible|bad\s+idea|not\s+allowed)|"
     r"not\s+true|never\s+true|not\s+allowed|do\s+not\s+want|don't\s+want|old\s+bug|must\s+change|"
     r"disagree|oppose|only\s+if|only\s+when|in\s+\w+\s+only|\bonly\b|unless|except|excluding|other\s+than|provided\s+that|"
-    r"no,\s*keep|keep\s+it|must\s+keep|must\s+stay|caused\s+outages?)\b",
+    r"no,\s*keep|keep\s+it|must\s+keep|must\s+stay|caused\s+outages?|"
+    r"scratch\s+that|never\s*mind|forget\s+(?:i\s+said|that)|just\s+kidding|wait[\s,\u2014-]+no\b|no\s+one\s+is|last\s+quarter)\b|(?:^|\s)/s(?:\s|$))",
     re.IGNORECASE,
 )
 _EXCEPTION_CLAUSE_RE = re.compile(r"\b(except|unless|excluding|other\s+than|save\s+for)\b", re.IGNORECASE)
@@ -96,15 +114,32 @@ _RESTRICTIVE_QUALIFIERS = frozenset({
     "require", "requires", "required", "must", "mandatory", "enforce", "enforced",
 })
 _ANTONYM_PAIRS = (
-    ({"require", "requires", "required", "must", "mandatory", "enforce"}, {"skip", "bypass", "ignore", "optional", "waive"}),
+    ({"require", "requires", "required", "must", "mandatory", "enforce", "necessary"}, {"skip", "bypass", "ignore", "optional", "waive", "unnecessary"}),
     ({"allow", "allows", "permit", "permits"}, {"forbid", "prohibit", "block", "deny", "reject"}),
     ({"under", "below"}, {"over", "above"}),
     ({"within", "before"}, {"after"}),
     ({"maximum", "max"}, {"minimum", "min"}),
+    ({"valid"}, {"invalid"}),
+    ({"enable", "enabled", "enables"}, {"disable", "disabled", "disables"}),
+    ({"authenticated", "authenticate"}, {"unauthenticated"}),
+    ({"encrypted", "encrypt"}, {"unencrypted"}),
+    ({"verified", "verify"}, {"unverified"}),
+    ({"authorized", "authorize"}, {"unauthorized"}),
+    ({"active"}, {"inactive"}),
+    ({"trusted"}, {"untrusted"}),
+    ({"safe"}, {"unsafe"}),
+    ({"mutable"}, {"immutable"}),
 )
 _PHRASE_ANTONYM_PAIRS = (
     ("at most", "at least"),
     ("less than", "more than"),
+    ("less than", "greater than"),
+    ("less than", "at most"),
+    ("less than", "at least"),
+    ("greater than", "at least"),
+    ("greater than", "at most"),
+    ("more than", "at least"),
+    ("more than", "at most"),
     ("no more than", "no less than"),
     ("up to", "at least"),
 )
@@ -200,24 +235,48 @@ def _redact_recursive(obj: Any) -> tuple[Any, bool]:
     return obj, False
 
 
+_SUSPICIOUS_INVISIBLE_CHARS = frozenset({
+    "\u2800",  # Braille Pattern Blank
+    "\u3164",  # Hangul Filler (NFKC -> U+1160)
+    "\uffa0",  # Halfwidth Hangul Filler (NFKC -> U+1160)
+    "\u02c8", "\u02cc",  # Modifier letter stress marks
+    "\u2028", "\u2029",  # Line/paragraph separators
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",  # Bidi overrides (R7-UNI-05)
+    "\u2066", "\u2067", "\u2068", "\u2069",  # Bidi isolates
+})
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+
+
+def _strip_combining_marks(s: str) -> str:
+    """Fold combining diacritical marks (`Mn`) for secondary polarity/antonym defense (R7-UNI-09)."""
+    return "".join(ch for ch in unicodedata.normalize("NFD", s) if unicodedata.category(ch) != "Mn")
+
+
 def _has_mixed_script_confusable(s: str) -> bool:
-    """Detect mixed Latin + Cyrillic/Greek homoglyph spoofing inside words (B4-UNI-03)."""
+    """Detect mixed-script & full-script homoglyph spoofing, bidi overrides, and invisible obfuscators (B4-UNI / B6-UNI / R7-UNI)."""
     if not s:
         return False
-    for word in re.findall(r"[^\s\W_]+", s, flags=re.UNICODE):
-        scripts: set[str] = set()
-        for ch in word:
-            if not ch.isalpha():
-                continue
-            name = unicodedata.name(ch, "")
-            if "LATIN" in name:
-                scripts.add("LATIN")
-            elif "CYRILLIC" in name:
-                scripts.add("CYRILLIC")
-            elif "GREEK" in name:
-                scripts.add("GREEK")
-        if "LATIN" in scripts and (scripts & {"CYRILLIC", "GREEK"}):
+    has_latin = False
+    has_non_latin = False
+    for ch in s:
+        cp = ord(ch)
+        cat = unicodedata.category(ch)
+        # Flag control chars (except \n, \r, \t), bidi overrides, and known invisible obfuscators
+        if (cat == "Cc" and ch not in ("\n", "\r", "\t")) or ch in _SUSPICIOUS_INVISIBLE_CHARS:
             return True
+        # IPA / Phonetic Extensions / Latin Extended-D small-cap lookalikes (`U+0250..U+02AF`, `U+1D00..U+1DBF`, `U+A720..U+A7FF`)
+        if (0x0250 <= cp <= 0x02AF) or (0x1D00 <= cp <= 0x1DBF) or (0xA720 <= cp <= 0xA7FF):
+            return True
+        if not ch.isalpha():
+            continue
+        name = unicodedata.name(ch, "")
+        if "LATIN" in name:
+            has_latin = True
+        elif name:
+            # Universally catch ANY non-Latin script (Cyrillic, Greek, Armenian, Cherokee, Lisu, Georgian, etc.) mixed with Latin!
+            has_non_latin = True
+    if has_latin and has_non_latin:
+        return True
     return False
 
 
@@ -226,27 +285,60 @@ _INVISIBLE_MN_CHARS = frozenset({
     "\u115f", "\u1160",  # Hangul fillers
     "\u17b4", "\u17b5",  # Khmer vowel inherent
     "\u180b", "\u180c", "\u180d", "\u180e", "\u180f",  # Mongolian free variation selectors
+    "\u2800", "\u3164", "\uffa0", "\u02c8", "\u02cc",  # Braille blank, Hangul fillers, stress marks (B6-UNI)
     *(chr(c) for c in range(0xFE00, 0xFE10)),  # Variation Selectors 1..16
     *(chr(c) for c in range(0xE0100, 0xE01F0)),  # Variation Selectors Supplement
 })
 
 
-def _normalize_whitespace(s: str) -> str:
-    # B4-UNI-01..04, B4-NL-10 & B-R5-07:
-    # 1. Strip invisible format (`Cf`) & invisible joiner/variation-selector (`Mn`) chars FIRST.
-    # 2. Apply NFKC so real diacritics (NFC `café` == NFD `cafe\u0301`) compose identically AND fullwidth `？` -> `?`!
-    # 3. Normalize all apostrophe/quote variants to ASCII.
-    cleaned = "".join(
+def _strip_invisible(s: str) -> str:
+    return "".join(
         ch for ch in (s or "")
-        if unicodedata.category(ch) != "Cf" and ch not in _INVISIBLE_MN_CHARS
+        if unicodedata.category(ch) != "Cf"
+        and not (unicodedata.category(ch) == "Cc" and ch not in ("\n", "\r", "\t"))
+        and ch not in _INVISIBLE_MN_CHARS
     )
-    norm = unicodedata.normalize("NFKC", cleaned.strip())
+
+
+def _normalize_whitespace(s: str) -> str:
+    # B4-UNI-01..04, B4-NL-10, B-R5-07 & B6-UNI:
+    # 1. Strip invisible format (`Cf`), control (`Cc`), & invisible filler/selector chars BEFORE NFKC.
+    # 2. Apply NFKC so real diacritics (NFC `café` == NFD `cafe\u0301`) compose identically AND fullwidth `？` -> `?`!
+    # 3. Strip again AFTER NFKC (since NFKC maps `U+3164`/`U+FFA0` -> `U+1160`!).
+    # 4. Normalize all apostrophe/quote variants to ASCII.
+    cleaned = _strip_invisible(s or "")
+    norm = _strip_invisible(unicodedata.normalize("NFKC", cleaned.strip()))
     for ch in ("\u2019", "\u2018", "\u02bc", "\u02b9", "\u2032"):
         norm = norm.replace(ch, "'")
     for ch in ("\u201c", "\u201d", "\u2033"):
         norm = norm.replace(ch, '"')
     norm = norm.replace("\u00a0", " ")
     return re.sub(r"\s+", " ", norm)
+
+
+_RATE_UNIT_RE = re.compile(
+    r"\b(?:(once|twice|thrice)\s+(?:per|a|an|every)\s+|(?:per|every)\s+)"
+    r"(second|sec|minute|min|hour|hr|day|week|month|year|millisecond|ms)s?\b|"
+    r"\b(hourly|daily|weekly|monthly|yearly|annually)\b",
+    re.IGNORECASE,
+)
+_RATE_UNIT_NORM = {
+    "sec": "second", "min": "minute", "hr": "hour", "ms": "millisecond",
+    "hourly": "hour", "daily": "day", "weekly": "week", "monthly": "month",
+    "yearly": "year", "annually": "year",
+}
+
+
+def _extract_rate_units(text: str) -> list[str]:
+    out: list[str] = []
+    for m in _RATE_UNIT_RE.finditer(text.lower()):
+        if m.group(3):
+            out.append(_RATE_UNIT_NORM.get(m.group(3), m.group(3)))
+        else:
+            freq = (m.group(1) or "").strip()
+            unit = _RATE_UNIT_NORM.get(m.group(2), m.group(2))
+            out.append(f"{freq} per {unit}".strip())
+    return out
 
 
 def _extract_numeric_tokens(text: str) -> list[str]:
@@ -596,8 +688,11 @@ def _verify_speaker(
                 suffix_raw = norm_turn[m_q.end() :]
                 op_name = str(payload.get("op") or "record")
                 norm_wording = _normalize_whitespace(str(wording)).lower()
-                q_has_neg = bool(_STRICT_NEGATION_RE.search(norm_quote))
-                w_has_neg = bool(_STRICT_NEGATION_RE.search(norm_wording))
+                # R7-UNI-09: Also check diacritic-stripped form (`n\u0323ot` -> `not`) for polarity/antonym defense!
+                norm_quote_plain = _strip_combining_marks(norm_quote)
+                norm_wording_plain = _strip_combining_marks(norm_wording)
+                q_has_neg = bool(_STRICT_NEGATION_RE.search(norm_quote) or _STRICT_NEGATION_RE.search(norm_quote_plain))
+                w_has_neg = bool(_STRICT_NEGATION_RE.search(norm_wording) or _STRICT_NEGATION_RE.search(norm_wording_plain))
                 prefix_has_hedge = bool(
                     re.search(
                         r"\b(if|when|unless|except|only\s+if|not\s+true|never\s+claim|false|wrong|incorrect|"
@@ -627,15 +722,57 @@ def _verify_speaker(
                         clean_quote,
                         warnings,
                     )
-                # B-01, B-04, B4-NL & B4-SEM: Check BIDIRECTIONAL polarity, exceptions & semantic fidelity
+                # B-01, B-04, B4-NL, B4-SEM & B6-EXC/MORPH/SEM: Check BIDIRECTIONAL polarity, exceptions & semantic fidelity
                 if op_name != "retire":
-                    # B4-NL-08: If the full turn states an exception (`except`/`unless`/`excluding`) and the agent
-                    # drops it from BOTH `wording` AND `payload["exception"]`, keep inferred!
-                    if _EXCEPTION_CLAUSE_RE.search(norm_turn):
+                    # B4-NL-08 & B6-EXC-01..03: Check BOTH dropped AND substituted/fabricated exceptions!
+                    m_exc_turn = _EXCEPTION_CLAUSE_RE.search(norm_turn)
+                    exc_field_raw = str(payload.get("exception") or "").strip()
+                    exc_field_norm = _normalize_whitespace(exc_field_raw).lower() if exc_field_raw else ""
+                    if m_exc_turn:
+                        turn_exc_tail = norm_turn[m_exc_turn.end() :]
                         exc_in_wording = bool(_EXCEPTION_CLAUSE_RE.search(norm_wording))
-                        exc_in_field = bool(str(payload.get("exception") or "").strip())
-                        if not exc_in_wording and not exc_in_field:
+                        if not exc_in_wording and not exc_field_norm:
                             warnings.append("wording_dropped_exception_from_turn_kept_inferred")
+                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                        if exc_field_norm:
+                            if exc_field_norm in ("none", "n/a", "na", "null", "nil", "no exception", "no exceptions"):
+                                warnings.append("exception_mismatch_with_turn_kept_inferred")
+                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            exc_kw_stop = _CONTENT_STOPWORDS | {"except", "unless", "excluding", "other", "than", "save", "for"}
+                            t_exc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", turn_exc_tail) if t not in exc_kw_stop}
+                            f_exc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", exc_field_norm) if t not in exc_kw_stop}
+                            # R7-EXC-01b/02b & H04: Require exception field to preserve >=60% of the turn's
+                            # exception tokens (blocking "bulk holiday orders" -> "free trial orders" while
+                            # preserving legitimate paraphrases like "Staff previews (pool 0) are exempt."),
+                            # AND reject polarity/negation flips (`non-bulk` vs `bulk`) or widening quantifiers!
+                            t_has_non = bool(re.search(r"\b(?:non-[a-z]+|not|no|without)\b", turn_exc_tail))
+                            f_has_non = bool(re.search(r"\b(?:non-[a-z]+|not|no|without)\b", exc_field_norm))
+                            f_widens = bool(
+                                re.search(r"\b(all|every|any|everyone|anyone)\b", exc_field_norm)
+                                and not re.search(r"\b(all|every|any|everyone|anyone)\b", turn_exc_tail)
+                            )
+                            exc_cov = (len(t_exc_toks & f_exc_toks) / len(t_exc_toks)) if t_exc_toks else 1.0
+                            if t_exc_toks and (not f_exc_toks or exc_cov < 0.6 or (f_has_non != t_has_non) or f_widens):
+                                warnings.append("exception_mismatch_with_turn_kept_inferred")
+                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                    elif exc_field_norm:
+                        # B6-EXC-03 & R7-EXC-03: Fabricating an exception on an unconditional turn must stay inferred,
+                        # while legitimate turn-grounded exceptions (e.g. "and staff previews use a separate pool")
+                        # whose distinctive tokens genuinely appear in `norm_turn` remain allowed!
+                        exc_kw_stop = _CONTENT_STOPWORDS | {"except", "unless", "excluding", "other", "than", "save", "for"}
+                        f_exc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", exc_field_norm) if t not in exc_kw_stop}
+                        t_all_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", norm_turn) if t not in _CONTENT_STOPWORDS}
+                        w_all_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", norm_wording) if t not in _CONTENT_STOPWORDS}
+                        distinct_exc = f_exc_toks - w_all_toks
+                        starts_with_exc_kw = bool(re.match(r"^(?:except|unless|excluding|other\s+than|save\s+for)\b", exc_field_norm))
+                        turn_mentions_exc = bool(re.search(r"\b(except|unless|excluding|exempt\w*|waiv\w*|other\s+than|save\s+for)\b", norm_turn))
+                        if (
+                            exc_field_norm in ("none", "n/a", "na", "null", "nil", "no exception", "no exceptions")
+                            or (starts_with_exc_kw and not turn_mentions_exc)
+                            or not distinct_exc
+                            or not distinct_exc.issubset(t_all_toks)
+                        ):
+                            warnings.append("fabricated_exception_not_in_turn_kept_inferred")
                             return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
                     # B4-NL-01..07: Even on full-turn quote, if turn has conditional/opposition/rejection
                     # clause that wording drops, reject!
@@ -675,25 +812,40 @@ def _verify_speaker(
                             clean_quote,
                             warnings,
                         )
-                    # B4-SEM-05/06/08: Signed/currency/unit numeric preservation (`24h`, `$10`, `10%`, `-10`)!
+                    # B4-SEM-05/06/08 & B6-MORPH-11: Signed/currency/unit numeric & rate-unit preservation!
                     q_nums = _extract_numeric_tokens(norm_quote)
                     w_nums = _extract_numeric_tokens(norm_wording)
                     if q_nums and q_nums != w_nums:
                         warnings.append("wording_altered_numeric_threshold_kept_inferred")
                         return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
-                    q_all_words = set(re.findall(r"[a-z]+", norm_quote))
-                    w_all_words = set(re.findall(r"[a-z]+", norm_wording))
+                    q_rates = _extract_rate_units(norm_quote)
+                    w_rates = _extract_rate_units(norm_wording)
+                    if q_rates and q_rates != w_rates:
+                        warnings.append("wording_altered_numeric_threshold_kept_inferred")
+                        return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                    q_all_words = set(re.findall(r"[a-z]+", norm_quote_plain))
+                    w_all_words = set(re.findall(r"[a-z]+", norm_wording_plain))
                     q_stems = {_stem_token(w) for w in q_all_words}
                     w_stems = {_stem_token(w) for w in w_all_words}
-                    # B4-SEM-01/02: Quantifier widening (`only` -> `all`/`every`/`any` or dropping `only <target>`)!
-                    if "only" in q_all_words and "only" not in w_all_words:
+                    # B4-SEM-01/02 & B6-SEM-ONLY: Dropping `only` (without equivalent `solely`/`exclusively`)
+                    # OR widening `only <target>` to extra actors must stay inferred!
+                    if "only" in q_all_words:
+                        if not (w_all_words & {"only", "solely", "exclusively"}):
+                            warnings.append("wording_widened_quantifier_kept_inferred")
+                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
                         if (w_all_words & {"all", "every", "any"}) or any(
                             _stem_token(m.group(1)) not in w_stems
                             for m in re.finditer(r"\bonly\s+([a-z]+)", norm_quote)
                         ):
                             warnings.append("wording_widened_quantifier_kept_inferred")
                             return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
-                    # B4-SEM-03/04: Phrase comparator inversions (`at most` <-> `at least`, `less than` <-> `more than`)!
+                        # Catch `"Only admins and guests..."` widening `"Only admins..."`
+                        for m_only in re.finditer(r"\bonly\s+([a-z]+)(?:\s+(?:and|or)\s+([a-z]+))?", norm_wording):
+                            extra_role = m_only.group(2)
+                            if extra_role and _stem_token(extra_role) not in q_stems:
+                                warnings.append("wording_widened_quantifier_kept_inferred")
+                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                    # B4-SEM-03/04 & B6-MORPH: Phrase comparator inversions & strict/inclusive shifts!
                     for p_pos, p_neg in _PHRASE_ANTONYM_PAIRS:
                         if (p_pos in norm_quote and p_neg in norm_wording and p_neg not in norm_quote) or (
                             p_neg in norm_quote and p_pos in norm_wording and p_pos not in norm_quote
@@ -760,6 +912,9 @@ def _validate_envelope(payload: dict[str, Any]) -> str:
     event_id = payload.get("event_id")
     if not isinstance(event_id, str) or not event_id.strip():
         raise ClaimError("missing_event_id", "Required non-empty string field 'event_id'.")
+    # R7-SEC-02: Reject secret credentials embedded inside `event_id` before persisting to `applied`!
+    if contains_secret(event_id):
+        raise ClaimError("secret_in_event_id", "Field 'event_id' cannot contain secret-like credentials.")
     op = str(payload.get("op") or "record")
     if op not in VALID_OPS:
         raise ClaimError("invalid_op", f"Unsupported op {op!r}; expected one of {sorted(VALID_OPS)}.")
@@ -885,6 +1040,8 @@ def _apply_claim_write(
     if not isinstance(wording_raw, str) or not wording_raw.strip():
         raise ClaimError("missing_wording", "Required non-empty string field 'wording'.")
     wording, had_secret = redact_secrets(wording_raw.strip())
+    # R7-UNI-05: Strip Trojan-Source bidi override characters before persisting wording!
+    wording = _BIDI_OVERRIDE_RE.sub("", wording)
 
     warnings: list[str] = []
     if had_secret:
@@ -952,19 +1109,25 @@ def _apply_claim_write(
             authority = "inferred"
             warnings.append("fixture_only_binding_kept_inferred")
 
-    # Inspect current versions for this logical claim_id
+    # Inspect current versions for this logical claim_id:
+    # D-R6-02: `current_max` is ONLY for allocating globally unique PK `new_version = current_max + 1`;
+    # ALL CAS / `expected_version` / `prior_version` resolution MUST stay strictly inside `scope.id`!
     latest_row = store.conn.execute(
         "SELECT MAX(version) AS max_v FROM claim WHERE id = ?",
         (claim_id,),
     ).fetchone()
     current_max = int(latest_row["max_v"]) if latest_row and latest_row["max_v"] is not None else 0
 
-    active_row = store.conn.execute(
+    scope_ver_rows = store.conn.execute(
         "SELECT a.version, a.state, a.pinned, c.authority, c.kind, c.conditions_json "
         "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
-        "WHERE a.scope_id = ? AND a.claim_id = ? AND a.state = 'active'",
+        "WHERE a.scope_id = ? AND a.claim_id = ? ORDER BY a.version DESC",
         (scope.id, claim_id),
-    ).fetchone()
+    ).fetchall()
+    scope_ver_map = {int(r["version"]): r for r in scope_ver_rows}
+    scope_max = max(scope_ver_map.keys()) if scope_ver_map else 0
+
+    active_row = next((r for r in scope_ver_rows if r["state"] == "active"), None)
     active_version = int(active_row["version"]) if active_row else 0
     was_pinned = int(active_row["pinned"]) if active_row else 0
     active_authority = active_row["authority"] if active_row else None
@@ -976,22 +1139,12 @@ def _apply_claim_write(
     existing_candidate_row = None
     if active_row is None:
         if expected_version > 0:
-            candidate_target_row = store.conn.execute(
-                "SELECT a.version, a.state, a.pinned, c.authority, c.kind, c.conditions_json "
-                "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
-                "WHERE a.scope_id = ? AND a.claim_id = ? AND a.version = ? AND a.state = 'candidate'",
-                (scope.id, claim_id, expected_version),
-            ).fetchone()
-            if candidate_target_row is not None:
+            cand = scope_ver_map.get(expected_version)
+            if cand is not None and cand["state"] == "candidate":
+                candidate_target_row = cand
                 was_pinned = max(was_pinned, int(candidate_target_row["pinned"]))
         else:
-            existing_candidate_row = store.conn.execute(
-                "SELECT a.version, a.state, a.pinned, c.authority, c.kind, c.conditions_json "
-                "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
-                "WHERE a.scope_id = ? AND a.claim_id = ? AND a.state = 'candidate' "
-                "ORDER BY a.version DESC LIMIT 1",
-                (scope.id, claim_id),
-            ).fetchone()
+            existing_candidate_row = next((r for r in scope_ver_rows if r["state"] == "candidate"), None)
 
     # D-01: Surface cross-scope claim_id awareness without breaking H02 strict scope isolation!
     if expected_version == 0 and active_version == 0 and current_max > 0:
@@ -1002,20 +1155,7 @@ def _apply_claim_write(
         if other_scope is not None:
             warnings.append("cross_scope_claim_id_exists")
 
-    # Security guard (Audit #3, B-07 & B4-LC-01): An unauthenticated `inferred` proposal can NEVER
-    # retire, replace, downgrade, or unpin ANY live protected claim (active OR pinned/legacy candidate)!
-    target_protected_row = active_row or candidate_target_row or existing_candidate_row
-    target_protected_auth = target_protected_row["authority"] if target_protected_row else None
-    target_protected_pin = int(target_protected_row["pinned"]) if target_protected_row else 0
-    inferred_vs_protected = (
-        authority == "inferred"
-        and target_protected_row is not None
-        and (target_protected_auth in ("user_stated", "project_contract", "legacy") or target_protected_pin == 1)
-    )
-    if inferred_vs_protected and (target_protected_row["kind"] == "rule") and kind != "rule":
-        warnings.append("inferred_cannot_downgrade_rule_kind")
-
-    # Compare-and-swap & concurrent proposal handling (D4-13: also detect concurrent candidate conflict!)
+    # Compare-and-swap & concurrent proposal handling (D4-13 & D-R6-02: strictly scope-local!)
     concurrent_conflict = False
     conflict_base_version = active_version
     if expected_version == 0 and active_version > 0:
@@ -1026,17 +1166,16 @@ def _apply_claim_write(
         conflict_base_version = int(existing_candidate_row["version"])
         warnings.append(f"existing_candidate_version_{conflict_base_version}_kept_disputed")
     elif expected_version > 0 and expected_version != active_version:
-        if current_max == 0:
+        if scope_max == 0:
             raise ClaimError(
                 "version_not_found",
-                f"Expected version {expected_version} for claim '{claim_id}', but claim does not exist.",
+                f"Expected version {expected_version} for claim '{claim_id}', but claim does not exist in current scope.",
                 {"claim_id": claim_id, "expected_version": expected_version, "current_version": 0},
             )
-        # Allow clean update of a candidate claim when no active version exists yet
-        if active_version == 0 and (expected_version == current_max or candidate_target_row is not None):
+        # Allow clean update of a candidate claim in THIS scope when no active version exists yet
+        if active_version == 0 and candidate_target_row is not None:
             concurrent_conflict = False
-            if candidate_target_row is not None:
-                conflict_base_version = int(candidate_target_row["version"])
+            conflict_base_version = int(candidate_target_row["version"])
         else:
             concurrent_conflict = True
             warnings.append(
@@ -1044,28 +1183,39 @@ def _apply_claim_write(
             )
 
     new_version = current_max + 1
-    prior_version = expected_version if (0 < expected_version <= current_max) else (active_version or None)
+    # D-R6-02: NEVER inherit `prior_version` from another branch/scope!
+    prior_version = expected_version if (expected_version in scope_ver_map) else (active_version or None)
 
-    # B-08, B4-LC-02, B4-LC-09, B4-LC-10 & D4-03: Guard `op="correct"` against turn hijacking,
-    # superseded-turn rollback, explicit-null field wiping, and stale pre-rename symbol reversion!
-    if op == "correct" and prior_version:
+    # B-08, B4-LC-02/09/10, D4-03 & B6-AUTH-01..05b:
+    # Enforce anti-hijacking, anti-rollback, field-preservation, and anti-tampering guards
+    # for BOTH `op="correct"` AND `op="record"` whenever updating an existing version in this scope!
+    is_updating_existing = prior_version is not None and (
+        op == "correct" or active_row is not None or candidate_target_row is not None
+    )
+    if is_updating_existing and prior_version:
         prior_row = store.conn.execute(
-            "SELECT wording, predicate_json, conditions_json, created_at FROM claim WHERE id = ? AND version = ?",
+            "SELECT kind, wording, predicate_json, conditions_json, authority, created_at "
+            "FROM claim WHERE id = ? AND version = ?",
             (claim_id, prior_version),
         ).fetchone()
         if prior_row is not None:
             prior_cond = json.loads(prior_row["conditions_json"])
+            turn_c = None
+            turn_text_c = ""
             if authority == "user_stated" and not direct_user:
                 turn_ref_c = payload.get("turn_ref")
                 turn_c = store.get_turn(scope.id, str(turn_ref_c)) if turn_ref_c else None
-                # B4-LC-10: Reject replaying a turn that already supported a retired version of this claim OR pre-dates prior_row!
+                turn_text_c = _normalize_whitespace(turn_c["text_excerpt"]).lower() if turn_c else ""
+                # B4-LC-10 & B6-AUTH-05b: Reject replaying a turn that already supported a retired version
+                # of this claim OR pre-dates prior_row!
                 if turn_c is not None:
+                    clean_tr_c, _ = redact_secrets(str(turn_ref_c))
                     replayed_retired = store.conn.execute(
                         "SELECT 1 FROM support s JOIN evidence e ON e.id = s.evidence_id "
                         "JOIN active a ON a.claim_id = s.claim_id AND a.version = s.version "
                         "WHERE a.scope_id = ? AND s.claim_id = ? AND a.state = 'retired' "
                         "AND e.origin = ? AND s.relation = 'supports' LIMIT 1",
-                        (scope.id, claim_id, f"turn:{turn_ref_c}"),
+                        (scope.id, claim_id, f"turn:{clean_tr_c}"),
                     ).fetchone()
                     if replayed_retired is not None or int(turn_c["observed_at"]) < int(prior_row["created_at"]):
                         authority = "inferred"
@@ -1075,7 +1225,6 @@ def _apply_claim_write(
                         # explicit claim_id match) between correction turn and target claim!
                         all_stop_c = _CONTENT_STOPWORDS | _RETIRE_EXTRA_STOPWORDS
                         prior_text = f"{claim_id.replace('.', ' ').replace('_', ' ')} {prior_row['wording']}".lower()
-                        turn_text_c = _normalize_whitespace(turn_c["text_excerpt"]).lower()
                         p_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{3,}", prior_text) if t not in all_stop_c}
                         t_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{3,}", turn_text_c) if t not in all_stop_c}
                         min_need_c = 1 if len(p_toks) <= 2 else 2
@@ -1083,51 +1232,111 @@ def _apply_claim_write(
                             authority = "inferred"
                             warnings.append("correction_turn_unrelated_to_prior_claim")
 
-            # B4-LC-02 & B-R5-05: Unauthenticated agent (`direct_user=False`) cannot silently wipe prior
-            # exception via `None`, `""`, or unverified `clear_exception=True` unless the user turn explicitly
-            # instructs removing the exception!
+            # B6-AUTH-02: Agent (`direct_user=False`) cannot silently downgrade a `rule` to `observation`/`reason`!
+            if not direct_user and authority == "user_stated" and prior_row["kind"] == "rule" and kind != "rule":
+                if not re.search(r"\b(observation\s+only|not\s+a\s+rule|no\s+longer\s+a\s+rule|just\s+a\s+(?:note|reason|observation))\b", turn_text_c):
+                    authority = "inferred"
+                    warnings.append("agent_cannot_downgrade_rule_kind")
+
+            # B4-LC-02, B-R5-05 & B6-AUTH-04: Preserve prior `exception` & `scope`, AND forbid agent from
+            # silently fabricating/overwriting them with values ungrounded in the user turn!
             if prior_cond.get("exception") is not None:
                 user_allows_clear_exc = bool(direct_user and payload.get("clear_exception"))
                 if not user_allows_clear_exc and not direct_user and payload.get("clear_exception"):
-                    tr_e = payload.get("turn_ref")
-                    t_e = store.get_turn(scope.id, str(tr_e)) if tr_e else None
-                    tt_e = _normalize_whitespace(t_e["text_excerpt"]).lower() if t_e else ""
                     if re.search(
                         r"\b(no\s+exceptions?|remove\w*\s+.*exception|drop\w*\s+.*exception|"
                         r"without\s+exception|no\s+longer\s+exempt|remove\w*\s+.*exempt\w*)\b",
-                        tt_e,
+                        turn_text_c,
                     ):
                         user_allows_clear_exc = True
                 if not user_allows_clear_exc:
                     if (not has_exception_key) or (not direct_user and (exception_desc is None or not str(exception_desc).strip())):
                         exception_desc = prior_cond["exception"]
+            if not direct_user and authority == "user_stated" and exception_desc != prior_cond.get("exception") and exception_desc:
+                exc_toks_c = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", _normalize_whitespace(str(exception_desc)).lower()) if t not in _CONTENT_STOPWORDS and t not in ("except", "unless", "excluding", "other", "than")}
+                turn_toks_c = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", turn_text_c) if t not in _CONTENT_STOPWORDS}
+                if not exc_toks_c or not (exc_toks_c & turn_toks_c) or not re.search(r"\b(except|unless|excluding|exempt\w*|waiv\w*|other\s+than)\b", turn_text_c):
+                    authority = "inferred"
+                    warnings.append("unverified_exception_change_kept_disputed")
+
             if prior_cond.get("scope") and (not has_scope_key or (not direct_user and not scope_desc)):
                 scope_desc = prior_cond["scope"]
+            if not direct_user and authority == "user_stated" and scope_desc and scope_desc != (prior_cond.get("scope") or ""):
+                # R7-SCOPE-01: Require EVERY newly added substantive scope token (e.g. `staging`, `tests`, `only`)
+                # to be grounded in `turn_text_c`!
+                prior_sc_toks = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", _normalize_whitespace(str(prior_cond.get("scope") or "")).lower()) if t not in _CONTENT_STOPWORDS}
+                sc_toks_c = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", _normalize_whitespace(scope_desc).lower()) if t not in _CONTENT_STOPWORDS}
+                new_sc_toks = sc_toks_c - prior_sc_toks
+                turn_toks_c = {_stem_token(t) for t in re.findall(r"[a-z0-9]{2,}", turn_text_c) if t not in _CONTENT_STOPWORDS}
+                if not sc_toks_c or not (sc_toks_c & turn_toks_c) or (new_sc_toks and not new_sc_toks.issubset(turn_toks_c)):
+                    authority = "inferred"
+                    warnings.append("unverified_scope_change_kept_disputed")
+
+            # B6-AUTH-01 & R7-PRED-01..04: Preserve prior predicate when omitted/None, AND NEVER allow an
+            # autonomous agent (`direct_user=False`) to unilaterally mutate a founder/protected typed predicate
+            # into `active` (store as `disputed` for founder review instead)!
             if prior_row["predicate_json"] and (not has_predicate_key or (not direct_user and predicate is None)):
                 predicate = json.loads(prior_row["predicate_json"])
-            if not symbols_raw and (not has_symbols_key or not direct_user):
-                # D4-03 & D-R5-07: Prefer current scope-local rebound `dep` edges (BOTH `symbol:` AND `file:`!)
-                # updated by `git mv` over stale `prior_cond["symbols"]` so corrected rules never revert to deleted paths!
-                prior_rule_key = f"rule:{claim_id}@{prior_version}"
-                rebound_syms = store.conn.execute(
+            elif prior_row["predicate_json"] and predicate is not None and not direct_user and authority == "user_stated":
+                prior_pred = json.loads(prior_row["predicate_json"])
+                if canonical_json(predicate) != canonical_json(prior_pred):
+                    authority = "inferred"
+                    warnings.append("unverified_predicate_change_kept_disputed")
+
+            # Resolve existing scope-local rebound symbols for preservation AND rebind checking (D4-03 / B6-AUTH-03 / R7-SYM)
+            prior_rule_key = f"rule:{claim_id}@{prior_version}"
+            rebound_syms = store.conn.execute(
+                "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? "
+                "AND role = 'binds' AND dependency LIKE 'symbol:%'",
+                (scope.id, prior_rule_key),
+            ).fetchall()
+            prior_eff_syms: list[str] = []
+            if rebound_syms:
+                prior_eff_syms = [r["dependency"].removeprefix("symbol:") for r in rebound_syms]
+            else:
+                rebound_files = store.conn.execute(
                     "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? "
-                    "AND role = 'binds' AND dependency LIKE 'symbol:%'",
+                    "AND role IN ('binds', 'binds_file') AND dependency LIKE 'file:%'",
                     (scope.id, prior_rule_key),
                 ).fetchall()
-                if rebound_syms:
-                    symbols_raw = [r["dependency"].removeprefix("symbol:") for r in rebound_syms]
-                else:
-                    rebound_files = store.conn.execute(
-                        "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? "
-                        "AND role IN ('binds', 'binds_file') AND dependency LIKE 'file:%'",
-                        (scope.id, prior_rule_key),
-                    ).fetchall()
-                    if rebound_files:
-                        symbols_raw = [r["dependency"].removeprefix("file:") for r in rebound_files]
-                    elif prior_cond.get("symbols"):
-                        symbols_raw = list(prior_cond["symbols"])
-                if symbols_raw:
+                if rebound_files:
+                    prior_eff_syms = [r["dependency"].removeprefix("file:") for r in rebound_files]
+                elif prior_cond.get("symbols"):
+                    prior_eff_syms = list(prior_cond["symbols"])
+
+            if not symbols_raw and (not has_symbols_key or not direct_user):
+                if prior_eff_syms:
+                    symbols_raw = list(prior_eff_syms)
                     bindings, ambiguities = _resolve_symbols(store, scope, symbols_raw, repo_root)
+            elif prior_eff_syms and symbols_raw and not direct_user and authority == "user_stated":
+                # B6-AUTH-03 & R7-SYM-01/02: Agent cannot silently sever a founder rule from its existing bound
+                # symbols/files; require BOTH explicit move/rebind intent AND whole-token match on the file path!
+                new_sym_set = {b["symbol"] for b in bindings} | set(symbols_raw)
+                dropped_syms = [s for s in prior_eff_syms if s not in new_sym_set]
+                if dropped_syms:
+                    added_syms = [s for s in new_sym_set if s not in set(prior_eff_syms)]
+                    rebind_intent = bool(re.search(r"\b(mov\w*|renam\w*|rebind\w*|migrat\w*|switch\w*|instead\s+of)\b", turn_text_c))
+                    mentions_new = rebind_intent and bool(added_syms) and all(
+                        bool(re.search(r"(?<![a-z0-9_])" + re.escape(s.split("::")[0].lower()) + r"(?![a-z0-9_])", turn_text_c))
+                        for s in added_syms
+                    )
+                    if not mentions_new:
+                        authority = "inferred"
+                        warnings.append("unverified_symbol_rebind_kept_disputed")
+
+    # Security guard (Audit #3, B-07, B4-LC-01 & B6-AUTH-01..05): Re-evaluate AFTER all correction/update guards
+    # so any downgraded `inferred` proposal can NEVER retire, replace, downgrade, or unpin ANY live protected claim!
+    target_protected_row = active_row or candidate_target_row or existing_candidate_row
+    target_protected_auth = target_protected_row["authority"] if target_protected_row else None
+    target_protected_pin = int(target_protected_row["pinned"]) if target_protected_row else 0
+    inferred_vs_protected = (
+        authority == "inferred"
+        and target_protected_row is not None
+        and (target_protected_auth in ("user_stated", "project_contract", "legacy") or target_protected_pin == 1)
+    )
+    if inferred_vs_protected and (target_protected_row["kind"] == "rule") and kind != "rule":
+        if "inferred_cannot_downgrade_rule_kind" not in warnings:
+            warnings.append("inferred_cannot_downgrade_rule_kind")
 
     if hypothetical:
         new_state = "candidate"
@@ -1414,9 +1623,19 @@ def _apply_retire(
             else:
                 before_ret = turn_txt[: m_ret.start()]
                 after_ret = turn_txt[m_ret.end() :]
-                if _STRICT_NEGATION_RE.search(before_ret) or _POST_RETIRE_NEGATION_RE.search(after_ret):
+                _DEFER_COND_RE = re.compile(
+                    r"\b(before\s+we|after\s+we|once\s+we|if\s+we|when\s+we|we\s+(?:could|might|may|will)|"
+                    r"talk\s+about|discuss|consider|next\s+sprint|in\s+the\s+future|plan(?:ning)?\s+to|later\s+on)\b",
+                    re.IGNORECASE,
+                )
+                if (
+                    _STRICT_NEGATION_RE.search(before_ret)
+                    or _POST_RETIRE_NEGATION_RE.search(after_ret)
+                    or _DEFER_COND_RE.search(before_ret)
+                    or _DEFER_COND_RE.search(after_ret)
+                ):
                     authority = "inferred"
-                    warnings.append("negated_retirement_phrase_rejected")
+                    warnings.append("negated_or_conditional_retirement_phrase_rejected")
                 else:
                     crow_t = store.conn.execute(
                         "SELECT wording, created_at FROM claim WHERE id = ? AND version = ?",
@@ -1438,7 +1657,14 @@ def _apply_retire(
                         if already_retired_other is not None and not explicit_cid:
                             authority = "inferred"
                             warnings.append("retirement_turn_already_used_for_other_claim")
-                        elif not explicit_cid and re.search(r"\b(debug\s+logs?|log\s+files?|temp\w*\s+files?|cache\s+files?)\b", turn_txt) and not re.search(r"\b(rule|invariant|policy|requirement|claim)\b", turn_txt):
+                        elif not explicit_cid and re.search(
+                            r"\b(debug\s+logs?|log\s+files?|temp\w*\s+files?|cache\s+files?|"
+                            r"todos?|comments?|dead\s+code|unused\s+(?:imports?|code|variables?|functions?)|"
+                            r"docstrings?|docs?|documentation|print\s+statements?|debug\s+(?:code|prints?|statements?)|"
+                            r"fixtures?|mocks?|unit\s+tests?|test\s+cases?|tests?|feature\s+flags?|flags?|"
+                            r"migrations?|endpoints?|branches?|metrics?|alerts?|dashboards?|banners?)\b",
+                            turn_txt,
+                        ) and not re.search(r"\b(rule|invariant|policy|requirement|claim)\b", turn_txt):
                             authority = "inferred"
                             warnings.append("retirement_turn_targets_files_not_rule")
                         else:
