@@ -168,7 +168,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     info = gitmeta.probe_repo(Path(args.repo).resolve() if args.repo else Path.cwd())
     root = info.worktree
-    settings = config.load_settings(store_dir=args.store_dir)
+    settings = config.load_settings(
+        store_dir=args.store_dir,
+        tla_jar=getattr(args, "tla_jar", None),
+        java_path=getattr(args, "java_path", None),
+    )
     db_path, repo_id = store_path_for_repo(root, settings)
     warnings: list[str] = []
     result_data: dict[str, Any] = {
@@ -262,6 +266,29 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 result_data["adapter"] = ad_res
             except (ValueError, OSError) as exc:
                 sys.stderr.write(f"error: {exc}\n")
+                return 2
+
+        if getattr(args, "discover", False):
+            from . import discover
+            result_data["discovery"] = discover.discover_cold_repo(
+                store, scope, root, record_candidates=True, verify=bool(getattr(args, "verify", False)), settings=settings
+            )
+
+        if getattr(args, "brief", False):
+            from . import discover
+            result_data["discovery_brief"] = discover.build_discovery_brief(store, scope, root)
+
+        if getattr(args, "ingest_mapping", None):
+            from . import discover
+            raw_src = args.ingest_mapping
+            try:
+                raw_txt = sys.stdin.read() if raw_src == "-" else Path(raw_src).read_text(encoding="utf-8")
+                mapping_obj = json.loads(raw_txt)
+                result_data["llm_mapping"] = discover.ingest_llm_mapping(
+                    store, scope, root, mapping_obj, settings=settings, verify=True
+                )
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                sys.stderr.write(f"error: invalid mapping payload: {exc}\n")
                 return 2
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -379,11 +406,21 @@ def _cmd_context(args: argparse.Namespace) -> int:
                 print(f"  Evidence: {detail['evidence_summary']}")
             return 0
 
-        if args.export:
-            exported = context.export_scope_claims(store, scope)
+        if args.export or getattr(args, "spec_dir", None):
+            if getattr(args, "spec_dir", None):
+                from . import blueprint
+                exported = blueprint.export_spec_blueprint(store, scope, root, Path(args.spec_dir))
+            else:
+                exported = context.export_scope_claims(store, scope)
             env = _envelope(snapshot=scope.snapshot, coverage=_coverage_dict(store, scope), warnings=warnings, data=exported)
             if args.json:
                 _emit_json(env)
+            elif getattr(args, "spec_dir", None):
+                print(
+                    f"Exported Spec Blueprint to {exported['out_dir']} "
+                    f"(digest={exported['spec_digest'][:16]}..., models={exported['counts']['models']}, "
+                    f"files={len(exported['files_written'])})"
+                )
             else:
                 print(f"Exported {exported['count']} claims for ref={scope.ref}")
             return 0
@@ -639,6 +676,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--import-specular", default=None, help="Path to Specular output directory (read-only import).")
     p_init.add_argument("--host", choices=["claude", "codex"], default=None, help="Register or remove project-local host adapter.")
     p_init.add_argument("--remove", action="store_true", help="Reverse recorded V2-owned adapter registration.")
+    p_init.add_argument("--discover", action="store_true", help="Auto-discover domain entities, state machines, DB contracts, and candidate invariants on a cold repo.")
+    p_init.add_argument("--verify", action="store_true", help="Run local SANY/TLC verification on discovered candidate invariants.")
+    p_init.add_argument("--brief", action="store_true", help="Emit structured LLM-assisted discovery brief for mapping a cold repo.")
+    p_init.add_argument("--ingest-mapping", default=None, help="Ingest and formally verify an LLM mapping JSON file (or '-' for stdin).")
     p_init.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files or store.")
     p_init.add_argument("--index-limit", type=int, default=500, help="Bounded initial file index count.")
     p_init.add_argument("--json", action="store_true", help="Emit JSON envelope.")
@@ -651,6 +692,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--cursor", default=None, help="Overflow cursor token.")
     p_ctx.add_argument("--claim", default=None, help="Return full detail for a specific claim ID.")
     p_ctx.add_argument("--export", action="store_true", help="Export scoped claims (excluding raw prompts).")
+    p_ctx.add_argument("--spec-dir", default=None, help="Export a portable Spec Blueprint directory (SPEC.md, spec.json, schema.sql, models/*.tla, conformance/traces.ndjson).")
     p_ctx.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
     p_rec = sub.add_parser("record", help="Record a validated claim, correction, model proposal, trace, or retirement.")
