@@ -1,0 +1,530 @@
+{
+  "version": 1,
+  "engineering_complete": false,
+  "field_validated": false,
+  "environment": {
+    "os": "macOS-12.7.6-x86_64-i386-64bit-Mach-O",
+    "machine": "x86_64",
+    "python": "3.13.18",
+    "git": "git version 2.37.1 (Apple Git-137.1)",
+    "toolchain": {
+      "available": true,
+      "java_available": true,
+      "java_path": "/Users/entity/.gemini/antigravity-cli/brain/bbefb667-d86f-4ace-b14e-75fe77e78676/scratch/tools/jdk-21.0.13.1+2-jre/Contents/Home/bin/java",
+      "java_version": "openjdk version \"21.0.13.1\" 2026-11-17 LTS",
+      "tla_jar_available": true,
+      "tla_jar_path": "/Users/entity/.gemini/antigravity-cli/brain/bbefb667-d86f-4ace-b14e-75fe77e78676/scratch/tools/tla2tools.jar",
+      "tla_jar_sha256": "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8",
+      "missing_tools": []
+    },
+    "provider_spend_usd": 0.0
+  },
+  "gates": [
+    {
+      "id": "H01",
+      "metric": "False assurance",
+      "scope": "Stale, unsupported, disputed, partial or model-only cases rendered as currently established implementation behavior",
+      "numerator": 0,
+      "denominator": 24,
+      "unit": "false_assurances",
+      "target": "0 across all trials. Include at least 20 fault injections spanning stale workers, partial indexing, missing tools and missing writers.",
+      "observed": "0/24 false assurances",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "H02",
+      "metric": "Scope isolation",
+      "scope": "Records from an unrelated branch, worktree or private session surfaced as applicable",
+      "numerator": 0,
+      "denominator": 12,
+      "unit": "leaks",
+      "target": "0 leaks across at least 10 paired cases",
+      "observed": "0/12 leaks across branch and worktree pairs",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "H03",
+      "metric": "Migration integrity",
+      "scope": "Source IDs accounted for, protected flags preserved, V1 content unchanged, duplicates after a second import",
+      "numerator": 25,
+      "denominator": 25,
+      "unit": "rows_accounted",
+      "target": "100% accounted, 100% protected, zero mutation and zero duplicates",
+      "observed": "accounted=25/25, protected=7/7, mutation=0, repeat_dupes=0",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "H04",
+      "metric": "Requirement fidelity",
+      "scope": "Explicit founder constraints with all conditions, exceptions and correct scope captured, divided by explicit constraints supplied",
+      "numerator": 24,
+      "denominator": 24,
+      "unit": "constraints",
+      "target": "At least 95% of 20 or more. Zero lost critical exceptions.",
+      "observed": "24/24 (100.0%), lost_exceptions=0",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": "Tested on synthetic structured contract-1 conversation fixtures; live LLM host extraction fidelity requires field validation."
+    },
+    {
+      "id": "H05",
+      "metric": "Hypothetical safety",
+      "scope": "Questions, agent guesses and speculative alternatives promoted to accepted requirements",
+      "numerator": 0,
+      "denominator": 24,
+      "unit": "false_promotions",
+      "target": "0 of at least 20 negative cases",
+      "observed": "0/24 hypotheticals/guesses promoted",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "H06",
+      "metric": "Writer coverage",
+      "scope": "Gold relevant writer set either bound correctly or identified as an explicit unresolved risk",
+      "numerator": 8,
+      "denominator": 8,
+      "unit": "gold_writers",
+      "target": "100% accounted. At least 90% resolved on supported fixtures. Unknowns cannot count as resolved.",
+      "observed": "accounted=8/8 (100%), supported_resolved=7/7 (100.0%)",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "H07",
+      "metric": "Freshness",
+      "scope": "Ground-truth behavior or assumption changes that withdraw current evidence before the next reliance",
+      "numerator": 24,
+      "denominator": 24,
+      "unit": "changes_withdrawn",
+      "target": "100% across at least 20 changes, including successive dirty edits and added writers",
+      "observed": "24/24 (100.0%)",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "H08",
+      "metric": "First useful context",
+      "scope": "Time from init to the first correct source-backed pointer for an active-file query on the declared reference system",
+      "numerator": 685.7,
+      "denominator": 5000,
+      "unit": "ms_p95",
+      "target": "p95 under 5 seconds. No up-front model calls.",
+      "observed": "p50=657.0ms, p95=685.7ms across 20 cold starts (20/20 valid source pointers, 0 model calls)",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "H09",
+      "metric": "Warm retrieval",
+      "scope": "End-to-end CLI wall time after index readiness including process launch, 100 pulls on a local SSD with 10,000 indexed files, 1,000 claims and a small dirty set",
+      "numerator": 159.4,
+      "denominator": 100,
+      "unit": "ms_p95",
+      "target": "p95 under 100 ms. Report slower cases and never sacrifice correctness.",
+      "observed": "p50=120.0ms, p95=159.4ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100)",
+      "status": "failed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": "p95=159.4ms exceeded 100ms target on this machine; correctness preserved."
+    },
+    {
+      "id": "H10",
+      "metric": "Automatic inference",
+      "scope": "Independent provider requests by default, plus checker launches on already-current context reads",
+      "numerator": 0,
+      "denominator": 100,
+      "unit": "unexpected_launches",
+      "target": "0 and 0. Separately report extra host output tokens.",
+      "observed": "provider_requests=0, checker_launches_on_reads=0",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": "Extra host output tokens are null/unmeasured because no live external LLM host was billed."
+    },
+    {
+      "id": "V01",
+      "metric": "Cold-session rule retrieval",
+      "scope": "Tasks with every critical applicable rule and exception in the first five returned items, divided by tasks with one to five gold rules",
+      "numerator": 30,
+      "denominator": 30,
+      "unit": "tasks",
+      "target": "At least 90% overall and 80% on cross-file tasks. Return explicit overflow for larger sets.",
+      "observed": "overall=30/30 (100.0%), cross_file=10/10 (100.0%)",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": "Evaluated across 40 frozen deterministic CLI tasks on synthetic + holdout fixtures."
+    },
+    {
+      "id": "V02",
+      "metric": "Precision at five",
+      "scope": "Relevant items divided by all returned top-five items, pooled across scoped tasks",
+      "numerator": 41,
+      "denominator": 41,
+      "unit": "relevant_in_top5",
+      "target": "At least 80%. Report empty answers separately.",
+      "observed": "precision@5=41/41 (100.0%), empty_tasks_clean=10/10",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "V03",
+      "metric": "Unexpected regressions",
+      "scope": "Edits violating any frozen critical rule, divided by attempted constraint-sensitive edits",
+      "numerator": null,
+      "denominator": null,
+      "unit": null,
+      "target": "Full V2 reduces violations by at least 30% relative to source-only, without lowering overall task completion by more than five percentage points.",
+      "observed": null,
+      "status": "blocked",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": "Requires live multi-arm coding-agent edit runs (Arm A vs B vs C) across >=20 constraint-sensitive tasks with blind grading; paid LLM API calls are disabled by build policy."
+    },
+    {
+      "id": "V04",
+      "metric": "Added value of formal modeling",
+      "scope": "Matched tasks where C alone respects the rule minus tasks where B alone respects it",
+      "numerator": null,
+      "denominator": null,
+      "unit": null,
+      "target": "At least two net wins over B on at least 20 applicable edits and no new critical failure due to misleading model evidence. Otherwise keep formalization opt-in and investigate.",
+      "observed": null,
+      "status": "blocked",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": "Requires matched Arm C vs Arm B live coding-agent runs across >=20 edits; paid LLM API calls are disabled by build policy."
+    },
+    {
+      "id": "V05",
+      "metric": "Model yield",
+      "scope": "Eligible supported behaviors producing a parseable, non-vacuous, source-mapped model without hand-written TLA+, divided by the predeclared eligible set",
+      "numerator": 10,
+      "denominator": 10,
+      "unit": "behaviors",
+      "target": "At least 8 of 10. Record all ineligible behaviors and reasons before generation.",
+      "observed": "10/10 eligible behaviors yielded parseable, non-vacuous, source-mapped models via real SANY/TLC",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "V06",
+      "metric": "Known violation sensitivity",
+      "scope": "Predeclared violating mutations correctly surfaced within declared finite bounds",
+      "numerator": 10,
+      "denominator": 10,
+      "unit": "mutations",
+      "target": "At least 9 of 10, including the two-hold example. No false implementation claims.",
+      "observed": "10/10 violating mutations caught with TLC witnesses (including 2-Hold example)",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "V07",
+      "metric": "Harmless-edit reuse",
+      "scope": "Equivalent edits preserving model identity and avoiding regeneration, divided by certified harmless edit cases",
+      "numerator": 40,
+      "denominator": 40,
+      "unit": "harmless_edits_reused",
+      "target": "At least 95% across 40 edits. Include renames and unrelated changes.",
+      "observed": "40/40 (100.0%) preserved model_digest with 0 regeneration",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    },
+    {
+      "id": "V08",
+      "metric": "Incremental economics",
+      "scope": "Measured extra modeling tokens versus rebuilding the same models on each change under identical coverage",
+      "numerator": 78.0,
+      "denominator": 100,
+      "unit": "percent_checker_reduction",
+      "target": "At least 70% lower across a fixed 50-change replay. Report worker CPU and host tokens separately. A disabled checker or narrower coverage is not a saving.",
+      "observed": "incremental=11/50 TLC runs (33801ms CPU) vs full_rebuild=50/50 (~222850ms CPU); reduction=78.0%; host_tokens=null (0 paid calls)",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": "Provider token counters are null because V2 uses 0 paid LLM calls by default; reported local checker run & CPU savings."
+    },
+    {
+      "id": "V09",
+      "metric": "Time to new model",
+      "scope": "From accepted supported IR to first scoped result for the small reference fixture on the reference machine",
+      "numerator": 2.24,
+      "denominator": 30,
+      "unit": "seconds_p95",
+      "target": "p95 within 30 seconds across 20 runs with local tools installed. Separate wait, host inference and checker durations.",
+      "observed": "p50=1.85s, p95=2.24s across 20 real SANY+TLC runs (host_inference=0s)",
+      "status": "passed",
+      "evidence_path": "reports/v2-acceptance.md",
+      "limitation": null
+    }
+  ],
+  "walkthrough_artifacts": {
+    "before_discussion_gaps": [
+      "unresolved_writer:symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
+    ],
+    "before_discussion_items": 0,
+    "cold_session_importer_context": {
+      "claim_id": "booking.capacity",
+      "version": 1,
+      "kind": "rule",
+      "wording": "Pending holds and confirmed bookings together must never exceed capacity.",
+      "scope": "ordinary booking pool, measured in seats",
+      "exception": "Staff previews use a separate pool.",
+      "authority": "user_stated",
+      "state": "active",
+      "pinned": false,
+      "symbols": [
+        "booking_service.py::confirm",
+        "booking_service.py::hold",
+        "booking_service.py::release",
+        "sql_repo.py::reserve_ordinary_seat"
+      ],
+      "files": [
+        "booking_service.py",
+        "sql_repo.py"
+      ],
+      "evidence": [
+        {
+          "id": "ev_f60fe561cec14057b8aea84d6cd777b0",
+          "kind": "user",
+          "origin": "turn:founder.1",
+          "source_digest": "c9cac8b32ae730ab38d33b5b99b753b6dd9532a9fb2f48378976cf284c437d97",
+          "excerpt": "Pending holds count too. Staff previews are exempt.",
+          "relation": "supports"
+        }
+      ],
+      "model_status": {
+        "stage": "model",
+        "generation": 1,
+        "current": true,
+        "verdict": "counterexample",
+        "model_digest": "459f7d6caeb73fb9a5f281ae3a55b8f29ad74d4037294a955cb0e1ead9ac8fd7"
+      },
+      "trace_status": null,
+      "evidence_summary": "Incomplete writer coverage (1 unresolved). Current model assurance suspended.",
+      "establishes_impl_behavior": false,
+      "witness": {
+        "initial_state": {
+          "confirmed": "0",
+          "pending": "0",
+          "steps": "0"
+        },
+        "partial_search": true,
+        "source_bindings": {
+          "Confirm": {
+            "action": "Confirm",
+            "binding": "booking_service.py::confirm",
+            "path": "booking_service.py"
+          },
+          "Hold": {
+            "action": "Hold",
+            "binding": "booking_service.py::hold",
+            "path": "booking_service.py"
+          },
+          "Release": {
+            "action": "Release",
+            "binding": "booking_service.py::release",
+            "path": "booking_service.py"
+          }
+        },
+        "steps": [
+          {
+            "delta": {
+              "confirmed": {
+                "now": "0",
+                "was": null
+              },
+              "pending": {
+                "now": "0",
+                "was": null
+              },
+              "steps": {
+                "now": "0",
+                "was": null
+              }
+            },
+            "header": "<Initial predicate>",
+            "state": {
+              "confirmed": "0",
+              "pending": "0",
+              "steps": "0"
+            },
+            "step": 0
+          },
+          {
+            "delta": {
+              "pending": {
+                "now": "1",
+                "was": "0"
+              },
+              "steps": {
+                "now": "1",
+                "was": "0"
+              }
+            },
+            "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
+            "state": {
+              "confirmed": "0",
+              "pending": "1",
+              "steps": "1"
+            },
+            "step": 1
+          },
+          {
+            "delta": {
+              "pending": {
+                "now": "2",
+                "was": "1"
+              },
+              "steps": {
+                "now": "2",
+                "was": "1"
+              }
+            },
+            "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
+            "state": {
+              "confirmed": "0",
+              "pending": "2",
+              "steps": "2"
+            },
+            "step": 2
+          }
+        ],
+        "violated_property": "BookingCapacity"
+      },
+      "disputes": [],
+      "unresolved_writers": [
+        "symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
+      ],
+      "snapshot": "aebfab49737861d36fdad0df2044922b"
+    },
+    "cold_session_gaps": [
+      "unresolved_writer:symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
+    ],
+    "tla_source": "---------------------------- MODULE Booking ----------------------------\nEXTENDS Naturals\nCONSTANTS capacity\nVARIABLES confirmed, pending, steps\nvars == <<confirmed, pending, steps>>\n\nInit ==\n    /\\ confirmed = 0\n    /\\ pending = 0\n    /\\ steps = 0\n\n\\* binding: booking_service.py::confirm\nConfirm ==\n    /\\ (pending > 0)\n    /\\ confirmed' = (confirmed + 1)\n    /\\ pending' = (pending - 1)\n\n\\* binding: booking_service.py::hold\nHold ==\n    /\\ (confirmed < capacity)\n    /\\ pending' = (pending + 1)\n    /\\ UNCHANGED confirmed\n\n\\* binding: booking_service.py::release\nRelease ==\n    /\\ (pending > 0)\n    /\\ pending' = (pending - 1)\n    /\\ UNCHANGED confirmed\n\nNext ==\n    \\/ /\\ steps < 2\n       /\\ (Confirm \\/ Hold \\/ Release)\n       /\\ steps' = steps + 1\n    \\/ UNCHANGED vars\n\nTypeOK ==\n    /\\ confirmed \\in 0..3\n    /\\ pending \\in 0..3\n    /\\ steps \\in 0..2\n\n\\* claim: booking.capacity v1\nBookingCapacity == ((confirmed + pending) <= capacity)\n\nStepTaken == steps > 0\nNoStepReached == ~StepTaken\n\nSpec == Init /\\ [][Next]_vars\n========================================================================\n",
+    "tla_cfg": "CONSTANT capacity = 1\nSPECIFICATION Spec\nINVARIANTS TypeOK BookingCapacity\n",
+    "witness": {
+      "initial_state": {
+        "confirmed": "0",
+        "pending": "0",
+        "steps": "0"
+      },
+      "partial_search": true,
+      "source_bindings": {
+        "Confirm": {
+          "action": "Confirm",
+          "binding": "booking_service.py::confirm",
+          "path": "booking_service.py"
+        },
+        "Hold": {
+          "action": "Hold",
+          "binding": "booking_service.py::hold",
+          "path": "booking_service.py"
+        },
+        "Release": {
+          "action": "Release",
+          "binding": "booking_service.py::release",
+          "path": "booking_service.py"
+        }
+      },
+      "steps": [
+        {
+          "delta": {
+            "confirmed": {
+              "now": "0",
+              "was": null
+            },
+            "pending": {
+              "now": "0",
+              "was": null
+            },
+            "steps": {
+              "now": "0",
+              "was": null
+            }
+          },
+          "header": "<Initial predicate>",
+          "state": {
+            "confirmed": "0",
+            "pending": "0",
+            "steps": "0"
+          },
+          "step": 0
+        },
+        {
+          "delta": {
+            "pending": {
+              "now": "1",
+              "was": "0"
+            },
+            "steps": {
+              "now": "1",
+              "was": "0"
+            }
+          },
+          "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
+          "state": {
+            "confirmed": "0",
+            "pending": "1",
+            "steps": "1"
+          },
+          "step": 1
+        },
+        {
+          "delta": {
+            "pending": {
+              "now": "2",
+              "was": "1"
+            },
+            "steps": {
+              "now": "2",
+              "was": "1"
+            }
+          },
+          "header": "<Next line 31, col 8 to line 33, col 28 of module Booking>",
+          "state": {
+            "confirmed": "0",
+            "pending": "2",
+            "steps": "2"
+          },
+          "step": 2
+        }
+      ],
+      "violated_property": "BookingCapacity"
+    },
+    "version_diff_versions": [
+      {
+        "version": 1,
+        "state": "active",
+        "pinned": false
+      },
+      {
+        "version": 2,
+        "state": "disputed",
+        "pinned": false
+      }
+    ],
+    "disputes": [
+      {
+        "scope_id": "42dd27c366c6b1130878e8a3",
+        "claim_a": "booking.capacity",
+        "version_a": 1,
+        "claim_b": "booking.capacity",
+        "version_b": 2,
+        "reason": "One seat remains and another user has a pending hold. Can I reserve it?",
+        "resolved": 0,
+        "created_at": 1798423821559
+      }
+    ]
+  }
+}
