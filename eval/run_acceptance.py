@@ -874,9 +874,10 @@ def eval_h09_h10_warm_retrieval_and_auto_inference(tmp: Path) -> tuple[dict[str,
                     rel = f"pkg_{d:02d}/mod_{f:03d}.py"
                     fkey = f"file:{rel}"
                     skey = f"symbol:{rel}::fn_{d}_{f}"
+                    real_dig = hashlib.sha256(f"def fn_{d}_{f}(x):\n    return x + 1\n".encode("utf-8")).hexdigest()
                     store.conn.execute(
                         "INSERT OR IGNORE INTO node VALUES (?, ?, ?, ?, ?)",
-                        (scope.id, fkey, "d" * 32, rel, '{"kind":"file","language":"python","file_role":"source","parse_ok":true}'),
+                        (scope.id, fkey, real_dig, rel, '{"kind":"file","language":"python","file_role":"source","parse_ok":true}'),
                     )
                     store.conn.execute(
                         "INSERT OR IGNORE INTO node VALUES (?, ?, ?, ?, ?)",

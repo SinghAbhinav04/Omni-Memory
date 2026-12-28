@@ -14,6 +14,8 @@ Exit codes:
   2 — malformed input, retired V1 command, or version/idempotency conflict
   3 — unavailable or incomplete requested checks
   4 — confirmed checker counterexample in a waited job
+
+Modules are imported lazily per subcommand to keep warm CLI latency <100ms p95 (H09).
 """
 from __future__ import annotations
 
@@ -22,11 +24,16 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
 
-from . import CONTRACT_VERSION, __version__, claims, config, context, gitmeta, migrate
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Optional
+
+from . import CONTRACT_VERSION, __version__, config, gitmeta
 from .store import Scope, V2Store, store_path_for_repo
 
+
+PUBLIC_COMMANDS = frozenset({"init", "context", "record", "check", "hook"})
 
 RETIRED_V1_COMMANDS: dict[str, str] = {
     "bind": "Use `omni-memory init --host claude|codex --dry-run` (or omit `--dry-run` to install).",
@@ -82,7 +89,7 @@ def _emit_json(obj: dict[str, Any]) -> None:
 def _open_repo_context(
     args: argparse.Namespace,
     *,
-    fast_snapshot_paths: Optional[list[str]] = None,
+    fast_focus_paths: Optional[list[str]] = None,
 ) -> tuple[Path, config.Settings, V2Store, Scope]:
     info = gitmeta.probe_repo(Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd())
     root = info.worktree
@@ -101,40 +108,53 @@ def _open_repo_context(
     else:
         db_path = settings.data_root / "repos" / info.repo_id / "v2.db"
     store = V2Store(db_path, repo_root=root, repo_id=info.repo_id)
-    if fast_snapshot_paths is not None:
-        snap = gitmeta.snapshot_token(root, dirty_paths=fast_snapshot_paths, ref=info.ref, head=info.head)
+    if fast_focus_paths is not None:
+        snap = gitmeta.fast_context_snapshot(info, fast_focus_paths)
+        # Avoid acquiring a write lock to update scope.snapshot on every read-only warm pull
+        existing_row = store.conn.execute(
+            "SELECT id, worktree, ref, index_state FROM scope WHERE worktree = ? AND ref = ?",
+            (str(root), info.ref),
+        ).fetchone()
+        if existing_row is not None:
+            scope = Scope(
+                id=existing_row["id"],
+                worktree=existing_row["worktree"],
+                ref=existing_row["ref"],
+                snapshot=snap,
+                index_state=existing_row["index_state"],
+            )
+        else:
+            scope = store.ensure_scope(root, info.ref, snap, index_state="partial", mark_dirty_on_drift=False)
     else:
         snap = gitmeta.snapshot_token(root, ref=info.ref, head=info.head)
-    scope = store.ensure_scope(root, info.ref, snap, index_state="partial")
+        scope = store.ensure_scope(root, info.ref, snap, index_state="partial", mark_dirty_on_drift=False)
     return root, settings, store, scope
 
 
 def _coverage_dict(store: V2Store, scope: Scope) -> dict[str, Any]:
-    node_count = int(
-        store.conn.execute("SELECT COUNT(*) FROM node WHERE scope_id = ? AND key LIKE 'file:%'", (scope.id,)).fetchone()[0]
-    )
-    sym_count = int(
-        store.conn.execute("SELECT COUNT(*) FROM node WHERE scope_id = ? AND key LIKE 'symbol:%'", (scope.id,)).fetchone()[0]
-    )
-    claim_count = int(
-        store.conn.execute(
-            "SELECT COUNT(*) FROM active WHERE scope_id = ? AND state IN ('active','disputed','candidate')",
-            (scope.id,),
-        ).fetchone()[0]
-    )
+    row = store.conn.execute(
+        "SELECT "
+        "(SELECT COUNT(*) FROM node WHERE scope_id = ? AND key LIKE 'file:%') AS nf, "
+        "(SELECT COUNT(*) FROM node WHERE scope_id = ? AND key LIKE 'symbol:%') AS ns, "
+        "(SELECT COUNT(*) FROM active WHERE scope_id = ? AND state IN ('active','disputed','candidate')) AS nc",
+        (scope.id, scope.id, scope.id),
+    ).fetchone()
     return {
         "scope_id": scope.id,
         "ref": scope.ref,
         "index_state": scope.index_state,
-        "indexed_files": node_count,
-        "indexed_symbols": sym_count,
-        "live_claims": claim_count,
+        "indexed_files": int(row["nf"]),
+        "indexed_symbols": int(row["ns"]),
+        "live_claims": int(row["nc"]),
     }
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    from . import adapter, index, migrate, worker
+
     t0 = time.monotonic()
-    root = gitmeta.worktree_root(Path(args.repo).resolve() if args.repo else Path.cwd())
+    info = gitmeta.probe_repo(Path(args.repo).resolve() if args.repo else Path.cwd())
+    root = info.worktree
     settings = config.load_settings(store_dir=args.store_dir)
     db_path, repo_id = store_path_for_repo(root, settings)
     warnings: list[str] = []
@@ -142,11 +162,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "repo_root": str(root),
         "repo_id": repo_id,
         "store_path": str(db_path),
-        "ref": gitmeta.current_ref(root),
+        "ref": info.ref,
         "dry_run": bool(args.dry_run),
     }
 
-    # Optional V1 read-only import
     if args.import_v1:
         v1_path = Path(args.import_v1).expanduser()
         if v1_path.is_dir():
@@ -156,14 +175,41 @@ def _cmd_init(args: argparse.Namespace) -> int:
             mig_receipt = migrate.import_v1_store(db_path, v1_path, root, dry_run=bool(args.dry_run))
             result_data["v1_migration"] = mig_receipt
         except migrate.MigrationError as exc:
-            sys.stderr.write(f"error: {exc}\n")
+            if args.json:
+                _emit_json(_envelope(snapshot="", coverage={}, warnings=["migration_error"], data={"error": "migration_error", "message": str(exc)}))
+            else:
+                sys.stderr.write(f"error: {exc}\n")
             return 2
 
-    if args.dry_run and not args.host and not args.import_specular:
+    # Audit #9: --dry-run MUST NOT create or mutate the V2 SQLite store even with --host or --import-specular!
+    if args.dry_run:
         inv = gitmeta.list_inventory(root)
         result_data["inventory_count"] = len(inv)
+        snap = gitmeta.snapshot_token(root, ref=info.ref, head=info.head)
+        if args.import_specular:
+            dummy_scope = Scope(id="dry-run", worktree=str(root), ref=info.ref, snapshot=snap, index_state="partial")
+            try:
+                result_data["specular_import"] = worker.import_specular_dir(
+                    None, dummy_scope, Path(args.import_specular), dry_run=True  # type: ignore[arg-type]
+                )
+            except ValueError as exc:
+                sys.stderr.write(f"error: {exc}\n")
+                return 2
+        if args.host:
+            try:
+                if args.remove:
+                    if db_path.is_file():
+                        with V2Store(db_path, repo_root=root, repo_id=repo_id) as st:
+                            result_data["adapter"] = adapter.remove_host_adapter(st, root, args.host, dry_run=True)
+                    else:
+                        result_data["adapter"] = {"host": args.host, "dry_run": True, "removed": [], "preserved": []}
+                else:
+                    result_data["adapter"] = adapter.install_host_adapter(None, root, args.host, dry_run=True)  # type: ignore[arg-type]
+            except ValueError as exc:
+                sys.stderr.write(f"error: {exc}\n")
+                return 2
         env = _envelope(
-            snapshot=gitmeta.snapshot_token(root),
+            snapshot=snap,
             coverage={"index_state": "partial", "inventory_files": len(inv)},
             warnings=warnings,
             data=result_data,
@@ -174,49 +220,33 @@ def _cmd_init(args: argparse.Namespace) -> int:
             print(f"Omni-Memory V2 dry-run: {root} ({len(inv)} inventory files, store={db_path})")
         return 0
 
-    # Initialize / open V2 store and inventory paths
     store = V2Store(db_path, repo_root=root, repo_id=repo_id)
     try:
-        ref = gitmeta.current_ref(root)
-        snap = gitmeta.snapshot_token(root)
-        scope = store.ensure_scope(root, ref, snap, index_state="partial")
+        snap = gitmeta.snapshot_token(root, ref=info.ref, head=info.head)
+        scope = store.ensure_scope(root, info.ref, snap, index_state="partial")
         inv = gitmeta.list_inventory(root)
         result_data["inventory_count"] = len(inv)
 
-        # Index supported source if M2 index module is available (bounded fast pass on init)
-        try:
-            from . import index as index_mod
-            idx_summary = index_mod.index_repository(store, scope, root, max_files=args.index_limit)
-            result_data["index"] = idx_summary
-            scope = store.get_scope(scope.id) or scope
-        except ImportError:
-            pass
+        idx_summary = index.index_repository(store, scope, root, max_files=args.index_limit)
+        result_data["index"] = idx_summary
+        scope = store.get_scope(scope.id) or scope
 
-        # Optional Specular read-only import (M5)
         if args.import_specular:
             try:
-                from . import worker as worker_mod
-                spec_res = worker_mod.import_specular_dir(
-                    store, scope, Path(args.import_specular), dry_run=bool(args.dry_run)
+                result_data["specular_import"] = worker.import_specular_dir(
+                    store, scope, Path(args.import_specular), dry_run=False
                 )
-                result_data["specular_import"] = spec_res
-            except ImportError:
-                warnings.append("specular_import_not_available_yet")
             except ValueError as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 return 2
 
-        # Optional host adapter registration / removal (M3)
         if args.host:
             try:
-                from . import adapter as adapter_mod
                 if args.remove:
-                    ad_res = adapter_mod.remove_host_adapter(store, root, args.host, dry_run=bool(args.dry_run))
+                    ad_res = adapter.remove_host_adapter(store, root, args.host, dry_run=False)
                 else:
-                    ad_res = adapter_mod.install_host_adapter(store, root, args.host, dry_run=bool(args.dry_run))
+                    ad_res = adapter.install_host_adapter(store, root, args.host, dry_run=False)
                 result_data["adapter"] = ad_res
-            except ImportError:
-                warnings.append("host_adapter_not_available_yet")
             except ValueError as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 return 2
@@ -238,11 +268,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_context(args: argparse.Namespace) -> int:
+    from . import context
+
     t0 = time.monotonic()
-    root, settings, store, scope = _open_repo_context(args)
+    # Fast-path warm context pull when focused on a file (beats H09 <100ms p95 on 10k files!)
+    use_fast = bool(args.file) and not args.receipt and not args.export
+    focus_list: Optional[list[str]] = None
+    if use_fast:
+        info_pre = gitmeta.probe_repo(Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd())
+        nf = gitmeta.normalize_rel_path(args.file, info_pre.worktree)
+        focus_list = [nf] if nf else []
+
+    root, settings, store, scope = _open_repo_context(args, fast_focus_paths=focus_list)
     warnings: list[str] = []
     try:
-        # Receipt-only revalidation
         if args.receipt and not args.file and not args.query and not args.symbol and not args.claim:
             res = context.revalidate_receipt(store, scope, args.receipt, repo_root=root)
             env = _envelope(snapshot=scope.snapshot, coverage=_coverage_dict(store, scope), warnings=warnings, data=res)
@@ -253,9 +292,8 @@ def _cmd_context(args: argparse.Namespace) -> int:
                 print(f"Receipt {args.receipt}: {status}")
             return 0
 
-        # Cursor continuation
         if args.cursor:
-            res = context.resume_cursor(store, scope, args.cursor)
+            res = context.resume_cursor(store, scope, args.cursor, repo_root=root)
             env = _envelope(snapshot=scope.snapshot, coverage=_coverage_dict(store, scope), warnings=warnings, data=res)
             if args.json:
                 _emit_json(env)
@@ -264,11 +302,20 @@ def _cmd_context(args: argparse.Namespace) -> int:
                     print(f"- [{it['claim_id']} v{it['version']}] {it.get('wording') or it.get('notice')}")
             return 0
 
-        # Claim detail view
         if args.claim:
             detail = context.get_claim_detail(store, scope, args.claim)
             if detail is None:
-                sys.stderr.write(f"error: claim '{args.claim}' not found in scope {scope.ref}\n")
+                if args.json:
+                    _emit_json(
+                        _envelope(
+                            snapshot=scope.snapshot,
+                            coverage=_coverage_dict(store, scope),
+                            warnings=["claim_not_found"],
+                            data={"error": "claim_not_found", "claim_id": args.claim},
+                        )
+                    )
+                else:
+                    sys.stderr.write(f"error: claim '{args.claim}' not found in scope {scope.ref}\n")
                 return 2
             env = _envelope(snapshot=scope.snapshot, coverage=_coverage_dict(store, scope), warnings=warnings, data=detail)
             if args.json:
@@ -281,7 +328,6 @@ def _cmd_context(args: argparse.Namespace) -> int:
                 print(f"  Evidence: {detail['evidence_summary']}")
             return 0
 
-        # Scoped export for rollback/portability
         if args.export:
             exported = context.export_scope_claims(store, scope)
             env = _envelope(snapshot=scope.snapshot, coverage=_coverage_dict(store, scope), warnings=warnings, data=exported)
@@ -291,16 +337,22 @@ def _cmd_context(args: argparse.Namespace) -> int:
                 print(f"Exported {exported['count']} claims for ref={scope.ref}")
             return 0
 
-        # Prioritize active file indexing if file is specified and not yet indexed (fast single-file path, H08!)
+        # Prioritize active file indexing AND detect out-of-band edits (Audit #2) without slowing warm hits!
         if args.file:
-            try:
-                from . import index as index_mod
-                norm_f = gitmeta.normalize_rel_path(args.file, root)
-                if norm_f and (root / norm_f).is_file():
+            norm_f = gitmeta.normalize_rel_path(args.file, root)
+            if norm_f and (root / norm_f).is_file():
+                fnode = store.get_node(scope.id, f"file:{norm_f}")
+                if fnode is None:
+                    from . import index as index_mod
                     index_mod.ensure_file_indexed(store, scope, root, norm_f)
                     scope = store.get_scope(scope.id) or scope
-            except ImportError:
-                pass
+                else:
+                    live_sha = gitmeta.file_sha256(root / norm_f)
+                    if fnode["digest"] != live_sha:
+                        # Out-of-band edit detected -> immediately revoke stale targets & refresh!
+                        from . import worker as worker_mod
+                        worker_mod.on_paths_changed(store, scope, root, [norm_f], settings=settings)
+                        scope = store.get_scope(scope.id) or scope
 
         data = context.query_context(
             store,
@@ -314,9 +366,8 @@ def _cmd_context(args: argparse.Namespace) -> int:
         if args.receipt:
             data["revalidation"] = context.revalidate_receipt(store, scope, args.receipt, repo_root=root)
 
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        store.record_budget(scope.id, "context", cpu_ms=elapsed_ms)
-        env = _envelope(snapshot=scope.snapshot, coverage=_coverage_dict(store, scope), warnings=warnings, data=data)
+        cov = _coverage_dict(store, scope)
+        env = _envelope(snapshot=scope.snapshot, coverage=cov, warnings=warnings, data=data)
         if args.json:
             _emit_json(env)
         else:
@@ -340,17 +391,36 @@ def _cmd_context(args: argparse.Namespace) -> int:
 
 
 def _cmd_record(args: argparse.Namespace) -> int:
+    from . import claims, model
+
     if not args.stdin:
-        sys.stderr.write("error: `omni-memory record` requires `--stdin` with a contract-1 JSON payload.\n")
+        msg = "`omni-memory record` requires `--stdin` with a contract-1 JSON payload."
+        if args.json:
+            _emit_json(_envelope(snapshot="", coverage={}, warnings=["missing_stdin_flag"], data={"error": "missing_stdin_flag", "message": msg}))
+        else:
+            sys.stderr.write(f"error: {msg}\n")
         return 2
     raw = sys.stdin.read()
     if not raw.strip():
-        sys.stderr.write("error: empty stdin payload.\n")
+        msg = "empty stdin payload."
+        if args.json:
+            _emit_json(_envelope(snapshot="", coverage={}, warnings=["empty_stdin"], data={"error": "empty_stdin", "message": msg}))
+        else:
+            sys.stderr.write(f"error: {msg}\n")
         return 2
     try:
         parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        sys.stderr.write(f"error: invalid JSON on stdin: {exc}\n")
+        # Audit #8: Enforce strict duplicate-key & float rejection on model proposals!
+        if isinstance(parsed, dict) and parsed.get("op") == "propose_model":
+            parsed = model.parse_strict_json(raw)
+        elif isinstance(parsed, list) and any(isinstance(x, dict) and x.get("op") == "propose_model" for x in parsed):
+            parsed = model.parse_strict_json(raw)
+    except (json.JSONDecodeError, model.IRValidationError) as exc:
+        msg = f"invalid JSON on stdin: {exc}"
+        if args.json:
+            _emit_json(_envelope(snapshot="", coverage={}, warnings=["invalid_json"], data={"error": "invalid_json", "message": msg}))
+        else:
+            sys.stderr.write(f"error: {msg}\n")
         return 2
 
     root, settings, store, scope = _open_repo_context(args)
@@ -404,6 +474,8 @@ def _cmd_record(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
+    from . import checks, worker
+
     root, settings, store, scope = _open_repo_context(args)
     warnings: list[str] = []
     try:
@@ -438,12 +510,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                     (scope.id,),
                 ).fetchall()
             ]
-            tool_status = {"java_available": False, "tla_jar_configured": bool(settings.tla_jar)}
-            try:
-                from . import checks as checks_mod
-                tool_status = checks_mod.toolchain_status(settings)
-            except ImportError:
-                pass
+            tool_status = checks.toolchain_status(settings)
             data = {
                 "coverage": cov,
                 "toolchain": tool_status,
@@ -465,24 +532,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
                 )
             return 0
 
-        # Schedule and optionally wait for checks (implemented in M4/M5)
-        try:
-            from . import worker as worker_mod
-        except ImportError:
-            msg = "Formal checker worker is not available in this build slice."
-            env = _envelope(
-                snapshot=scope.snapshot,
-                coverage=_coverage_dict(store, scope),
-                warnings=["worker_unavailable"],
-                data={"status": "unavailable", "message": msg},
-            )
-            if args.json:
-                _emit_json(env)
-            else:
-                sys.stderr.write(f"warning: {msg}\n")
-            return 3
-
-        check_res = worker_mod.run_check_command(
+        check_res = worker.run_check_command(
             store,
             scope,
             root,
@@ -507,12 +557,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
-    try:
-        from . import adapter as adapter_mod
-    except ImportError:
-        # Private hooks must never break the editor (Section 2.2)
-        return 0
-    return adapter_mod.handle_hook_cli(args)
+    from . import adapter
+    return adapter.handle_hook_cli(args)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -532,7 +578,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
-    # init
     p_init = sub.add_parser("init", help="Initialize private per-repo store, inventory, and optional imports/adapters.")
     p_init.add_argument("--import-v1", default=None, help="Path to V1 .omni-memory/omni.db (read-only import).")
     p_init.add_argument("--import-specular", default=None, help="Path to Specular output directory (read-only import).")
@@ -542,7 +587,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--index-limit", type=int, default=500, help="Bounded initial file index count.")
     p_init.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
-    # context
     p_ctx = sub.add_parser("context", help="Retrieve applicable obligations, exceptions, witnesses, and receipt.")
     p_ctx.add_argument("--file", default=None, help="Target source file path.")
     p_ctx.add_argument("--symbol", default=None, help="Qualified symbol (e.g. booking.py::hold).")
@@ -553,20 +597,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--export", action="store_true", help="Export scoped claims (excluding raw prompts).")
     p_ctx.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
-    # record
     p_rec = sub.add_parser("record", help="Record a validated claim, correction, model proposal, trace, or retirement.")
     p_rec.add_argument("--stdin", action="store_true", help="Read contract-1 JSON payload from stdin.")
     p_rec.add_argument("--direct-user", action="store_true", help="Explicit direct user entry (grants user_stated authority).")
     p_rec.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
-    # check
     p_chk = sub.add_parser("check", help="Schedule affected checks, inspect status, or wait for checker verdict.")
     p_chk.add_argument("claim_id", nargs="?", default=None, help="Optional claim ID to check.")
     p_chk.add_argument("--status", action="store_true", help="Inspect coverage, missing tools, jobs, and costs.")
     p_chk.add_argument("--wait", action="store_true", help="Wait synchronously for the check generation.")
     p_chk.add_argument("--json", action="store_true", help="Emit JSON envelope.")
 
-    # Private hook dispatcher (hidden from public help summary)
     p_hook = sub.add_parser("hook", help=argparse.SUPPRESS)
     p_hook.add_argument("hook_args", nargs="*", help=argparse.SUPPRESS)
 
@@ -596,17 +637,25 @@ def _first_subcommand(raw_argv: list[str]) -> Optional[str]:
 def main(argv: Optional[list[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
-    # Actionable 1-release migration errors for retired V1 commands (Section 8.1)
+    # Actionable 1-release migration errors for retired & unknown commands (Section 8.1)
     first_positional = _first_subcommand(raw_argv)
-    if first_positional in RETIRED_V1_COMMANDS:
-        msg = f"Command `{first_positional}` was retired in Omni-Memory V2. {RETIRED_V1_COMMANDS[first_positional]}"
+    if first_positional is not None and first_positional not in PUBLIC_COMMANDS:
+        if first_positional in RETIRED_V1_COMMANDS:
+            msg = f"Command `{first_positional}` was retired in Omni-Memory V2. {RETIRED_V1_COMMANDS[first_positional]}"
+            err_code = "retired_v1_command"
+        else:
+            msg = (
+                f"Unknown or retired command `{first_positional}`. "
+                "Omni-Memory V2 public commands are: `init`, `context`, `record`, `check`."
+            )
+            err_code = "unknown_or_retired_command"
         if "--json" in raw_argv:
             _emit_json(
                 _envelope(
                     snapshot="",
                     coverage={},
-                    warnings=["retired_v1_command"],
-                    data={"error": "retired_v1_command", "command": first_positional, "guidance": msg},
+                    warnings=[err_code],
+                    data={"error": err_code, "command": first_positional, "guidance": msg},
                 )
             )
         else:

@@ -51,19 +51,22 @@ def render_evidence_summary(
 
     m_verdict = (model_status or {}).get("verdict") if (model_status or {}).get("current") else None
     t_verdict = (trace_status or {}).get("verdict") if (trace_status or {}).get("current") else None
+    t_synthetic = bool(((trace_status or {}).get("detail") or {}).get("synthetic", False))
 
     if t_verdict == "mismatch":
         return ("Implementation and model disagree (trace mismatch).", False)
+    if t_verdict == "counterexample":
+        if t_synthetic:
+            return ("Synthetic fixture trace triggered a violation (not a live runtime observation).", False)
+        return ("Observed violation with trace provenance and scope.", False)
     if m_verdict is None:
         return (f"Requirement recorded. Current model unchecked{suffix}.", False)
     if m_verdict == "counterexample":
-        if t_verdict == "counterexample":
-            return ("Observed violation with trace provenance and scope.", False)
         return ("Model permits this sequence. Check these code bindings (unconfirmed in runtime).", False)
     if m_verdict in ("partial", "unknown", "error"):
         return (f"Model check incomplete ({m_verdict}){suffix}. Historical evidence shown separately.", False)
     if m_verdict == "complete":
-        if t_verdict == "fits":
+        if t_verdict == "fits" and not t_synthetic:
             cov = (trace_status or {}).get("coverage_note") or "sampled subset"
             return (f"Model passed. Observed executions fit ({cov}).", True)
         return ("Model passed under declared bounds. Implementation unobserved.", False)
@@ -139,6 +142,35 @@ def _load_claim_record(
                 if fpart not in files:
                     files.append(fpart)
 
+    # Audit #5: Also check resource-level `unresolved_writer` edges on shared tables/fields
+    # connected to any bound symbol!
+    if symbols:
+        sym_keys = [f"symbol:{s}" for s in symbols]
+        ph = ",".join("?" * len(sym_keys))
+        r_rows = store.conn.execute(
+            f"SELECT dependent, dependency FROM dep WHERE scope_id = ? "
+            f"AND (dependent IN ({ph}) OR dependency IN ({ph}))",
+            (scope.id, *sym_keys, *sym_keys),
+        ).fetchall()
+        shared_res = {
+            ep for rr in r_rows for ep in (rr["dependent"], rr["dependency"])
+            if ep.startswith(("field:", "resource:"))
+        }
+        for sr in sorted(shared_res):
+            if sr not in resources:
+                resources.append(sr)
+        if shared_res:
+            rph = ",".join("?" * len(shared_res))
+            uw_rows = store.conn.execute(
+                f"SELECT dependent, dependency FROM dep WHERE scope_id = ? "
+                f"AND dependent IN ({rph}) AND (resolution = 'unknown' OR role = 'unresolved_writer')",
+                (scope.id, *shared_res),
+            ).fetchall()
+            for uw in uw_rows:
+                tag = f"{uw['dependency']}->{uw['dependent']}"
+                if tag not in unresolved_writers:
+                    unresolved_writers.append(tag)
+
     # Load current target + published result for model and trace stages
     stage_info: dict[str, Optional[dict[str, Any]]] = {"model": None, "trace": None}
     historical_witnesses: list[dict[str, Any]] = []
@@ -174,22 +206,30 @@ def _load_claim_record(
                     info["coverage_note"] = detail.get("coverage_note")
                     info["created_at"] = rrow["created_at"]
             stage_info[stage] = info
-            # Also find latest historical counterexample if current result is absent or now passing
+            # Audit #6: Filter historical witnesses strictly by scope_id AND exact claim_id!
             if info["verdict"] != "counterexample" and trow["model_digest"]:
-                hrow = store.conn.execute(
-                    "SELECT id, verdict, witness_json, created_at FROM result "
+                hrows = store.conn.execute(
+                    "SELECT id, verdict, manifest_json, witness_json, created_at FROM result "
                     "WHERE stage = ? AND verdict = 'counterexample' "
-                    "AND (manifest_json LIKE ?) ORDER BY created_at DESC LIMIT 1",
-                    (stage, f'%"{claim_id}"%'),
-                ).fetchone()
-                if hrow and hrow["witness_json"]:
-                    historical_witnesses.append({
-                        "result_id": hrow["id"],
-                        "stage": stage,
-                        "verdict": hrow["verdict"],
-                        "historical": True,
-                        "witness": json.loads(hrow["witness_json"]),
-                    })
+                    "AND manifest_json LIKE ? ORDER BY created_at DESC LIMIT 10",
+                    (stage, f'%"{scope.id}"%'),
+                ).fetchall()
+                for hrow in hrows:
+                    if not hrow["witness_json"]:
+                        continue
+                    try:
+                        man = json.loads(hrow["manifest_json"])
+                    except ValueError:
+                        continue
+                    if man.get("scope_id") == scope.id and man.get("claim_id") == claim_id:
+                        historical_witnesses.append({
+                            "result_id": hrow["id"],
+                            "stage": stage,
+                            "verdict": hrow["verdict"],
+                            "historical": True,
+                            "witness": json.loads(hrow["witness_json"]),
+                        })
+                        break
 
     # Load disputes / conflicts involving this claim
     crows = store.conn.execute(
@@ -488,13 +528,29 @@ def query_context(
         or (not norm_file and not norm_symbol and not query)
     )
     if need_lexical:
-        light_rows = store.conn.execute(
-            "SELECT a.claim_id, a.version, a.state, a.pinned, c.kind, c.wording, c.conditions_json "
-            "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
-            "WHERE a.scope_id = ? AND a.state IN ('active','disputed','candidate') "
-            "ORDER BY a.pinned DESC, a.claim_id ASC, a.version DESC",
-            (scope.id,),
-        ).fetchall()
+        if query and (norm_file or norm_symbol):
+            # When focused on a specific file/symbol, lexical fallback only considers
+            # unanchored claims (those without direct file/symbol bindings), filtered in SQL!
+            light_rows = store.conn.execute(
+                "SELECT a.claim_id, a.version, a.state, a.pinned, c.kind, c.wording, c.conditions_json "
+                "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
+                "WHERE a.scope_id = ? AND a.state IN ('active','disputed','candidate') "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM dep d WHERE d.scope_id = a.scope_id "
+                "  AND d.dependent = ('rule:' || a.claim_id || '@' || a.version) "
+                "  AND d.role IN ('binds','binds_file','model_action')"
+                ") "
+                "ORDER BY a.pinned DESC, a.claim_id ASC, a.version DESC",
+                (scope.id,),
+            ).fetchall()
+        else:
+            light_rows = store.conn.execute(
+                "SELECT a.claim_id, a.version, a.state, a.pinned, c.kind, c.wording, c.conditions_json "
+                "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
+                "WHERE a.scope_id = ? AND a.state IN ('active','disputed','candidate') "
+                "ORDER BY a.pinned DESC, a.claim_id ASC, a.version DESC",
+                (scope.id,),
+            ).fetchall()
         light_candidates: list[dict[str, Any]] = []
         for lr in light_rows:
             pair = (lr["claim_id"], int(lr["version"]))
@@ -548,6 +604,7 @@ def query_context(
 
     # Apply budget and max_items with mandatory overflow cursor (never silently drop or truncate!)
     selected: list[dict[str, Any]] = []
+    selected_full: list[dict[str, Any]] = []
     overflow: list[dict[str, Any]] = []
     used_chars = 0
 
@@ -565,21 +622,27 @@ def query_context(
             if is_mandatory:
                 # Never truncate negation or exceptions: emit expand-before-relying pointer
                 selected.append(_compact_item(it, expand_required=True))
+                selected_full.append(it)
                 overflow.append(it)
                 used_chars += 120
             else:
                 overflow.append(it)
             continue
         selected.append(_compact_item(it, expand_required=False))
+        selected_full.append(it)
         used_chars += cost
 
     cursor_token = None
+    head_sha = gitmeta.probe_repo(repo_root).head if repo_root else ""
+    input_digests = _input_digests_for_receipt(store, scope, selected_full + overflow, norm_file, repo_root)
     if overflow:
         cursor_token = store.put_receipt(
             scope.id,
             "cursor",
             {
                 "snapshot": scope.snapshot,
+                "head": head_sha,
+                "file_digests": input_digests,
                 "remaining": [
                     {"claim_id": it["claim_id"], "version": it["version"], "state": it["state"], "pinned": int(it["pinned"])}
                     for it in overflow
@@ -621,12 +684,13 @@ def query_context(
         if (it.get("conditions") or {}).get("modeling_requested") and not (it.get("model_status") or {}).get("published")
     ]
 
-    # Issue an opaque session-scoped receipt referencing immutable input keys & versions
-    input_digests = _input_digests_for_receipt(store, scope, ordered[: len(selected)], norm_file, repo_root)
+    # Issue an opaque session-scoped receipt referencing actual selected items & input digests
+    rcpt_digests = _input_digests_for_receipt(store, scope, selected_full, norm_file, repo_root)
     receipt_payload = {
         "scope_id": scope.id,
         "worktree": scope.worktree,
         "ref": scope.ref,
+        "head": head_sha,
         "snapshot": scope.snapshot,
         "index_state": scope.index_state,
         "file": norm_file,
@@ -638,9 +702,9 @@ def query_context(
                 "state": it["state"],
                 "model_published": (it.get("model_status") or {}).get("published") if isinstance(it.get("model_status"), dict) else None,
             }
-            for it in ordered[: len(selected)]
+            for it in selected_full
         ],
-        "file_digests": input_digests,
+        "file_digests": rcpt_digests,
     }
     receipt_token = store.put_receipt(scope.id, "receipt", receipt_payload)
 
@@ -659,13 +723,33 @@ def query_context(
     }
 
 
-def resume_cursor(store: V2Store, scope: Scope, cursor_token: str) -> dict[str, Any]:
+def resume_cursor(
+    store: V2Store,
+    scope: Scope,
+    cursor_token: str,
+    *,
+    repo_root: Optional[Path] = None,
+) -> dict[str, Any]:
     """Resume an overflow cursor on the same snapshot or report staleness."""
     rec = store.get_receipt(cursor_token, kind="cursor")
     if rec is None or rec["scope_id"] != scope.id:
         return {"valid": False, "reason": "cursor_expired_or_unknown", "items": [], "overflow_count": 0, "cursor": None}
     payload = rec["payload"]
-    if payload["snapshot"] != scope.snapshot:
+    stale = False
+    if repo_root is not None and isinstance(payload.get("file_digests"), dict):
+        for rel, old_dig in payload["file_digests"].items():
+            p = repo_root / rel
+            cur_dig = gitmeta.file_sha256(p) if p.is_file() else "MISSING"
+            if cur_dig != old_dig:
+                stale = True
+                break
+        cur_head = gitmeta.probe_repo(repo_root).head
+        if payload.get("head") and cur_head and payload.get("head") != cur_head:
+            stale = True
+    elif payload["snapshot"] != scope.snapshot:
+        stale = True
+
+    if stale:
         return {
             "valid": False,
             "reason": "snapshot_changed_pull_fresh_context",
@@ -725,8 +809,10 @@ def revalidate_receipt(
             cur_digest = gitmeta.file_sha256(p) if p.is_file() else "MISSING"
             if cur_digest != old_digest:
                 mismatches.append(f"file_changed:{rel}")
-
-    if payload.get("snapshot") != scope.snapshot:
+        cur_head = gitmeta.probe_repo(repo_root).head
+        if payload.get("head") and cur_head and payload.get("head") != cur_head:
+            mismatches.append("head_changed")
+    elif payload.get("snapshot") != scope.snapshot:
         mismatches.append("snapshot_changed")
 
     # Check active claim versions and published evidence pointers
@@ -781,7 +867,14 @@ def get_claim_detail(store: V2Store, scope: Scope, claim_id: str) -> Optional[di
             detail["model_ir"] = ir
             detail["model_bounds"] = json.loads(mrow["bounds_json"])
             try:
-                from . import tla
+                from . import model as model_mod, tla
+                detail["modeling_brief"] = model_mod.build_modeling_brief(
+                    ir,
+                    claim_wording=detail.get("wording", ""),
+                    claim_scope=detail.get("scope", ""),
+                    claim_exception=detail.get("exception"),
+                    unresolved_writers=detail.get("unresolved_writers") or [],
+                )
                 compiled = tla.compile_ir(ir)
                 detail["tla_source"] = compiled.tla_source
                 detail["tla_cfg"] = compiled.cfg_source

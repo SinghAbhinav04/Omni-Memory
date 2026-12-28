@@ -58,12 +58,18 @@ def _consistent_readonly_snapshot(v1_db: Path, dst_path: Path) -> None:
     # Open strictly read-only. If -wal exists, SQLite reads committed WAL frames cleanly
     # when immutable is NOT set; if directory is read-only without shm, fallback to immutable.
     uri = f"file:{v1_db.resolve().as_posix()}?mode=ro"
+    wal_file = Path(str(v1_db.resolve()) + "-wal")
     src_conn: Optional[sqlite3.Connection] = None
     dst_conn: Optional[sqlite3.Connection] = None
     try:
         try:
             src_conn = sqlite3.connect(uri, uri=True, timeout=5.0)
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as ro_exc:
+            # Audit #12: Never fall back to immutable=1 if a non-empty -wal exists (would miss committed WAL frames!)
+            if wal_file.is_file() and wal_file.stat().st_size > 0:
+                raise MigrationError(
+                    f"Cannot read committed WAL safely in read-only mode for {v1_db}; aborting to preserve V1: {ro_exc}"
+                ) from ro_exc
             src_conn = sqlite3.connect(f"{uri}&immutable=1", uri=True, timeout=5.0)
         dst_conn = sqlite3.connect(str(dst_path))
         src_conn.backup(dst_conn)
@@ -239,6 +245,8 @@ def import_v1_store(
     Repeating the import on the same V1 snapshot creates ZERO duplicate claims.
     """
     v1_resolved = v1_db.resolve()
+    if not v1_resolved.is_file():
+        raise MigrationError(f"V1 database not found: {v1_resolved}")
     v1_sha_before = _file_digest(v1_resolved)
     preview = preview_v1(v1_resolved)
 
@@ -336,8 +344,9 @@ def import_v1_store(
                     if pinned:
                         protected_preserved += 1
 
-                    # Resolve file/symbol anchors against current repo without inventing matches
+                    # Resolve file AND symbol anchors against current repo without inventing matches (Audit #12)
                     resolved_files: list[str] = []
+                    resolved_symbols: list[str] = []
                     unbound_anchors: list[str] = []
                     for f in files_list:
                         norm = gitmeta.normalize_rel_path(f, repo_root)
@@ -345,6 +354,16 @@ def import_v1_store(
                             resolved_files.append(norm)
                         else:
                             unbound_anchors.append(f)
+                    for sym in symbols_list:
+                        if "::" in sym:
+                            fp, qn = sym.split("::", 1)
+                            norm = gitmeta.normalize_rel_path(fp, repo_root)
+                            if norm and (repo_root / norm).is_file():
+                                resolved_symbols.append(f"{norm}::{qn}")
+                            else:
+                                unbound_anchors.append(sym)
+                        else:
+                            unbound_anchors.append(sym)
 
                     created_ms = int(float(row.get("created") or 0) * 1000) or now_ms()
                     legacy_meta = {
@@ -365,7 +384,7 @@ def import_v1_store(
                     conditions = {
                         "scope": f"migrated from V1 branch:{branch}",
                         "exception": None,
-                        "symbols": symbols_list,
+                        "symbols": resolved_symbols,
                         "files": resolved_files,
                         "unbound_anchors": unbound_anchors,
                         "legacy_note": f"v1_kind={row.get('kind')}",

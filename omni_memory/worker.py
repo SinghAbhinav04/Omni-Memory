@@ -159,7 +159,7 @@ def on_paths_changed(
        - Otherwise bump generation, withdraw `published`, and queue an idempotent job.
     """
     cfg = settings or config.load_settings()
-    toolchain = checks.toolchain_status(cfg)
+    toolchain: Optional[dict[str, Any]] = None
 
     norm_paths = sorted({
         p for p in (gitmeta.normalize_rel_path(x, repo_root) for x in changed_paths)
@@ -286,6 +286,8 @@ def on_paths_changed(
 
         # Re-synthesize IR from updated AST/SQLite effects (or check existing model)
         try:
+            if toolchain is None:
+                toolchain = checks.toolchain_status(cfg)
             new_ir = model.synthesize_ir_for_claim(store, scope, cid, ver, repo_root=repo_root)
             compiled = tla.compile_ir(new_ir)
             new_digest = model.store_model(store, new_ir, repo_root=repo_root)
@@ -593,6 +595,17 @@ def execute_leased_job(
     ir = json.loads(mrow["ir_json"])
     compiled = tla.compile_ir(ir)
     outcome = checks.run_compiled_check(compiled, settings)
+    # Downgrade `complete` -> `partial` if an unresolved writer targets a shared resource
+    # (a violation witness is still valid; a pass cannot be complete with unknown writers!)
+    if outcome.get("verdict") == "complete" and _claim_has_unresolved_writer(
+        store, job["scope_id"], job["claim_id"], job["version"]
+    ):
+        outcome = {
+            **outcome,
+            "verdict": "partial",
+            "status": "unresolved_writer_present",
+            "detail": {**(outcome.get("detail") or {}), "unresolved_writer_present": True},
+        }
     return complete_job(store, job, outcome)
 
 
@@ -678,14 +691,20 @@ def run_check_command(
             continue
 
         # Check existing target first (could have been supplied via op=propose_model!)
+        has_uw = _claim_has_unresolved_writer(store, scope.id, cid, ver)
         trow = store.conn.execute(
             "SELECT * FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
             (scope.id, cid, ver),
         ).fetchone()
 
         ir: Optional[dict[str, Any]] = None
-        if trow is not None and trow["model_digest"]:
-            # Prefer fresh deterministic synthesis if source supports it, else use proposed IR
+        proposed_digest = store.get_meta(f"proposed_model:{scope.id}:{cid}@{ver}")
+        if trow is not None and trow["model_digest"] and proposed_digest == trow["model_digest"]:
+            # Audit #8: Respect explicit host `propose_model` IR instead of silently overriding it!
+            mrow = store.conn.execute("SELECT ir_json FROM model WHERE digest = ?", (trow["model_digest"],)).fetchone()
+            if mrow:
+                ir = json.loads(mrow["ir_json"])
+        elif trow is not None and trow["model_digest"]:
             try:
                 ir = model.synthesize_ir_for_claim(store, scope, cid, ver, repo_root=repo_root)
             except model.IRValidationError:
@@ -706,12 +725,14 @@ def run_check_command(
         compiled = tla.compile_ir(ir)
         ikey = check_input_key(compiled, toolchain)
 
-        # Check exact cached result
+        # Check exact cached result (never reuse a `complete` pass if an unresolved writer is present!)
+        allowed_cached = ("counterexample",) if has_uw else ("complete", "counterexample")
+        ph_c = ",".join("?" * len(allowed_cached))
         cached = store.conn.execute(
-            "SELECT id, verdict, witness_json FROM result "
-            "WHERE input_key = ? AND stage = 'model' AND verdict IN ('complete','counterexample') "
-            "ORDER BY created_at DESC LIMIT 1",
-            (ikey,),
+            f"SELECT id, verdict, witness_json FROM result "
+            f"WHERE input_key = ? AND stage = 'model' AND verdict IN ({ph_c}) "
+            f"ORDER BY created_at DESC LIMIT 1",
+            (ikey, *allowed_cached),
         ).fetchone()
 
         new_gen = (int(trow["generation"]) + 1) if trow else 1
@@ -796,6 +817,12 @@ def spawn_detached_worker(db_path: Path, scope_id: str, settings: config.Setting
         scope_id,
         "--idle-seconds",
         str(settings.idle_worker_seconds),
+        "--max-heap-mb",
+        str(settings.max_heap_mb),
+        "--worker-seconds",
+        str(settings.worker_job_seconds),
+        "--repo-hour-seconds",
+        str(settings.repo_hour_seconds),
     ]
     if settings.java_path:
         cmd += ["--java-path", str(settings.java_path)]
@@ -927,25 +954,35 @@ def import_trace_payload(
         ent = str(ev.get("key") or ev.get("entity") or "default")
         by_entity.setdefault(ent, []).append(ev)
 
+    # Severity ordering (Audit #4): counterexample > mismatch > partial > fits
+    _SEV = {"fits": 0, "partial": 1, "mismatch": 2, "counterexample": 3}
+
+    def _escalate(cur: str, nxt: str) -> str:
+        return nxt if _SEV[nxt] > _SEV[cur] else cur
+
     issues: list[dict[str, Any]] = []
     verdict = "fits"
     witness: Optional[dict[str, Any]] = None
     checked_steps = 0
 
+    if not events:
+        verdict = _escalate(verdict, "partial")
+        issues.append({"reason": "empty_trace_events"})
+
     if payload.get("partially_ordered"):
-        verdict = "partial"
+        verdict = _escalate(verdict, "partial")
         issues.append({"reason": "partially_ordered_trace_rejected"})
 
     for ent, evs in by_entity.items():
         seqs = [ev.get("seq") for ev in evs]
         if any(not isinstance(s, int) for s in seqs):
-            verdict = "partial"
+            verdict = _escalate(verdict, "partial")
             issues.append({"entity": ent, "reason": "missing_integer_sequence"})
             continue
         # Must already be in strict contiguous order (seq[i+1] == seq[i] + 1); never invent order!
         for i in range(1, len(seqs)):
             if seqs[i] != seqs[i - 1] + 1:
-                verdict = "partial"
+                verdict = _escalate(verdict, "partial")
                 issues.append({"entity": ent, "reason": "non_contiguous_sequence", "prev": seqs[i - 1], "curr": seqs[i]})
                 break
 
@@ -953,7 +990,7 @@ def import_trace_payload(
             op_name = ev.get("op") or ev.get("operation")
             act_name = op_map.get(str(op_name))
             if not act_name or act_name not in actions_by_name:
-                verdict = "partial" if verdict == "fits" else verdict
+                verdict = _escalate(verdict, "partial")
                 issues.append({"entity": ent, "seq": ev.get("seq"), "reason": f"unmapped_operation:{op_name}"})
                 continue
 
@@ -970,7 +1007,7 @@ def import_trace_payload(
                     before_env[ir_var] = before_raw[src_field]
                     after_env[ir_var] = after_raw[src_field]
             if missing_fields:
-                verdict = "partial" if verdict == "fits" else verdict
+                verdict = _escalate(verdict, "partial")
                 issues.append({"entity": ent, "seq": ev.get("seq"), "reason": "missing_projected_fields", "fields": missing_fields})
                 continue
 
@@ -982,7 +1019,7 @@ def import_trace_payload(
             # Check observed post-state against model action
             if outcome_str in ("ok", "success", "applied"):
                 if not guard_ok:
-                    verdict = "mismatch"
+                    verdict = _escalate(verdict, "mismatch")
                     issues.append({
                         "entity": ent,
                         "seq": ev.get("seq"),
@@ -993,7 +1030,7 @@ def import_trace_payload(
                     for v in var_names:
                         expected = _eval_ir_expr(act["updates"][v], before_env) if v in act["updates"] else before_env[v]
                         if after_env[v] != expected:
-                            verdict = "mismatch"
+                            verdict = _escalate(verdict, "mismatch")
                             issues.append({
                                 "entity": ent,
                                 "seq": ev.get("seq"),
@@ -1006,18 +1043,22 @@ def import_trace_payload(
             # Check claim predicate on observed post-state!
             for prop in props:
                 if not bool(_eval_ir_expr(prop["expr"], after_env)):
-                    verdict = "counterexample"
-                    witness = {
-                        "trace_id": trace_id,
-                        "entity": ent,
-                        "seq": ev.get("seq"),
-                        "violated_property": prop["name"],
-                        "observed_before": {v: before_env[v] for v in var_names},
-                        "observed_after": {v: after_env[v] for v in var_names},
-                        "synthetic": synthetic,
-                    }
+                    verdict = _escalate(verdict, "counterexample")
+                    if witness is None:
+                        witness = {
+                            "trace_id": trace_id,
+                            "entity": ent,
+                            "seq": ev.get("seq"),
+                            "violated_property": prop["name"],
+                            "observed_before": {v: before_env[v] for v in var_names},
+                            "observed_after": {v: after_env[v] for v in var_names},
+                            "synthetic": synthetic,
+                        }
                     break
 
+    if checked_steps == 0 and verdict == "fits":
+        verdict = "partial"
+        issues.append({"reason": "no_steps_checked"})
     if stale_snapshot and verdict == "fits":
         verdict = "partial"
         issues.append({"reason": "runtime_source_digest_unknown_or_stale"})
@@ -1275,10 +1316,11 @@ def import_specular_dir(
                     "INSERT OR IGNORE INTO support(claim_id, version, evidence_id, relation) VALUES (?, 1, ?, 'supports')",
                     (cid, ev_id),
                 )
-                store.conn.execute(
-                    "INSERT OR IGNORE INTO active(scope_id, claim_id, version, state, pinned) VALUES (?, ?, 1, 'candidate', 0)",
-                    (scope.id, cid),
-                )
+            # Ensure candidate claim is registered in THIS scope even if imported on another branch earlier
+            store.conn.execute(
+                "INSERT OR IGNORE INTO active(scope_id, claim_id, version, state, pinned) VALUES (?, ?, 1, 'candidate', 0)",
+                (scope.id, cid),
+            )
 
     return {
         "dry_run": False,
@@ -1303,15 +1345,30 @@ def _worker_main() -> int:
     p.add_argument("--idle-seconds", type=int, default=config.DEFAULT_IDLE_WORKER_SECONDS)
     p.add_argument("--java-path", default=None)
     p.add_argument("--tla-jar", default=None)
+    p.add_argument("--max-heap-mb", type=int, default=None)
+    p.add_argument("--worker-seconds", type=int, default=None)
+    p.add_argument("--repo-hour-seconds", type=int, default=None)
     args = p.parse_args()
 
-    settings = config.load_settings(java_path=args.java_path, tla_jar=args.tla_jar)
+    settings = config.load_settings(
+        java_path=args.java_path,
+        tla_jar=args.tla_jar,
+        max_heap_mb=args.max_heap_mb,
+        worker_job_seconds=args.worker_seconds,
+        repo_hour_seconds=args.repo_hour_seconds,
+    )
     idle_deadline = time.monotonic() + max(1, args.idle_seconds)
     with V2Store(Path(args.db)) as store:
         while time.monotonic() < idle_deadline:
             job = lease_next_job(store, args.scope_id, settings)
             if job is None:
-                time.sleep(0.25)
+                # If budget paused all jobs, exit promptly rather than spinning
+                queued = store.conn.execute(
+                    "SELECT COUNT(*) FROM job WHERE scope_id = ? AND state = 'queued'",
+                    (args.scope_id,),
+                ).fetchone()[0]
+                if queued == 0:
+                    time.sleep(0.25)
                 continue
             execute_leased_job(store, job, settings)
             idle_deadline = time.monotonic() + max(1, args.idle_seconds)

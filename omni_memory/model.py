@@ -242,7 +242,7 @@ def validate_ir(ir: dict[str, Any], *, repo_root: Optional[Path] = None) -> dict
             sym_types[cname] = "bool"
         elif isinstance(cval, int):
             sym_types[cname] = "int"
-        elif isinstance(cval, list) and len(cval) == 2 and cval[0] == "enum" and isinstance(cval[1], str):
+        elif isinstance(cval, list) and len(cval) == 2 and cval[0] == "enum" and isinstance(cval[1], str) and _SAFE_IDENT.match(cval[1]):
             sym_types[cname] = "enum"
         else:
             raise IRValidationError("invalid_constant_value", f"Unsupported constant {cname}={cval!r}.")
@@ -298,12 +298,12 @@ def validate_ir(ir: dict[str, Any], *, repo_root: Optional[Path] = None) -> dict
         seen_actions.add(aname)
 
         binding = act.get("binding")
-        if not isinstance(binding, str) or not binding.strip():
-            raise IRValidationError("missing_binding", f"Action '{aname}' requires a source binding.")
-        if ".." in binding.split("::", 1)[0].split("/") or binding.startswith("/"):
+        if not isinstance(binding, str) or not binding.strip() or "\n" in binding or "\r" in binding:
+            raise IRValidationError("missing_binding", f"Action '{aname}' requires a single-line source binding.")
+        fp = binding.split("::", 1)[0]
+        if ".." in fp.split("/") or fp.startswith("/"):
             raise IRValidationError("out_of_root_binding", f"Action '{aname}' binding escapes root: {binding!r}.")
-        if repo_root is not None and "::" in binding:
-            fp = binding.split("::", 1)[0]
+        if repo_root is not None:
             if gitmeta.normalize_rel_path(fp, repo_root) is None:
                 raise IRValidationError("out_of_root_binding", f"Action '{aname}' path escapes repo root: {fp!r}.")
 
@@ -353,12 +353,39 @@ def validate_ir(ir: dict[str, Any], *, repo_root: Optional[Path] = None) -> dict
         pname = prop.get("name")
         if not isinstance(pname, str) or not _SAFE_IDENT.match(pname) or pname in _TLA_RESERVED or pname in seen_actions:
             raise IRValidationError("invalid_property_name", f"Unsafe or colliding property name: {pname!r}.")
+        cid_val = prop.get("claim_id", "")
+        if not isinstance(cid_val, str) or "\n" in cid_val or "\r" in cid_val:
+            raise IRValidationError("invalid_claim_id", f"Property '{pname}' has unsafe claim_id.")
         if pname in seen_props:
             raise IRValidationError("duplicate_property", f"Duplicate property name: {pname!r}.")
         seen_props.add(pname)
         pt = _typecheck_expr(prop.get("expr"), sym_types)
         if pt != "bool":
             raise IRValidationError("property_not_bool", f"Property '{pname}' must be bool, got {pt}.")
+
+    # Optional canaries — strictly validated so raw TLA+ can never be injected!
+    canaries = ir.get("canaries")
+    if canaries is not None:
+        if not isinstance(canaries, list):
+            raise IRValidationError("invalid_canaries", "Field 'canaries' must be a list.")
+        seen_canaries: set[str] = set()
+        for can in canaries:
+            if not isinstance(can, dict):
+                raise IRValidationError("invalid_canary", "Each canary must be an object.")
+            cname = can.get("name")
+            if (
+                not isinstance(cname, str)
+                or not _SAFE_IDENT.match(cname)
+                or cname in _TLA_RESERVED
+                or cname in seen_actions
+                or cname in seen_props
+                or cname in seen_canaries
+            ):
+                raise IRValidationError("invalid_canary_name", f"Unsafe or colliding canary name: {cname!r}.")
+            seen_canaries.add(cname)
+            ct = _typecheck_expr(can.get("expr"), sym_types)
+            if ct != "bool":
+                raise IRValidationError("canary_not_bool", f"Canary '{cname}' expr must be bool, got {ct}.")
 
     return {
         "normalized_ir": ir,
@@ -818,7 +845,9 @@ def apply_model_proposal(
         raise claims.ClaimError("missing_claim_id", "propose_model requires 'claim_id'.")
     if not isinstance(claim_version, int) or claim_version < 1:
         raise claims.ClaimError("missing_claim_version", "propose_model requires positive integer 'claim_version'.")
-    if req_snapshot and req_snapshot != scope.snapshot:
+    if not isinstance(req_snapshot, str) or not req_snapshot.strip():
+        raise claims.ClaimError("missing_snapshot", "propose_model requires current 'snapshot'.")
+    if req_snapshot != scope.snapshot:
         raise claims.ClaimError(
             "stale_snapshot",
             f"Proposal snapshot {req_snapshot} does not match current scope snapshot {scope.snapshot}.",
@@ -869,10 +898,17 @@ def apply_model_proposal(
     if not isinstance(ir, dict):
         raise claims.ClaimError("missing_ir", "propose_model requires 'ir' or 'patch'.")
 
-    # Ensure model proposal did not alter the claim's stated predicate!
+    # Ensure model proposal preserves the claim's stated predicate unmodified (cannot drop or mutate!)
     if claim_pred is not None:
-        for prop in ir.get("properties") or []:
-            if prop.get("claim_id") == claim_id and prop.get("expr") != claim_pred:
+        props_list = ir.get("properties") or []
+        matching_props = [p for p in props_list if isinstance(p, dict) and p.get("claim_id") == claim_id]
+        if not matching_props:
+            raise claims.ClaimError(
+                "property_mutation_forbidden",
+                f"Model proposal must include the stated property for claim '{claim_id}' without dropping or renaming it.",
+            )
+        for prop in matching_props:
+            if prop.get("expr") != claim_pred:
                 raise claims.ClaimError(
                     "property_mutation_forbidden",
                     "A model repair cannot change the claim's stated property predicate. Create a new claim version instead.",
@@ -895,6 +931,8 @@ def apply_model_proposal(
             "model_digest=excluded.model_digest, published=NULL",
             (scope.id, claim_id, claim_version, new_gen, input_key, digest),
         )
+        # Mark that this target carries an explicit host proposal (do not silently clobber with synthesis)
+        store.set_meta(f"proposed_model:{scope.id}:{claim_id}@{claim_version}", digest)
         # Register action bindings in dep graph
         rule_key = f"rule:{claim_id}@{claim_version}"
         for act in ir["actions"]:
@@ -921,4 +959,88 @@ def apply_model_proposal(
         "input_key": input_key,
         "warnings": [],
         "idempotent_replay": False,
+    }
+
+
+def build_modeling_brief(
+    ir: dict[str, Any],
+    *,
+    claim_wording: str = "",
+    claim_scope: str = "",
+    claim_exception: Optional[str] = None,
+    unresolved_writers: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Build a structured Specular-style modeling brief per behavior (Section 3.1)."""
+    return {
+        "goal": claim_wording or f"Verify properties of module {ir.get('module')}",
+        "boundary": {
+            "scope": claim_scope or "Bounded finite-state abstraction",
+            "constants": ir.get("constants") or {},
+            "variables": ir.get("variables") or {},
+            "max_successful_actions": (ir.get("search") or {}).get("max_successful_actions", 2),
+        },
+        "exception": claim_exception,
+        "actors": [{"name": a["name"], "binding": a["binding"]} for a in ir.get("actions") or []],
+        "assumptions": list(ir.get("assumptions") or []),
+        "exclusions": list(ir.get("exclusions") or []),
+        "omissions": list(unresolved_writers or []),
+        "properties": [
+            {"claim_id": p.get("claim_id"), "version": p.get("version"), "name": p.get("name")}
+            for p in ir.get("properties") or []
+        ],
+    }
+
+
+def compare_model_and_property_change(
+    old_ir: dict[str, Any],
+    new_ir: dict[str, Any],
+    old_prop: dict[str, Any],
+    new_prop: dict[str, Any],
+    settings: Any,
+) -> dict[str, Any]:
+    """Compare old/new models against old/new properties under aligned bounds (Section 7).
+
+    Returns a 2x2 verdict matrix `(old_model, new_model) x (old_prop, new_prop)`.
+    If bounds/variables do not align, reports `comparable=False` (`incomparable_scopes`).
+    """
+    from . import checks, tla
+
+    old_v = validate_ir(old_ir)["normalized_ir"]
+    new_v = validate_ir(new_ir)["normalized_ir"]
+    if (
+        old_v["variables"] != new_v["variables"]
+        or (old_v.get("constants") or {}) != (new_v.get("constants") or {})
+        or (old_v.get("search") or {}) != (new_v.get("search") or {})
+    ):
+        return {
+            "comparable": False,
+            "reason": "incomparable_scopes",
+            "detail": "Variables, constants, or search bounds differ between old and new models.",
+        }
+
+    def _run_pair(base_ir: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]:
+        pair_ir = {**base_ir, "properties": [prop]}
+        comp = tla.compile_ir(pair_ir)
+        res = checks.run_compiled_check(comp, settings)
+        return {"verdict": res["verdict"], "witness": res.get("witness")}
+
+    matrix = {
+        "old_model_old_prop": _run_pair(old_v, old_prop),
+        "old_model_new_prop": _run_pair(old_v, new_prop),
+        "new_model_old_prop": _run_pair(new_v, old_prop),
+        "new_model_new_prop": _run_pair(new_v, new_prop),
+    }
+    only_new_passes = (
+        matrix["new_model_new_prop"]["verdict"] == "complete"
+        and matrix["old_model_new_prop"]["verdict"] == "counterexample"
+        and matrix["new_model_old_prop"]["verdict"] == "counterexample"
+    )
+    return {
+        "comparable": True,
+        "only_new_pair_passes": only_new_passes,
+        "matrix": matrix,
+        "distinguishing_witness": (
+            matrix["new_model_old_prop"]["witness"] or matrix["old_model_new_prop"]["witness"]
+        ),
+        "requires_independent_intent_evidence": only_new_passes,
     }

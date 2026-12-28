@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -91,7 +92,7 @@ def is_hypothetical_statement(text: str, quote: Optional[str] = None) -> bool:
 
 
 def _normalize_whitespace(s: str) -> str:
-    return re.sub(r"\s+", " ", (s or "").strip())
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFC", (s or "").strip()))
 
 
 def _resolve_symbols(
@@ -129,6 +130,7 @@ def _resolve_symbols(
                     "file_role": role,
                 })
             else:
+                from . import index as index_mod
                 file_exists = bool(repo_root and (repo_root / norm_file).is_file())
                 bindings.append({
                     "symbol": f"{norm_file}::{qual}",
@@ -136,7 +138,7 @@ def _resolve_symbols(
                     "path": norm_file,
                     "digest": gitmeta.file_sha256(repo_root / norm_file) if file_exists else "",
                     "resolution": "possible" if file_exists else "unknown",
-                    "file_role": "unknown",
+                    "file_role": index_mod.classify_file_role(norm_file),
                 })
                 if not file_exists:
                     ambiguities.append(f"unresolved_symbol:{raw}")
@@ -166,13 +168,14 @@ def _resolve_symbols(
                 # Could be a file path
                 norm = gitmeta.normalize_rel_path(raw, repo_root) if repo_root else None
                 if norm and repo_root and (repo_root / norm).is_file():
+                    from . import index as index_mod
                     bindings.append({
                         "symbol": norm,
                         "node_key": f"file:{norm}",
                         "path": norm,
                         "digest": gitmeta.file_sha256(repo_root / norm),
                         "resolution": "exact",
-                        "file_role": "source",
+                        "file_role": index_mod.classify_file_role(norm),
                     })
                 else:
                     ambiguities.append(f"unresolved_symbol:{raw}")
@@ -437,12 +440,23 @@ def _apply_claim_write(
     current_max = int(latest_row["max_v"]) if latest_row and latest_row["max_v"] is not None else 0
 
     active_row = store.conn.execute(
-        "SELECT version, state, pinned FROM active "
-        "WHERE scope_id = ? AND claim_id = ? AND state = 'active'",
+        "SELECT a.version, a.state, a.pinned, c.authority "
+        "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
+        "WHERE a.scope_id = ? AND a.claim_id = ? AND a.state = 'active'",
         (scope.id, claim_id),
     ).fetchone()
     active_version = int(active_row["version"]) if active_row else 0
     was_pinned = int(active_row["pinned"]) if active_row else 0
+    active_authority = active_row["authority"] if active_row else None
+
+    # Security guard (Audit #3): An unauthenticated `inferred` proposal can NEVER
+    # retire, replace, or inherit `pinned=1` from an active `user_stated`,
+    # `project_contract`, or `pinned=1` claim!
+    inferred_vs_protected = (
+        authority == "inferred"
+        and active_row is not None
+        and (active_authority in ("user_stated", "project_contract") or was_pinned == 1)
+    )
 
     # Compare-and-swap & concurrent proposal handling
     concurrent_conflict = False
@@ -456,27 +470,27 @@ def _apply_claim_write(
                 f"Expected version {expected_version} for claim '{claim_id}', but claim does not exist.",
                 {"claim_id": claim_id, "expected_version": expected_version, "current_version": 0},
             )
-        concurrent_conflict = True
-        warnings.append(
-            f"cas_mismatch_expected_{expected_version}_active_{active_version}_stored_as_disputed"
-        )
+        # Allow clean update of a candidate claim when no active version exists yet
+        if active_version == 0 and expected_version == current_max:
+            concurrent_conflict = False
+        else:
+            concurrent_conflict = True
+            warnings.append(
+                f"cas_mismatch_expected_{expected_version}_active_{active_version}_stored_as_disputed"
+            )
 
     new_version = current_max + 1
     prior_version = expected_version if (0 < expected_version <= current_max) else (active_version or None)
 
-    # Determine activation state:
-    # - Hypotheses or inferred rules without verified user intent stay 'candidate' (never silent active policy)
-    # - Divergent/concurrent corrections or conflicting proposals become 'disputed'
-    # - Explicit user_stated rules/reasons/observations with matching CAS become 'active'
     if hypothetical:
         new_state = "candidate"
+    elif inferred_vs_protected:
+        new_state = "disputed"
+        warnings.append("inferred_cannot_replace_user_or_pinned_claim")
     elif concurrent_conflict or payload.get("disputed"):
         new_state = "disputed"
     elif op == "correct":
         if authority == "user_stated":
-            # User explicitly corrects their own rule when CAS matches;
-            # if a different speaker proposes a conflicting change, caller sets disputed=True
-            # or CAS mismatches, preserving existing active rule.
             new_state = "active"
         else:
             new_state = "disputed"
@@ -484,7 +498,6 @@ def _apply_claim_write(
     elif authority == "user_stated":
         new_state = "active"
     else:
-        # Inferred observations/reasons/rules remain candidate unless explicitly active observation
         new_state = "candidate" if kind in ("rule", "hypothesis") else "active"
 
     conditions_obj: dict[str, Any] = {
@@ -543,9 +556,11 @@ def _apply_claim_write(
                 (scope.id, claim_id, active_version),
             )
 
+        # Only inherit pinned=1 when replacing with user_stated authority!
+        inherit_pin = was_pinned if (new_state == "active" and authority == "user_stated") else 0
         store.conn.execute(
             "INSERT INTO active(scope_id, claim_id, version, state, pinned) VALUES (?, ?, ?, ?, ?)",
-            (scope.id, claim_id, new_version, new_state, was_pinned if new_state == "active" else 0),
+            (scope.id, claim_id, new_version, new_state, inherit_pin),
         )
 
         if new_state == "disputed" and active_version > 0:
@@ -618,7 +633,7 @@ def _apply_claim_write(
         "op": op,
         "claim_id": claim_id,
         "version": new_version,
-        "next_expected_version": new_version if new_state == "active" else active_version,
+        "next_expected_version": new_version if new_state in ("active", "candidate") else active_version,
         "kind": kind,
         "authority": authority,
         "state": new_state,

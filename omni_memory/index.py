@@ -268,61 +268,57 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                 (scope_id, sym.symbol_key, file_key, prov),
             )
 
-            # Only source files (not fixtures/examples) assert production writers by default;
-            # tests/fixtures still get indexed with their role recorded!
-            # Register SQLite resource edges:
-            for eff in sym.sql_effects:
-                res_key = f"field:sql.{eff['table']}"
-                _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_table", "table": eff["table"]})
-                if eff["kind"] == "write":
-                    # Resource depends on its writers (Section 6.1: "Every shared resource depends on the set of actions that can write it")
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'writes', ?, ?)",
-                        (scope_id, res_key, sym.symbol_key, eff.get("resolution", "exact"), prov),
-                    )
-                    # Also record column-level edges
-                    for col in eff.get("columns") or []:
-                        col_key = f"field:sql.{eff['table']}.{col}"
-                        _ensure_resource_node(store, scope_id, col_key, {"kind": "sql_column", "table": eff["table"], "column": col})
+            # Audit #7: Only production `source` files assert shared resource writers/readers!
+            # Test, fixture, example, and vendor files still keep their symbol facts_json,
+            # but cannot pollute production shared-table writer graphs.
+            if fx.file_role == "source":
+                for eff in sym.sql_effects:
+                    res_key = f"field:sql.{eff['table']}"
+                    _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_table", "table": eff["table"]})
+                    if eff["kind"] == "write":
                         store.conn.execute(
                             "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
                             "VALUES (?, ?, ?, 'writes', ?, ?)",
-                            (scope_id, col_key, sym.symbol_key, eff.get("resolution", "exact"), prov),
+                            (scope_id, res_key, sym.symbol_key, eff.get("resolution", "exact"), prov),
                         )
-                else:
-                    # Reader depends on the resource it reads
+                        for col in eff.get("columns") or []:
+                            col_key = f"field:sql.{eff['table']}.{col}"
+                            _ensure_resource_node(store, scope_id, col_key, {"kind": "sql_column", "table": eff["table"], "column": col})
+                            store.conn.execute(
+                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                "VALUES (?, ?, ?, 'writes', ?, ?)",
+                                (scope_id, col_key, sym.symbol_key, eff.get("resolution", "exact"), prov),
+                            )
+                    else:
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'reads', ?, ?)",
+                            (scope_id, sym.symbol_key, res_key, eff.get("resolution", "exact"), prov),
+                        )
+
+                for uw in sym.unresolved_writers:
+                    res_key = uw["resource"]
+                    _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_dynamic", "reason": uw["reason"]})
                     store.conn.execute(
                         "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'reads', ?, ?)",
-                        (scope_id, sym.symbol_key, res_key, eff.get("resolution", "exact"), prov),
+                        "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
+                        (scope_id, res_key, sym.symbol_key, prov),
                     )
 
-            # Register explicit unresolved writers (dynamic SQL, unsupported syntax)
-            for uw in sym.unresolved_writers:
-                res_key = uw["resource"]
-                _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_dynamic", "reason": uw["reason"]})
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
-                    (scope_id, res_key, sym.symbol_key, prov),
-                )
-
-            # Register attribute / dict state reads & writes
-            for rkey in sym.state_reads:
-                _ensure_resource_node(store, scope_id, rkey, {"kind": "state_field"})
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'reads', 'exact', ?)",
-                    (scope_id, sym.symbol_key, rkey, prov),
-                )
-            for wkey in sym.state_writes:
-                _ensure_resource_node(store, scope_id, wkey, {"kind": "state_field"})
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'writes', 'exact', ?)",
-                    (scope_id, wkey, sym.symbol_key, prov),
-                )
+                for rkey in sym.state_reads:
+                    _ensure_resource_node(store, scope_id, rkey, {"kind": "state_field"})
+                    store.conn.execute(
+                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                        "VALUES (?, ?, ?, 'reads', 'exact', ?)",
+                        (scope_id, sym.symbol_key, rkey, prov),
+                    )
+                for wkey in sym.state_writes:
+                    _ensure_resource_node(store, scope_id, wkey, {"kind": "state_field"})
+                    store.conn.execute(
+                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                        "VALUES (?, ?, ?, 'writes', 'exact', ?)",
+                        (scope_id, wkey, sym.symbol_key, prov),
+                    )
 
             # Intra-file call edges (exact only when unambiguous!)
             for cname in sym.calls:

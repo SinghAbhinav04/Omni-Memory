@@ -17,9 +17,11 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Optional
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Iterator, Optional
 
 from . import config, gitmeta
 
@@ -246,13 +248,15 @@ def scope_id_for(worktree: str, ref: str) -> str:
     return hashlib.sha256(f"omni-memory:scope:v2:{worktree}\0{ref}".encode("utf-8")).hexdigest()[:24]
 
 
-@dataclass(frozen=True)
 class Scope:
-    id: str
-    worktree: str
-    ref: str
-    snapshot: str
-    index_state: str
+    __slots__ = ("id", "worktree", "ref", "snapshot", "index_state")
+
+    def __init__(self, id: str, worktree: str, ref: str, snapshot: str, index_state: str) -> None:
+        self.id = id
+        self.worktree = worktree
+        self.ref = ref
+        self.snapshot = snapshot
+        self.index_state = index_state
 
 
 class V2Store:
@@ -273,9 +277,13 @@ class V2Store:
     def _init_schema(self) -> None:
         ver = self.conn.execute("PRAGMA user_version").fetchone()[0]
         if ver == 2:
-            # Verify ancillary tables exist in case a DB was created from raw schema.sql
-            self.conn.executescript(ANCILLARY_SCHEMA_SQL)
-            self.conn.execute("PRAGMA foreign_keys = ON")
+            # Fast-path read check: avoid DDL write lock on every warm open!
+            has_anc = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hook_delivery'"
+            ).fetchone()
+            if has_anc is None:
+                self.conn.executescript(ANCILLARY_SCHEMA_SQL)
+                self.conn.execute("PRAGMA foreign_keys = ON")
             return
         if ver not in (0, 2):
             raise RuntimeError(f"Unsupported store user_version={ver} at {self.db_path}")
@@ -329,9 +337,21 @@ class V2Store:
         ref: str,
         snapshot: str,
         index_state: str = "partial",
+        *,
+        mark_dirty_on_drift: bool = False,
     ) -> Scope:
         wt = str(Path(worktree).resolve())
         sid = scope_id_for(wt, ref)
+        # Fast read path when scope exists with identical snapshot (0 write locks!)
+        row = self.conn.execute("SELECT * FROM scope WHERE id = ?", (sid,)).fetchone()
+        if row is not None and row["snapshot"] == snapshot:
+            return Scope(
+                id=row["id"],
+                worktree=row["worktree"],
+                ref=row["ref"],
+                snapshot=row["snapshot"],
+                index_state=row["index_state"],
+            )
         with self.transaction():
             row = self.conn.execute("SELECT * FROM scope WHERE id = ?", (sid,)).fetchone()
             if row is None:
@@ -340,17 +360,20 @@ class V2Store:
                     (sid, wt, ref, snapshot, index_state),
                 )
                 return Scope(id=sid, worktree=wt, ref=ref, snapshot=snapshot, index_state=index_state)
+            new_state = row["index_state"]
             if row["snapshot"] != snapshot:
+                if mark_dirty_on_drift and new_state == "current":
+                    new_state = "dirty"
                 self.conn.execute(
-                    "UPDATE scope SET snapshot = ? WHERE id = ?",
-                    (snapshot, sid),
+                    "UPDATE scope SET snapshot = ?, index_state = ? WHERE id = ?",
+                    (snapshot, new_state, sid),
                 )
             return Scope(
                 id=row["id"],
                 worktree=row["worktree"],
                 ref=row["ref"],
                 snapshot=snapshot,
-                index_state=row["index_state"],
+                index_state=new_state,
             )
 
     def get_scope(self, scope_id: str) -> Optional[Scope]:
@@ -517,7 +540,7 @@ class V2Store:
         turn_ref: str,
         speaker: str,
         text: str,
-        max_excerpt: int = 400,
+        max_excerpt: int = 4000,
     ) -> str:
         """Record authenticated turn metadata (digest + bounded excerpt) without storing full transcripts."""
         digest = sha256_text(text)

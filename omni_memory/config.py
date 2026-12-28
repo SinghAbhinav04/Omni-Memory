@@ -9,9 +9,11 @@ from __future__ import annotations
 import json
 import os
 import sys
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Optional
 
 
 DEFAULT_CONTEXT_CHARS = 1600
@@ -41,18 +43,36 @@ def user_settings_path(data_root: Optional[Path] = None) -> Path:
     return base / "settings.json"
 
 
-@dataclass(frozen=True)
 class Settings:
-    data_root: Path
-    store_dir: Optional[Path] = None
-    java_path: Optional[Path] = None
-    tla_jar: Optional[Path] = None
-    max_heap_mb: int = DEFAULT_HEAP_MB
-    worker_job_seconds: int = DEFAULT_WORKER_JOB_SECONDS
-    repo_hour_seconds: int = DEFAULT_REPO_HOUR_SECONDS
-    idle_worker_seconds: int = DEFAULT_IDLE_WORKER_SECONDS
-    context_chars: int = DEFAULT_CONTEXT_CHARS
-    allow_background_worker: bool = True
+    __slots__ = (
+        "data_root", "store_dir", "java_path", "tla_jar", "max_heap_mb",
+        "worker_job_seconds", "repo_hour_seconds", "idle_worker_seconds",
+        "context_chars", "allow_background_worker",
+    )
+
+    def __init__(
+        self,
+        data_root: Path,
+        store_dir: Optional[Path] = None,
+        java_path: Optional[Path] = None,
+        tla_jar: Optional[Path] = None,
+        max_heap_mb: int = DEFAULT_HEAP_MB,
+        worker_job_seconds: int = DEFAULT_WORKER_JOB_SECONDS,
+        repo_hour_seconds: int = DEFAULT_REPO_HOUR_SECONDS,
+        idle_worker_seconds: int = DEFAULT_IDLE_WORKER_SECONDS,
+        context_chars: int = DEFAULT_CONTEXT_CHARS,
+        allow_background_worker: bool = True,
+    ) -> None:
+        self.data_root = data_root
+        self.store_dir = store_dir
+        self.java_path = java_path
+        self.tla_jar = tla_jar
+        self.max_heap_mb = max_heap_mb
+        self.worker_job_seconds = worker_job_seconds
+        self.repo_hour_seconds = repo_hour_seconds
+        self.idle_worker_seconds = idle_worker_seconds
+        self.context_chars = context_chars
+        self.allow_background_worker = allow_background_worker
 
     def to_public_dict(self) -> dict[str, Any]:
         return {

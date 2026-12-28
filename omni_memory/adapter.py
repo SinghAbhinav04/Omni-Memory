@@ -242,7 +242,14 @@ def process_host_event(
         skipped_dedup: list[str] = []
         for rel in norm_paths:
             if (repo_root / rel).is_file():
-                index.ensure_file_indexed(store, scope, repo_root, rel)
+                fnode = store.get_node(scope.id, f"file:{rel}")
+                live_sha = gitmeta.file_sha256(repo_root / rel)
+                if fnode is None:
+                    index.ensure_file_indexed(store, scope, repo_root, rel)
+                elif fnode["digest"] != live_sha:
+                    # Audit #2: Out-of-band edit detected -> immediately revoke stale targets!
+                    _invalidate_paths(store, scope, repo_root, [rel])
+                    scope = store.get_scope(scope.id) or scope
             ctx = context.query_context(
                 store,
                 scope,
@@ -529,6 +536,25 @@ def install_host_adapter(
     hooks_sha = sha256_text(rendered_hooks)
     instr_sha = sha256_text(HOST_CONTRACT_INSTRUCTION)
 
+    instr_existed = instr_target.is_file()
+    instr_backup = None
+    instr_content = HOST_CONTRACT_INSTRUCTION
+    if instr_existed:
+        existing_md = instr_target.read_text(encoding="utf-8")
+        instr_backup = sha256_text(existing_md)
+        start_m = "<!-- OMNI-MEMORY-V2:START -->"
+        end_m = "<!-- OMNI-MEMORY-V2:END -->"
+        s_pos = existing_md.find(start_m)
+        e_pos = existing_md.find(end_m)
+        if s_pos == -1 and e_pos == -1:
+            # Append owned marker block while preserving all existing user prose!
+            instr_content = existing_md.rstrip() + "\n\n" + HOST_CONTRACT_INSTRUCTION
+        elif s_pos != -1 and e_pos != -1 and s_pos < e_pos and existing_md.count(start_m) == 1 and existing_md.count(end_m) == 1:
+            instr_content = existing_md[:s_pos] + HOST_CONTRACT_INSTRUCTION.strip() + existing_md[e_pos + len(end_m):]
+        else:
+            raise ValueError(f"Refusing to overwrite {instr_target}: malformed OMNI-MEMORY-V2 marker block.")
+    instr_sha = sha256_text(instr_content)
+
     if dry_run:
         return {
             "host": "codex",
@@ -540,9 +566,7 @@ def install_host_adapter(
 
     hooks_target.parent.mkdir(parents=True, exist_ok=True)
     hooks_target.write_text(rendered_hooks, encoding="utf-8")
-    instr_existed = instr_target.is_file()
-    instr_backup = sha256_text(instr_target.read_text(encoding="utf-8")) if instr_existed else None
-    instr_target.write_text(HOST_CONTRACT_INSTRUCTION, encoding="utf-8")
+    instr_target.write_text(instr_content, encoding="utf-8")
 
     ids = []
     with store.transaction():

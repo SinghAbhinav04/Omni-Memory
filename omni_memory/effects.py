@@ -69,9 +69,21 @@ def _extract_columns(expr: str) -> list[str]:
 
 
 def parse_literal_sql(sql_text: str) -> Optional[dict[str, Any]]:
-    """Parse a single-table literal SQLite statement into structured effects."""
+    """Parse a single-table literal SQLite statement into structured effects.
+
+    Rejects multi-table joins and nested subqueries (returns None so caller
+    flags them as explicit `unresolved_writer`).
+    """
     cleaned = " ".join((sql_text or "").strip().split())
     if not cleaned:
+        return None
+    # Reject multi-table JOINs or nested subqueries (e.g. `WHERE id IN (SELECT ...)` or `INSERT ... SELECT`)
+    upper = cleaned.upper()
+    if " JOIN " in upper:
+        return None
+    if not upper.startswith("SELECT ") and re.search(r"\bSELECT\b", upper):
+        return None
+    if upper.startswith("SELECT ") and len(re.findall(r"\bSELECT\b", upper)) > 1:
         return None
 
     m = _SQL_UPDATE.match(cleaned)
@@ -207,8 +219,13 @@ def _normalize_function_for_semantic_digest(fn: ast.FunctionDef | ast.AsyncFunct
     return hashlib.sha256(f"omni-v2:fn-sem:{dump}".encode("utf-8")).hexdigest()[:32]
 
 
-def _ast_expr_to_ir(node: ast.AST, allowed_vars: set[str]) -> Optional[Any]:
+def _ast_expr_to_ir(
+    node: ast.AST,
+    allowed_vars: set[str],
+    subst: Optional[dict[str, Any]] = None,
+) -> Optional[Any]:
     """Translate a restricted Python AST expression into Typed IR ABI 1 expression."""
+    env = subst or {}
     if isinstance(node, ast.Constant):
         if isinstance(node.value, bool):
             return node.value
@@ -218,19 +235,27 @@ def _ast_expr_to_ir(node: ast.AST, allowed_vars: set[str]) -> Optional[Any]:
             return ["enum", node.value]
         return None
     if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
         if node.id in allowed_vars:
             return node.id
         return None
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+        if node.attr in env:
+            return env[node.attr]
+        if node.attr in allowed_vars:
+            return node.attr
+        return None
     if isinstance(node, ast.UnaryOp):
         if isinstance(node.op, ast.Not):
-            inner = _ast_expr_to_ir(node.operand, allowed_vars)
+            inner = _ast_expr_to_ir(node.operand, allowed_vars, env)
             return ["not", inner] if inner is not None else None
         if isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, int):
             return -node.operand.value
         return None
     if isinstance(node, ast.BinOp):
-        lhs = _ast_expr_to_ir(node.left, allowed_vars)
-        rhs = _ast_expr_to_ir(node.right, allowed_vars)
+        lhs = _ast_expr_to_ir(node.left, allowed_vars, env)
+        rhs = _ast_expr_to_ir(node.right, allowed_vars, env)
         if lhs is None or rhs is None:
             return None
         if isinstance(node.op, ast.Add):
@@ -242,7 +267,7 @@ def _ast_expr_to_ir(node: ast.AST, allowed_vars: set[str]) -> Optional[Any]:
         op_name = "and" if isinstance(node.op, ast.And) else "or" if isinstance(node.op, ast.Or) else None
         if not op_name:
             return None
-        vals = [_ast_expr_to_ir(v, allowed_vars) for v in node.values]
+        vals = [_ast_expr_to_ir(v, allowed_vars, env) for v in node.values]
         if any(v is None for v in vals):
             return None
         acc = vals[0]
@@ -251,11 +276,10 @@ def _ast_expr_to_ir(node: ast.AST, allowed_vars: set[str]) -> Optional[Any]:
         return acc
     if isinstance(node, ast.Compare):
         if len(node.ops) != 1 or len(node.comparators) != 1:
-            # Chain `a <= b <= c` -> `["and", ["le", a, b], ["le", b, c]]`
             parts = []
             left = node.left
             for op, right in zip(node.ops, node.comparators):
-                sub = _ast_expr_to_ir(ast.Compare(left=left, ops=[op], comparators=[right]), allowed_vars)
+                sub = _ast_expr_to_ir(ast.Compare(left=left, ops=[op], comparators=[right]), allowed_vars, env)
                 if sub is None:
                     return None
                 parts.append(sub)
@@ -275,30 +299,69 @@ def _ast_expr_to_ir(node: ast.AST, allowed_vars: set[str]) -> Optional[Any]:
         op_name = op_map.get(type(node.ops[0]))
         if not op_name:
             return None
-        lhs = _ast_expr_to_ir(node.left, allowed_vars)
-        rhs = _ast_expr_to_ir(node.comparators[0], allowed_vars)
+        lhs = _ast_expr_to_ir(node.left, allowed_vars, env)
+        rhs = _ast_expr_to_ir(node.comparators[0], allowed_vars, env)
         if lhs is None or rhs is None:
             return None
         return [op_name, lhs, rhs]
     return None
 
 
-def _extract_guarded_transition(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> Optional[dict[str, Any]]:
-    """Extract a deterministic guarded transition from a pure Python function.
+def _eval_block_to_return(
+    stmts: list[ast.stmt],
+    allowed: set[str],
+    initial_subst: Optional[dict[str, Any]] = None,
+) -> tuple[Optional[ast.AST], dict[str, Any], dict[str, Any]]:
+    """Symbolically execute straight-line assignments/augassigns up to Return.
 
-    Supports functions like:
-        def hold(confirmed, pending, capacity):
-            if confirmed < capacity:
-                return confirmed, pending + 1
-            return confirmed, pending
-    and also single-return/multi-branch guarded functions with named state parameters
-    and frame-preserving tuple returns.
+    Returns `(return_expr_or_None, local_subst, self_attr_updates)`.
     """
-    params = [a.arg for a in fn.args.args if a.arg not in ("self", "cls")]
-    if not params:
-        return None
-    allowed = set(params)
-    # Strip docstring
+    subst: dict[str, Any] = dict(initial_subst or {})
+    self_updates: dict[str, Any] = {}
+    for st in stmts:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1:
+            tgt = st.targets[0]
+            rhs = _ast_expr_to_ir(st.value, allowed, subst)
+            if rhs is None:
+                return None, subst, self_updates
+            if isinstance(tgt, ast.Name):
+                subst[tgt.id] = rhs
+            elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                self_updates[tgt.attr] = rhs
+                subst[tgt.attr] = rhs
+        elif isinstance(st, ast.AugAssign):
+            op_name = "add" if isinstance(st.op, ast.Add) else ("sub" if isinstance(st.op, ast.Sub) else None)
+            if not op_name:
+                return None, subst, self_updates
+            rhs = _ast_expr_to_ir(st.value, allowed, subst)
+            if rhs is None:
+                return None, subst, self_updates
+            if isinstance(st.target, ast.Name):
+                cur = subst.get(st.target.id, st.target.id)
+                subst[st.target.id] = [op_name, cur, rhs]
+            elif isinstance(st.target, ast.Attribute) and isinstance(st.target.value, ast.Name) and st.target.value.id == "self":
+                cur = subst.get(st.target.attr, st.target.attr)
+                val = [op_name, cur, rhs]
+                self_updates[st.target.attr] = val
+                subst[st.target.attr] = val
+        elif isinstance(st, ast.Return):
+            return st.value, subst, self_updates
+    return None, subst, self_updates
+
+
+def _extract_guarded_transition(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> Optional[dict[str, Any]]:
+    """Extract a deterministic guarded transition from a pure Python function OR stateful class method.
+
+    Supports:
+    - `if <guard>: [assigns]; return <tuple_or_val>` with optional unchanged fallback
+    - Early-return guard clauses (`if <reject_guard>: return <unchanged>; [assigns]; return <updated>`)
+    - Stateful class methods (`def hold(self): if self.confirmed < self.capacity: self.pending += 1`)
+    - Unguarded direct return
+    """
+    raw_params = [a.arg for a in fn.args.args]
+    is_method = bool(raw_params and raw_params[0] == "self")
+    params = [a for a in raw_params if a not in ("self", "cls")]
+
     body = list(fn.body)
     if (
         body
@@ -310,20 +373,69 @@ def _extract_guarded_transition(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> O
     if not body:
         return None
 
-    # Pattern 1: `if <guard>: return <tuple_or_val>` followed by optional fallback `return <unchanged>`
+    # Stateful class method mutating `self.<attr>`
+    if is_method:
+        self_attrs: set[str] = set()
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "self":
+                self_attrs.add(n.attr)
+        allowed_m = self_attrs | set(params)
+        if self_attrs and isinstance(body[0], ast.If):
+            if_stmt = body[0]
+            guard_ir = _ast_expr_to_ir(if_stmt.test, allowed_m)
+            if guard_ir is not None:
+                _, _, upd_then = _eval_block_to_return(if_stmt.body, allowed_m)
+                if upd_then:
+                    state_vars = sorted(upd_then.keys())
+                    const_vars = sorted((self_attrs | set(params)) - set(state_vars))
+                    return {
+                        "state_vars": state_vars,
+                        "const_vars": const_vars,
+                        "guard": guard_ir,
+                        "updates": upd_then,
+                        "frame": [],
+                    }
+                # Check early-return guard on method (`if not ok: return; self.pending += 1`)
+                if any(isinstance(s, ast.Return) for s in if_stmt.body) and len(body) > 1:
+                    _, _, upd_fall = _eval_block_to_return(body[1:], allowed_m)
+                    if upd_fall:
+                        state_vars = sorted(upd_fall.keys())
+                        const_vars = sorted((self_attrs | set(params)) - set(state_vars))
+                        return {
+                            "state_vars": state_vars,
+                            "const_vars": const_vars,
+                            "guard": ["not", guard_ir],
+                            "updates": upd_fall,
+                            "frame": [],
+                        }
+
+    if not params:
+        return None
+    allowed = set(params)
+
+    # Pattern 1: `if <guard>: ...` (handles multi-statement body AND early-return guard clauses!)
     if isinstance(body[0], ast.If):
         if_stmt = body[0]
         guard_ir = _ast_expr_to_ir(if_stmt.test, allowed)
         if guard_ir is None:
             return None
-        then_ret = next((s for s in if_stmt.body if isinstance(s, ast.Return)), None)
-        if then_ret is None or then_ret.value is None:
-            return None
-        return _build_transition_from_return(params, allowed, guard_ir, then_ret.value)
+        then_ret, then_subst, _ = _eval_block_to_return(if_stmt.body, allowed)
+        then_tr = _build_transition_from_return(params, allowed, guard_ir, then_ret, then_subst) if then_ret is not None else None
 
-    # Pattern 2: unguarded direct return (guard = True)
-    if len(body) == 1 and isinstance(body[0], ast.Return) and body[0].value is not None:
-        return _build_transition_from_return(params, allowed, True, body[0].value)
+        # If `then` branch is an early-return no-op (`updates == {}`) and there is a fallthrough body,
+        # invert the guard and extract the fallthrough transition!
+        if then_tr is not None and not then_tr["updates"] and len(body) > 1:
+            fall_ret, fall_subst, _ = _eval_block_to_return(body[1:], allowed)
+            if fall_ret is not None:
+                fall_tr = _build_transition_from_return(params, allowed, ["not", guard_ir], fall_ret, fall_subst)
+                if fall_tr is not None and fall_tr["updates"]:
+                    return fall_tr
+        return then_tr
+
+    # Pattern 2: straight-line assignments + unguarded return (guard = True)
+    ret_expr, subst, _ = _eval_block_to_return(body, allowed)
+    if ret_expr is not None:
+        return _build_transition_from_return(params, allowed, True, ret_expr, subst)
 
     return None
 
@@ -333,6 +445,7 @@ def _build_transition_from_return(
     allowed: set[str],
     guard_ir: Any,
     ret_expr: ast.AST,
+    subst: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     if isinstance(ret_expr, ast.Tuple):
         elts = ret_expr.elts
@@ -343,7 +456,7 @@ def _build_transition_from_return(
         updates: dict[str, Any] = {}
         frame: list[str] = []
         for var, elt in zip(state_vars, elts):
-            ir_val = _ast_expr_to_ir(elt, allowed)
+            ir_val = _ast_expr_to_ir(elt, allowed, subst)
             if ir_val is None:
                 return None
             if ir_val == var:
@@ -358,7 +471,7 @@ def _build_transition_from_return(
             "frame": frame,
         }
     # Single scalar return updating first param
-    ir_val = _ast_expr_to_ir(ret_expr, allowed)
+    ir_val = _ast_expr_to_ir(ret_expr, allowed, subst)
     if ir_val is None:
         return None
     var = params[0]
@@ -493,13 +606,14 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
             nonlocal has_await, saw_read_before_await, saw_write_after_await, in_tx
 
             if isinstance(stmt, ast.With) or isinstance(stmt, ast.AsyncWith):
-                # Detect `with conn:` / `with db.transaction():`
+                prev_tx = in_tx
                 for item in stmt.items:
                     txt = ast.unparse(item.context_expr) if hasattr(ast, "unparse") else ""
                     if any(k in txt.lower() for k in ("conn", "db", "tx", "transaction", "cursor")):
                         in_tx = True
                 for child in stmt.body:
                     _walk_stmt(child)
+                in_tx = prev_tx
                 return
 
             if isinstance(stmt, ast.Assign):

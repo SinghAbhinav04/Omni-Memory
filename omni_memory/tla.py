@@ -13,7 +13,7 @@ Implements Section 5.3:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Optional
 
 from . import model
 
@@ -99,6 +99,20 @@ def _emit_domain(dom: dict[str, Any]) -> str:
     raise model.IRValidationError("unsupported_domain", f"Cannot emit domain {dom}")
 
 
+def _expr_has_negative_int(expr: Any) -> bool:
+    if isinstance(expr, bool):
+        return False
+    if isinstance(expr, int):
+        return expr < 0
+    if isinstance(expr, list):
+        return any(_expr_has_negative_int(c) for c in expr[1:])
+    return False
+
+
+def _sanitize_comment(text: str) -> str:
+    return str(text).replace("\r", " ").replace("\n", " ")
+
+
 def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
     """Validate and deterministically compile Typed IR ABI 1 into TLA+ and TLC configs."""
     checked = model.validate_ir(ir)
@@ -111,19 +125,37 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
     var_names = list(nir["variables"].keys())
     all_vars = [*var_names, "steps"]
 
-    uses_neg = any(
-        (d["type"] == "int" and d["lo"] < 0) for d in domains.values()
-    ) or any(
-        isinstance(v, int) and not isinstance(v, bool) and v < 0 for v in constants.values()
+    uses_neg = (
+        any((d["type"] == "int" and d["lo"] < 0) for d in domains.values())
+        or any(isinstance(v, int) and not isinstance(v, bool) and v < 0 for v in constants.values())
+        or any(
+            _expr_has_negative_int(a["guard"]) or any(_expr_has_negative_int(u) for u in a["updates"].values())
+            for a in nir["actions"]
+        )
+        or any(_expr_has_negative_int(p["expr"]) for p in nir["properties"])
+        or any(_expr_has_negative_int(c["expr"]) for c in (nir.get("canaries") or []))
     )
     extends_mod = "Integers" if uses_neg else "Naturals"
+
+    # TLC's .cfg parser rejects negative integers in `CONSTANT c = -2` (exit 151).
+    # Emit negative integer constants as TLA+ definitions in the module body instead!
+    cfg_constants = {
+        k: v for k, v in constants.items()
+        if not (isinstance(v, int) and not isinstance(v, bool) and v < 0)
+    }
+    inline_neg_constants = {
+        k: v for k, v in constants.items()
+        if isinstance(v, int) and not isinstance(v, bool) and v < 0
+    }
 
     lines: list[str] = []
     header = f"---------------------------- MODULE {mod} ----------------------------"
     lines.append(header)
     lines.append(f"EXTENDS {extends_mod}")
-    if constants:
-        lines.append("CONSTANTS " + ", ".join(constants.keys()))
+    if cfg_constants:
+        lines.append("CONSTANTS " + ", ".join(cfg_constants.keys()))
+    for k, v in inline_neg_constants.items():
+        lines.append(f"{k} == {v}")
     lines.append("VARIABLES " + ", ".join(all_vars))
     lines.append("vars == <<" + ", ".join(all_vars) + ">>")
     lines.append("")
@@ -147,7 +179,7 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
             "binding": act["binding"],
             "path": act["binding"].split("::", 1)[0] if "::" in act["binding"] else act["binding"],
         }
-        lines.append(f"\\* binding: {act['binding']}")
+        lines.append(f"\\* binding: {_sanitize_comment(act['binding'])}")
         lines.append(f"{aname} ==")
         lines.append(f"    /\\ {_emit_expr(act['guard'])}")
         for v in var_names:
@@ -181,7 +213,7 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
     for prop in nir["properties"]:
         pname = prop["name"]
         prop_names.append(pname)
-        lines.append(f"\\* claim: {prop.get('claim_id', '')} v{prop.get('version', 1)}")
+        lines.append(f"\\* claim: {_sanitize_comment(prop.get('claim_id', ''))} v{prop.get('version', 1)}")
         lines.append(f"{pname} == {_emit_expr(prop['expr'])}")
     lines.append("")
 
@@ -198,14 +230,14 @@ def compile_ir(ir: dict[str, Any]) -> CompiledTLA:
         cexpr = canary.get("expr")
         if cname and cexpr is not None:
             lines.append(f"{cname} == ~({_emit_expr(cexpr)})")
-            canary_cfgs[cname] = _emit_cfg(constants, ["TypeOK", cname])
+            canary_cfgs[cname] = _emit_cfg(cfg_constants, ["TypeOK", cname])
 
     lines.append("Spec == Init /\\ [][Next]_vars")
     lines.append("=" * len(header))
     tla_source = "\n".join(lines) + "\n"
 
-    cfg_source = _emit_cfg(constants, ["TypeOK", *prop_names])
-    reach_cfg = _emit_cfg(constants, ["TypeOK", "NoStepReached"])
+    cfg_source = _emit_cfg(cfg_constants, ["TypeOK", *prop_names])
+    reach_cfg = _emit_cfg(cfg_constants, ["TypeOK", "NoStepReached"])
 
     return CompiledTLA(
         module_name=mod,
@@ -226,3 +258,53 @@ def _emit_cfg(constants: dict[str, Any], invariants: list[str]) -> str:
     cfg_lines.append("SPECIFICATION Spec")
     cfg_lines.append("INVARIANTS " + " ".join(invariants))
     return "\n".join(cfg_lines) + "\n"
+
+
+def compile_focused_wrapper(
+    base: CompiledTLA,
+    ir: dict[str, Any],
+    selected_actions: list[str],
+    omitted_assumptions: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Emit a thin EXTENDS wrapper selecting a focused subset of actions without duplicating bodies (Section 3.1 & 5.3)."""
+    checked = model.validate_ir(ir)
+    nir = checked["normalized_ir"]
+    valid_names = {a["name"] for a in nir["actions"]}
+    chosen = [a for a in selected_actions if a in valid_names]
+    if not chosen:
+        raise model.IRValidationError("empty_focused_slice", "Focused view must select at least one valid action.")
+    omitted = sorted(valid_names - set(chosen))
+    max_steps = checked["max_steps"]
+    wrap_mod = f"{base.module_name}_Focused"
+    header = f"---------------------------- MODULE {wrap_mod} ----------------------------"
+    lines = [
+        header,
+        f"EXTENDS {base.module_name}",
+        f"\\* Focused check slice. Omitted actions assumed inert: {', '.join(omitted) or 'none'}",
+    ]
+    for a in omitted_assumptions or []:
+        lines.append(f"\\* Assumption: {_sanitize_comment(a)}")
+    lines += [
+        "FocusedNext ==",
+        f"    \\/ /\\ steps < {max_steps}",
+        "       /\\ (" + " \\/ ".join(chosen) + ")",
+        "       /\\ steps' = steps + 1",
+        "    \\/ UNCHANGED vars",
+        "FocusedSpec == Init /\\ [][FocusedNext]_vars",
+        "=" * len(header),
+    ]
+    cfg_lines = []
+    for k, v in (nir.get("constants") or {}).items():
+        if isinstance(v, int) and not isinstance(v, bool) and v < 0:
+            continue
+        cfg_lines.append(f"CONSTANT {k} = {_emit_const_val(v)}")
+    cfg_lines.append("SPECIFICATION FocusedSpec")
+    cfg_lines.append("INVARIANTS TypeOK " + " ".join(base.property_names))
+    return {
+        "wrapper_module": wrap_mod,
+        "wrapper_tla": "\n".join(lines) + "\n",
+        "wrapper_cfg": "\n".join(cfg_lines) + "\n",
+        "selected_actions": chosen,
+        "omitted_actions": omitted,
+        "coverage_mode": "focused",
+    }
