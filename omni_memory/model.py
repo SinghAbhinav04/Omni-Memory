@@ -42,6 +42,7 @@ _TLA_RESERVED = frozenset({
     "SUBSET", "SUFFICES", "TAKE", "TEMPORAL", "THEN", "THEOREM", "TRUE", "UNCHANGED",
     "UNION", "USE", "VARIABLE", "VARIABLES", "WF_", "WITH", "WITNESS",
     "Init", "Next", "Spec", "TypeOK", "vars", "steps", "state_changed",
+    "StepTaken", "NoStepReached", "FocusedNext", "FocusedSpec", "StepCount", "step_count",
 })
 
 
@@ -516,24 +517,139 @@ def _parse_sql_arith(text: str, allowed: set[str]) -> Optional[Any]:
     return None
 
 
+def _simplify_arith(expr: Any) -> Any:
+    """Fold trivial arithmetic identities (`x + 0 -> x`, `0 + x -> x`, `x - 0 -> x`, `x - x -> 0`) (B4-PM-01)."""
+    if not isinstance(expr, list) or not expr:
+        return expr
+    op = expr[0]
+    args = [_simplify_arith(a) for a in expr[1:]]
+    if op == "add" and len(args) == 2:
+        if args[0] == 0 and not isinstance(args[0], bool):
+            return args[1]
+        if args[1] == 0 and not isinstance(args[1], bool):
+            return args[0]
+    elif op == "sub" and len(args) == 2:
+        if args[1] == 0 and not isinstance(args[1], bool):
+            return args[0]
+        if args[0] == args[1]:
+            return 0
+    return [op, *args]
+
+
+def _flatten_or(expr: Any) -> list[Any]:
+    if isinstance(expr, list) and expr and expr[0] == "or":
+        out: list[Any] = []
+        for a in expr[1:]:
+            out.extend(_flatten_or(a))
+        return out
+    return [expr]
+
+
+def _are_complementary_atoms(a: Any, b: Any) -> bool:
+    if isinstance(a, list) and a == ["not", b]:
+        return True
+    if isinstance(b, list) and b == ["not", a]:
+        return True
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == 3 and len(b) == 3):
+        return False
+    op_a, la, ra = a[0], a[1], a[2]
+    op_b, lb, rb = b[0], b[1], b[2]
+    comp_same = {("lt", "ge"), ("ge", "lt"), ("le", "gt"), ("gt", "le"), ("eq", "ne"), ("ne", "eq"), ("le", "ge"), ("ge", "le")}
+    if la == lb and ra == rb and (op_a, op_b) in comp_same:
+        return True
+    if la == rb and ra == lb and (op_a, op_b) in {("lt", "le"), ("le", "lt"), ("gt", "ge"), ("ge", "gt"), ("eq", "ne"), ("ne", "eq")}:
+        return True
+    return False
+
+
 def _has_reflexive_tautology(expr: Any) -> bool:
-    """Detect reflexive trivial comparisons like `eq(x, x)`, `le(x, x)`, `ge(x, x)` (B-09)."""
+    """Detect syntactic & reflexive tautologies (`eq(x,x)`, `not(lt(x,x))`, `eq(add(x,0),x)`, `x<k \\/ x>=k`) (B-09 / B4-PM-01 / P-T06)."""
+    if expr is True:
+        return True
     if not isinstance(expr, list) or not expr:
         return False
-    op = expr[0]
-    if op in ("eq", "le", "ge") and len(expr) == 3 and expr[1] == expr[2]:
+    simp = _simplify_arith(expr)
+    if not isinstance(simp, list) or not simp:
+        return simp is True
+    op = simp[0]
+    if op in ("eq", "le", "ge") and len(simp) == 3 and simp[1] == simp[2]:
         return True
+    if op == "not" and len(simp) == 2:
+        inner = simp[1]
+        if inner is False:
+            return True
+        if isinstance(inner, list) and len(inner) == 3 and inner[0] in ("lt", "gt", "ne") and inner[1] == inner[2]:
+            return True
+        return False
     if op == "and":
-        return all(_has_reflexive_tautology(a) for a in expr[1:])
+        return all(_has_reflexive_tautology(a) for a in simp[1:])
     if op == "or":
-        return any(_has_reflexive_tautology(a) for a in expr[1:])
+        disj = _flatten_or(simp)
+        if any(_has_reflexive_tautology(a) for a in disj):
+            return True
+        for i in range(len(disj)):
+            for j in range(i + 1, len(disj)):
+                if _are_complementary_atoms(disj[i], disj[j]):
+                    return True
+        return False
+    return False
+
+
+def _is_pure_enum_membership_or(expr: Any, domains: dict[str, dict[str, Any]]) -> bool:
+    """Return True if `expr` is strictly `v == enum(e1) \\/ v == enum(e2) ...` on a single enum variable."""
+    disj = _flatten_or(expr)
+    if len(disj) < 2:
+        return False
+    evars: set[str] = set()
+    for d in disj:
+        if not (isinstance(d, list) and len(d) == 3 and d[0] == "eq"):
+            return False
+        a, b = d[1], d[2]
+        if isinstance(a, str) and a in domains and domains[a]["type"] == "enum" and isinstance(b, list) and b[:1] == ["enum"]:
+            evars.add(a)
+        elif isinstance(b, str) and b in domains and domains[b]["type"] == "enum" and isinstance(a, list) and a[:1] == ["enum"]:
+            evars.add(b)
+        else:
+            return False
+    return len(evars) == 1
+
+
+def _is_simple_var_bound_atom(expr: Any, domains: dict[str, dict[str, Any]]) -> bool:
+    """Return True if `expr` is a simple single-variable range bound (`x >= -2`, `x <= 10`, `x >= 0`)."""
+    if not (isinstance(expr, list) and len(expr) == 3 and expr[0] in ("ge", "gt", "le", "lt")):
+        return False
+    a, b = expr[1], expr[2]
+    if isinstance(a, str) and a in domains and isinstance(b, int) and not isinstance(b, bool):
+        return True
+    if isinstance(b, str) and b in domains and isinstance(a, int) and not isinstance(a, bool):
+        return True
+    return False
+
+
+def _is_simple_bound_conjunction(expr: Any, domains: dict[str, dict[str, Any]]) -> bool:
+    """Return True if `expr` is strictly a single-var bound or conjunction of single-var bounds (A-R5-09 / B-R5-04)."""
+    if _is_simple_var_bound_atom(expr, domains):
+        return True
+    if isinstance(expr, list) and expr and expr[0] == "and":
+        return all(_is_simple_bound_conjunction(ch, domains) for ch in expr[1:])
     return False
 
 
 def _is_domain_tautology(expr: Any, domains: dict[str, dict[str, Any]], constants: dict[str, Any]) -> bool:
-    """Fast falsifiability check over declared domains (up to 1024 states): reject `TypeOK => Prop` tautologies (B-09)."""
+    """Fast falsifiability check over declared & extended domains (B-09 / B4-PM-02 / B4-PM-03 / P-T06 / A-R5-09 / B-R5-04).
+
+    1. Rejects syntactic tautologies of any variable count.
+    2. Rejects ALL in-domain tautologies (including De Morgan `not(and(...))` & disjunctions!),
+       allowing ONLY simple single-variable range bounds (`x >= -2`) and pure single-enum membership
+       to pass through to extended-domain testing.
+    3. Rejects extended-domain tautologies even for >3 variables via compact/stratified sampling.
+    """
+    import random
     from itertools import product
     from .worker import _eval_ir_expr
+
+    if _has_reflexive_tautology(expr):
+        return True
 
     const_env = {
         k: (v[1] if isinstance(v, list) and len(v) == 2 and v[0] == "enum" else v)
@@ -542,38 +658,69 @@ def _is_domain_tautology(expr: Any, domains: dict[str, dict[str, Any]], constant
     var_names = sorted(_collect_expr_identifiers(expr) & set(domains.keys()))
     if not var_names:
         return True
-    dom_lists: list[list[Any]] = []
-    total = 1
+
+    def _always_true(val_lists: list[list[Any]]) -> bool:
+        total = 1
+        for vl in val_lists:
+            total *= len(vl)
+        if total <= 1024:
+            for combo in product(*val_lists):
+                env = dict(const_env)
+                for v, val in zip(var_names, combo):
+                    env[v] = val
+                try:
+                    if not bool(_eval_ir_expr(expr, env)):
+                        return False
+                except Exception:
+                    return False
+            return True
+        rng = random.Random(202604)
+        for _ in range(512):
+            env = dict(const_env)
+            for v, vl in zip(var_names, val_lists):
+                env[v] = rng.choice(vl)
+            try:
+                if not bool(_eval_ir_expr(expr, env)):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    # Check A (A-R5-09 / B-R5-04): Reject ANY in-domain tautology (not gated by `_contains_or`, so De Morgan
+    # `not(and(...))` and `if(...)` cannot bypass!), exempting only simple atomic bounds & single-enum membership!
+    if not _is_simple_bound_conjunction(expr, domains) and not _is_pure_enum_membership_or(expr, domains):
+        in_lists: list[list[Any]] = []
+        for v in var_names:
+            d = domains[v]
+            if d["type"] == "bool":
+                in_lists.append([False, True])
+            elif d["type"] == "enum":
+                in_lists.append(list(d["values"]))
+            elif d["type"] == "int":
+                lo, hi = d["lo"], d["hi"]
+                in_lists.append(list(range(lo, hi + 1)) if (hi - lo) <= 6 else [lo, (lo + hi) // 2, hi])
+        if in_lists and _always_true(in_lists):
+            return True
+
+    # Check B: Extended-domain tautology (allows valid floor/ceiling bounds like `balance >= -2` & `x >= 0`)
+    ext_lists: list[list[Any]] = []
+    compact = len(var_names) >= 4
     for v in var_names:
         d = domains[v]
         if d["type"] == "bool":
-            vals: list[Any] = [False, True]
+            ext_lists.append([False, True])
         elif d["type"] == "enum":
-            # Include an out-of-domain sentinel so valid enum-membership invariants
-            # (`status == "open" \/ status == "closed"`) are NOT rejected as tautologies!
-            vals = list(d["values"]) + ["__OUT_OF_DOMAIN__"]
+            ext_lists.append(list(d["values"]) + ["__OUT_OF_DOMAIN__"])
         elif d["type"] == "int":
             lo, hi = d["lo"], d["hi"]
-            # Sample OUTSIDE [lo, hi] as well so valid non-negativity/floor invariants (`x >= 0`, `balance >= -2`)
-            # are NOT falsely rejected while true integer tautologies (`eq(x, x)`, `x < 0 \/ x >= 0`) ARE rejected!
-            core = list(range(lo, hi + 1)) if (hi - lo) <= 6 else [lo, (lo + hi) // 2, hi]
-            vals = sorted(set([lo - 10, lo - 1, *core, hi + 1, hi + 10]))
+            if compact:
+                ext_lists.append(sorted(set([lo - 10, lo, hi, hi + 10])))
+            else:
+                core = list(range(lo, hi + 1)) if (hi - lo) <= 6 else [lo, (lo + hi) // 2, hi]
+                ext_lists.append(sorted(set([lo - 10, lo - 1, *core, hi + 1, hi + 10])))
         else:
             return False
-        total *= len(vals)
-        if total > 1024:
-            return False
-        dom_lists.append(vals)
-    for combo in product(*dom_lists):
-        env = dict(const_env)
-        for v, val in zip(var_names, combo):
-            env[v] = val
-        try:
-            if not bool(_eval_ir_expr(expr, env)):
-                return False
-        except Exception:
-            return False
-    return True
+    return _always_true(ext_lists)
 
 
 def _collect_expr_identifiers(expr: Any) -> set[str]:
@@ -595,6 +742,7 @@ def synthesize_ir_for_claim(
     version: int,
     *,
     repo_root: Optional[Path] = None,
+    ignore_model_actions: bool = False,
 ) -> dict[str, Any]:
     """Deterministically synthesize Typed IR ABI 1 from source AST & SQLite effects + claim predicate.
 
@@ -621,6 +769,8 @@ def synthesize_ir_for_claim(
     ).fetchall()
     bound_symbol_keys: list[str] = []
     for d in dep_rows:
+        if ignore_model_actions and d["role"] == "model_action":
+            continue
         if d["dependency"].startswith("symbol:"):
             bound_symbol_keys.append(d["dependency"])
     # D-06: Only fall back to conditions["symbols"] when scope-local `dep` has NO symbol bindings
@@ -671,10 +821,10 @@ def synthesize_ir_for_claim(
                 elif ep.startswith("field:attr."):
                     resources.add(ep)
                     has_attr_resource = True
-                    # A-08 / C07: Link `field:attr.<Class>.<attr>` to wildcard `field:attr.*.<attr>` writers!
+                    # A-08 / C07 / P-A09: Link `field:attr.<Class>[.<Sub>].<attr>` to wildcard `field:attr.*.<attr>`!
                     parts = ep.split(".")
-                    if len(parts) == 3 and parts[1] != "*":
-                        resources.add(f"field:attr.*.{parts[2]}")
+                    if len(parts) >= 3 and parts[1] != "*":
+                        resources.add(f"field:attr.*.{parts[-1]}")
                 elif ep.startswith("field:state."):
                     resources.add(ep)
 
@@ -750,8 +900,13 @@ def synthesize_ir_for_claim(
                 else:
                     # INSERT, INSERT OR REPLACE, DELETE cannot be silently dropped! (RT01)
                     unmodelable_writers.append(f"{sk}:{eff['op']}:{eff.get('table')}")
-        elif sk in wrapper_symbol_keys and not facts.get("state_writes") and not facts.get("sql_effects"):
-            # Pure delegating wrapper whose callees are already in bound_symbol_keys
+        elif (
+            sk in wrapper_symbol_keys
+            and facts.get("is_pure_passthrough_wrapper")
+            and not facts.get("state_writes")
+            and not facts.get("sql_effects")
+        ):
+            # Pure pass-through delegating wrapper whose callees are already in bound_symbol_keys (P-A04)
             continue
         else:
             # A-01: ANY bound symbol or shared writer with no extractable model -> sound refusal!
@@ -806,13 +961,48 @@ def synthesize_ir_for_claim(
                         bool_vars.add(v)
         _collect_var_kinds(predicate, set(state_vars), enum_vals, bool_vars)
 
-        max_steps = 2
         extra = (conditions.get("extra") or {}) if isinstance(conditions.get("extra"), dict) else {}
         extra_consts = extra.get("constants") if isinstance(extra.get("constants"), dict) else {}
         pred_idents = _collect_expr_identifiers(predicate)
 
+        # P-A08 & A-R5-07: Load class-body / @dataclass default attribute values from owning class
+        # AND walk its ancestor `bases` chain across the scope so inherited defaults (`BasePool.pending = 10`) apply!
+        owner_class_defaults: dict[str, Any] = {}
+        cls_nodes_by_name: dict[str, list[dict[str, Any]]] = {}
+        for cnr in store.conn.execute(
+            "SELECT key, facts_json FROM node WHERE scope_id = ? AND key LIKE 'symbol:%'",
+            (scope.id,),
+        ).fetchall():
+            cf = json.loads(cnr["facts_json"])
+            if cf.get("kind") == "class" and cf.get("qualname"):
+                cls_nodes_by_name.setdefault(cf["qualname"], []).append(cf)
+                cls_nodes_by_name.setdefault(cf["qualname"].split(".")[-1], []).append(cf)
+
+        for sk, facts, _ in transitions:
+            qn = facts.get("qualname") or ""
+            if "." in qn and "::" in sk:
+                fpath = sk.removeprefix("symbol:").split("::", 1)[0]
+                cls_qn = qn.rsplit(".", 1)[0]
+                cnode = store.get_node(scope.id, f"symbol:{fpath}::{cls_qn}")
+                if cnode is not None:
+                    # BFS from child -> ancestors so child defaults win over parent defaults!
+                    c_queue = [cnode["facts"]]
+                    seen_c: set[str] = set()
+                    while c_queue:
+                        cur_cf = c_queue.pop(0)
+                        c_nm = str(cur_cf.get("qualname") or "")
+                        if c_nm in seen_c:
+                            continue
+                        seen_c.add(c_nm)
+                        for dk, dv in (cur_cf.get("class_attr_defaults") or {}).items():
+                            owner_class_defaults.setdefault(dk, dv)
+                        for base_expr in cur_cf.get("bases") or []:
+                            b_short = base_expr.split(".")[-1]
+                            for cand_cf in cls_nodes_by_name.get(b_short) or []:
+                                c_queue.append(cand_cf)
+
         # A-02 & A-B3: Refuse silently freezing ANY unconstrained constant (parameter OR `self.<attr>`)
-        # or non-1 default to CONSTANT = 1!
+        # or non-1 default to a guessed constant!
         for sk, _, gt in transitions:
             all_c = set(gt.get("const_vars") or []) | set(gt.get("param_const_vars") or [])
             defaults_map = gt.get("defaults") or {}
@@ -824,39 +1014,106 @@ def synthesize_ir_for_claim(
                     if dval == "__NONCONST__" or dval != 1:
                         raise IRValidationError(
                             "unmodeled_default_parameter",
-                            f"Parameter '{c}' in {sk} has default {dval!r} which cannot be silently frozen to 1.",
+                            f"Parameter '{c}' in {sk} has default {dval!r} which cannot be silently frozen.",
                         )
                 if c not in pred_idents:
                     raise IRValidationError(
                         "unconstrained_action_parameter",
-                        f"Constant/parameter '{c}' in {sk} is not a claim invariant constant; cannot freeze to 1.",
+                        f"Constant/parameter '{c}' in {sk} is not a claim invariant constant; cannot freeze.",
                     )
 
+        # P-A01 & P-A02: Default constants to 1 when no positive guard offset literal is present
+        # (preserving minimal `capacity = 1` counterexamples), and scale to `max_guard_lit + 1` (up to 4)
+        # whenever an action guard uses an offset like `pending + 1 < capacity` so the branch is reachable!
+        # Always use `max_steps >= max(4, max_const_int + 2)` so 3-step `hold -> confirm -> hold` is caught!
+        def _max_guard_offset(expr: Any) -> int:
+            best = 0
+            if isinstance(expr, list) and expr:
+                op = expr[0]
+                if op in ("add", "sub") and len(expr) == 3:
+                    for ch in expr[1:]:
+                        if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
+                            best = max(best, ch)
+                elif op in ("lt", "le", "gt", "ge") and len(expr) == 3:
+                    for ch in expr[1:]:
+                        if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
+                            best = max(best, ch)
+                for ch in expr[1:]:
+                    best = max(best, _max_guard_offset(ch))
+            return best
+
+        def _max_int_literal(expr: Any) -> int:
+            best = 0
+            if isinstance(expr, int) and not isinstance(expr, bool):
+                return abs(expr)
+            if isinstance(expr, list):
+                for ch in expr[1:]:
+                    best = max(best, _max_int_literal(ch))
+            return best
+
+        max_guard_lit = 0
+        max_upd_lit = 1
+        for _, _, gt in transitions:
+            for br in gt.get("branches") or [gt]:
+                max_guard_lit = max(max_guard_lit, _max_guard_offset(br["guard"]))
+                for uexpr in br["updates"].values():
+                    max_upd_lit = max(max_upd_lit, _max_int_literal(uexpr))
+
+        # A-R5-02: Allow guard offsets up to 8 (refuse >= 8 instead of silently creating a dead action!)
+        if max_guard_lit >= 8 and not extra_consts:
+            raise IRValidationError(
+                "unmodelable_constant_threshold",
+                f"Guard offset literal {max_guard_lit} exceeds bounded auto-synthesis threshold.",
+            )
+        default_const_val = max(1, min(8, max_guard_lit + 1))
         constants: dict[str, Any] = {}
         for c in const_vars:
-            constants[c] = 1
+            if c in owner_class_defaults:
+                cdv = owner_class_defaults[c]
+                if cdv == "__NONCONST__":
+                    raise IRValidationError("unmodeled_class_default", f"Class constant '{c}' has non-constant initializer.")
+                constants[c] = cdv
+            else:
+                constants[c] = default_const_val
+
+        # A-R5-03: Apply `extra_consts` BEFORE computing `max_steps` and `variables` domains so explicit
+        # `constants: {"capacity": 10}` scales search depth & bounds instead of masking off-by-one bugs!
+        if extra_consts:
+            constants.update(extra_consts)
+
+        max_const_int = max((v for v in constants.values() if isinstance(v, int) and not isinstance(v, bool)), default=1)
+        if max_const_int > 20 and not isinstance(extra.get("max_successful_actions"), int):
+            raise IRValidationError(
+                "bounds_exceed_auto_search_limit",
+                f"Constant value {max_const_int} exceeds bounded automatic search depth; supply explicit search bounds.",
+            )
+        max_steps = max(4, min(24, max_const_int + 2))
 
         variables: dict[str, Any] = {}
         init: dict[str, Any] = {}
         for v in state_vars:
+            if v in owner_class_defaults and owner_class_defaults[v] == "__NONCONST__":
+                raise IRValidationError("unmodeled_class_default", f"Class state variable '{v}' has non-constant initializer.")
             if v in enum_vals:
                 vals = sorted(enum_vals[v])
-                # Ensure an initial enum state exists (prefer 'draft'/'open'/'idle' if present)
                 pref = next((x for x in ("draft", "idle", "open", "pending", "init") if x in vals), vals[0])
+                if v in owner_class_defaults and isinstance(owner_class_defaults[v], str):
+                    if owner_class_defaults[v] not in vals:
+                        vals = sorted(set(vals) | {owner_class_defaults[v]})
+                    pref = owner_class_defaults[v]
                 variables[v] = {"enum": vals}
                 init[v] = pref
             elif v in bool_vars:
                 variables[v] = "bool"
-                init[v] = False
+                init[v] = bool(owner_class_defaults[v]) if v in owner_class_defaults and isinstance(owner_class_defaults[v], bool) else False
             else:
-                # Bounded integer domain allowing overflow detection by TypeOK (never clipping!)
-                hi = max(2, max_steps + sum(v for v in constants.values() if isinstance(v, int)))
-                variables[v] = [0, hi]
-                init[v] = 0
+                iv = owner_class_defaults[v] if (v in owner_class_defaults and isinstance(owner_class_defaults[v], int) and not isinstance(owner_class_defaults[v], bool)) else 0
+                lo = min(0, iv)
+                hi = max(4, abs(iv) + max_upd_lit + 2, max_steps + sum(cv for cv in constants.values() if isinstance(cv, int) and not isinstance(cv, bool)) + max_upd_lit)
+                variables[v] = [lo, hi]
+                init[v] = iv
 
         # Allow claim conditions to override initial state or bounds if explicitly declared
-        if extra_consts:
-            constants.update(extra_consts)
         if isinstance(extra.get("init"), dict):
             for k, val in extra["init"].items():
                 if k in init:
@@ -930,11 +1187,31 @@ def synthesize_ir_for_claim(
         if not state_vars:
             raise IRValidationError("no_state_variables", "Could not derive state variables from SQLite effects.")
         const_vars = [i for i in sorted(pred_ids) if i not in state_vars]
-        constants = {c: 1 for c in const_vars}
-        max_steps = 2
-        variables = {v: [0, 3] for v in state_vars}
-        init = {v: 0 for v in state_vars}
+        # P-S05, A-R5-02 & A-R5-03: Parse SQL actions FIRST so we scale constants for guard offsets
+        # (`WHERE pending + 1 < capacity` -> `capacity = 2`) and scale `max_steps` for `extra_consts` (`capacity = 10` -> `max_steps = 12`)!
         actions = []
+        max_sql_guard_lit = 0
+        max_sql_upd_lit = 1
+
+        def _sql_max_guard_offset(expr: Any) -> int:
+            best = 0
+            if isinstance(expr, list) and expr:
+                op = expr[0]
+                if op in ("add", "sub", "lt", "le", "gt", "ge") and len(expr) == 3:
+                    for ch in expr[1:]:
+                        if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
+                            best = max(best, ch)
+                for ch in expr[1:]:
+                    best = max(best, _sql_max_guard_offset(ch))
+            return best
+
+        def _sql_max_int_lit(expr: Any) -> int:
+            if isinstance(expr, int) and not isinstance(expr, bool):
+                return abs(expr)
+            if isinstance(expr, list):
+                return max((_sql_max_int_lit(c) for c in expr[1:]), default=0)
+            return 0
+
         for sk, facts, eff in sql_actions:
             binding = sk.removeprefix("symbol:")
             aname = _safe_op_name(facts["qualname"].split(".")[-1], used_names)
@@ -944,6 +1221,7 @@ def synthesize_ir_for_claim(
                     "unparsable_sql_where_guard",
                     f"SQL WHERE guard in {binding} cannot be soundly translated: {eff.get('where')!r}",
                 )
+            max_sql_guard_lit = max(max_sql_guard_lit, _sql_max_guard_offset(guard))
             updates: dict[str, Any] = {}
             for col, rhs_txt in (eff.get("assignments") or {}).items():
                 canon_col = pred_by_lower.get(col.lower(), col.lower())
@@ -954,6 +1232,7 @@ def synthesize_ir_for_claim(
                             "unparsable_sql_assignment",
                             f"SQL SET expression in {binding} for {canon_col} cannot be soundly translated: {rhs_txt!r}",
                         )
+                    max_sql_upd_lit = max(max_sql_upd_lit, _sql_max_int_lit(parsed_rhs))
                     updates[canon_col] = parsed_rhs
             if not updates:
                 raise IRValidationError(
@@ -970,6 +1249,38 @@ def synthesize_ir_for_claim(
             })
         if not actions:
             raise IRValidationError("no_extractable_sql_actions", "SQLite effects could not be expressed in Typed IR ABI 1.")
+
+        extra = (conditions.get("extra") or {}) if isinstance(conditions.get("extra"), dict) else {}
+        extra_consts = extra.get("constants") if isinstance(extra.get("constants"), dict) else {}
+        if max_sql_guard_lit >= 8 and not extra_consts:
+            raise IRValidationError(
+                "unmodelable_constant_threshold",
+                f"SQL guard offset literal {max_sql_guard_lit} exceeds bounded auto-synthesis threshold.",
+            )
+        sql_default_const = max(1, min(8, max_sql_guard_lit + 1))
+        constants = {c: sql_default_const for c in const_vars}
+        if extra_consts:
+            constants.update(extra_consts)
+        max_const_int = max((v for v in constants.values() if isinstance(v, int) and not isinstance(v, bool)), default=1)
+        if max_const_int > 20 and not isinstance(extra.get("max_successful_actions"), int):
+            raise IRValidationError(
+                "bounds_exceed_auto_search_limit",
+                f"SQL constant value {max_const_int} exceeds bounded automatic search depth; supply explicit search bounds.",
+            )
+        max_steps = max(4, min(24, max_const_int + 2))
+        hi_sql = max(4, max_steps + sum(cv for cv in constants.values() if isinstance(cv, int) and not isinstance(cv, bool)) + max_sql_upd_lit + 2)
+        variables = {v: [0, hi_sql] for v in state_vars}
+        init = {v: 0 for v in state_vars}
+        if isinstance(extra.get("init"), dict):
+            for k, val in extra["init"].items():
+                if k in init:
+                    init[k] = val
+        if isinstance(extra.get("variables"), dict):
+            for k, dom in extra["variables"].items():
+                if k in variables:
+                    variables[k] = dom
+        if isinstance(extra.get("max_successful_actions"), int):
+            max_steps = extra["max_successful_actions"]
         ir = {
             "ir_version": IR_ABI_VERSION,
             "module": mod_name,
@@ -1139,44 +1450,15 @@ def apply_model_proposal(
     if not isinstance(ir, dict):
         raise claims.ClaimError("missing_ir", "propose_model requires 'ir' or 'patch'.")
 
-    # B-05: Forbid unauthenticated bounds/constants/init sabotage (even when prior_model_digest is None!)
-    if not direct_user:
-        ref_ir = base_ir
-        if ref_ir is None:
-            try:
-                ref_ir = synthesize_ir_for_claim(store, scope, claim_id, claim_version, repo_root=repo_root)
-            except IRValidationError:
-                ref_ir = None
-        new_steps = int((ir.get("search") or {}).get("max_successful_actions", 2))
-        if ref_ir is not None:
-            ref_steps = int((ref_ir.get("search") or {}).get("max_successful_actions", 2))
-            if new_steps < ref_steps:
-                raise claims.ClaimError(
-                    "bounds_weakening_forbidden",
-                    f"Model proposal cannot reduce search.max_successful_actions ({ref_steps} -> {new_steps}) without direct user approval.",
-                )
-            if ir.get("init") != ref_ir.get("init"):
-                raise claims.ClaimError(
-                    "bounds_weakening_forbidden",
-                    "Model proposal cannot alter initial state `init` without direct user approval.",
-                )
-            ref_consts = ref_ir.get("constants") or {}
-            new_consts = ir.get("constants") or {}
-            for ck, bv in ref_consts.items():
-                if isinstance(bv, int) and not isinstance(bv, bool) and ck in new_consts:
-                    nv = new_consts[ck]
-                    if isinstance(nv, int) and not isinstance(nv, bool) and nv != bv:
-                        raise claims.ClaimError(
-                            "bounds_weakening_forbidden",
-                            f"Model proposal cannot alter constant '{ck}' ({bv} -> {nv}) without direct user approval.",
-                        )
-        elif new_steps < 2:
-            raise claims.ClaimError(
-                "bounds_weakening_forbidden",
-                f"Unauthenticated model proposal requires search.max_successful_actions >= 2 (got {new_steps}).",
-            )
+    # B4-SEC-PATH-06: Recursively redact secrets in assumptions/exclusions before persisting!
+    ir = dict(ir)
+    if isinstance(ir.get("assumptions"), list):
+        ir["assumptions"] = [claims.redact_secrets(str(x))[0] for x in ir["assumptions"]]
+    if isinstance(ir.get("exclusions"), list):
+        ir["exclusions"] = [claims.redact_secrets(str(x))[0] for x in ir["exclusions"]]
 
-    # Ensure model proposal preserves the claim's stated predicate unmodified (cannot drop or mutate!)
+    # Ensure model proposal preserves the claim's stated predicate unmodified BEFORE validate_ir
+    # so property stripping/mutation always reports `property_mutation_forbidden`!
     if claim_pred is not None:
         props_list = ir.get("properties") or []
         matching_props = [p for p in props_list if isinstance(p, dict) and p.get("claim_id") == claim_id]
@@ -1191,6 +1473,198 @@ def apply_model_proposal(
                     "property_mutation_forbidden",
                     "A model repair cannot change the claim's stated property predicate. Create a new claim version instead.",
                 )
+
+    # B4-PM-04, B4-PM-06, B-R5-02 & B-R5-03: Unauthenticated model proposals cannot bind nonexistent
+    # symbols, cannot use domain-unsatisfiable guards (`pending < 0 /\ dummy_tick`), cannot use
+    # disconnected dummy actions, and cannot inflate constants via dead `if(0==1, 100, ...)` literals!
+    if not direct_user:
+        try:
+            checked_prop_ir = validate_ir(ir, repo_root=repo_root)
+        except IRValidationError as exc:
+            raise claims.ClaimError(exc.code, exc.message) from exc
+        prop_domains = checked_prop_ir["domains"]
+        prop_consts_env = {
+            k: (v[1] if isinstance(v, list) and len(v) == 2 and v[0] == "enum" else v)
+            for k, v in (ir.get("constants") or {}).items()
+        }
+        has_indexed_syms = store.conn.execute(
+            "SELECT 1 FROM node WHERE scope_id = ? AND key LIKE 'symbol:%' LIMIT 1",
+            (scope.id,),
+        ).fetchone() is not None
+        prop_var_ids: set[str] = set()
+        for prop in (ir.get("properties") or []):
+            if isinstance(prop, dict) and "expr" in prop:
+                prop_var_ids |= (_collect_expr_identifiers(prop["expr"]) & set(prop_domains.keys()))
+        ir_actions = [a for a in (ir.get("actions") or []) if isinstance(a, dict)]
+
+        # Helper: sample domain states to test guard satisfiability & true single-step deltas (B-R5-02 / B-R5-03)
+        from itertools import product as _iter_product
+        import random as _random
+        from .worker import _eval_ir_expr as _eval_expr_for_prop
+
+        def _sample_envs(var_list: list[str]) -> list[dict[str, Any]]:
+            if not var_list:
+                return [dict(prop_consts_env)]
+            vlists: list[list[Any]] = []
+            total = 1
+            for vn in var_list:
+                d = prop_domains[vn]
+                if d["type"] == "bool":
+                    vals = [False, True]
+                elif d["type"] == "enum":
+                    vals = list(d["values"])
+                else:
+                    lo, hi = d["lo"], d["hi"]
+                    vals = list(range(lo, hi + 1)) if (hi - lo) <= 6 else [lo, lo + 1, (lo + hi) // 2, hi - 1, hi]
+                total *= len(vals)
+                vlists.append(vals)
+            envs: list[dict[str, Any]] = []
+            if total <= 512:
+                for combo in _iter_product(*vlists):
+                    e = dict(prop_consts_env)
+                    for vn, vv in zip(var_list, combo):
+                        e[vn] = vv
+                    envs.append(e)
+            else:
+                rng = _random.Random(202605)
+                for _ in range(256):
+                    e = dict(prop_consts_env)
+                    for vn, vl in zip(var_list, vlists):
+                        e[vn] = rng.choice(vl)
+                    envs.append(e)
+            return envs
+
+        any_prop_mutating_sat = False
+        max_actual_step_delta = 1
+        for act in ir_actions:
+            if act.get("guard") is False:
+                raise claims.ClaimError(
+                    "deadlocked_action_forbidden",
+                    f"Proposed action '{act.get('name')}' has constant False guard.",
+                )
+            if has_indexed_syms and isinstance(act.get("binding"), str) and "::" in act["binding"]:
+                bkey = f"symbol:{act['binding']}"
+                if store.get_node(scope.id, bkey) is None:
+                    raise claims.ClaimError(
+                        "missing_bound_symbol",
+                        f"Proposed action binds nonexistent symbol '{act['binding']}'.",
+                    )
+            g_vars = sorted(_collect_expr_identifiers(act.get("guard")) & set(prop_domains.keys()))
+            u_vars: set[str] = set()
+            for uk, ue in (act.get("updates") or {}).items():
+                if uk in prop_domains:
+                    u_vars.add(uk)
+                u_vars |= (_collect_expr_identifiers(ue) & set(prop_domains.keys()))
+            sample_vars = sorted(set(g_vars) | u_vars)
+            sat_envs: list[dict[str, Any]] = []
+            for env in _sample_envs(sample_vars):
+                try:
+                    if bool(_eval_expr_for_prop(act.get("guard"), env)):
+                        sat_envs.append(env)
+                except Exception:
+                    pass
+            if not sat_envs:
+                raise claims.ClaimError(
+                    "deadlocked_action_forbidden",
+                    f"Proposed action '{act.get('name')}' guard is unsatisfiable over declared variable domains.",
+                )
+            # Check whether this satisfiable action genuinely mutates a property-relevant variable
+            upd_map = act.get("updates") or {}
+            for env in sat_envs:
+                for uk, ue in upd_map.items():
+                    try:
+                        nv = _eval_expr_for_prop(ue, env)
+                    except Exception:
+                        continue
+                    if uk in prop_var_ids and nv != env.get(uk):
+                        any_prop_mutating_sat = True
+                    if isinstance(nv, int) and not isinstance(nv, bool) and isinstance(env.get(uk), int) and not isinstance(env.get(uk), bool):
+                        max_actual_step_delta = max(max_actual_step_delta, abs(nv - env[uk]))
+        if prop_var_ids and not any_prop_mutating_sat:
+            raise claims.ClaimError(
+                "deadlocked_action_forbidden",
+                "Proposed model has no satisfiable action that mutates any property-relevant variable.",
+            )
+        # Reject disconnected dummy actions mutating only variables outside property dependency closure
+        prop_connected_vars = set(prop_var_ids)
+        changed = True
+        while changed:
+            changed = False
+            for act in ir_actions:
+                upd_keys = set((act.get("updates") or {}).keys())
+                if upd_keys & prop_connected_vars:
+                    g_ids = _collect_expr_identifiers(act.get("guard"))
+                    u_ids: set[str] = set()
+                    for ue in (act.get("updates") or {}).values():
+                        u_ids |= _collect_expr_identifiers(ue)
+                    before = len(prop_connected_vars)
+                    prop_connected_vars |= g_ids | u_ids
+                    if len(prop_connected_vars) > before:
+                        changed = True
+        ir_vars = set((ir.get("variables") or {}).keys())
+        if prop_var_ids and (ir_vars - prop_connected_vars):
+            for act in ir_actions:
+                upd_keys = set((act.get("updates") or {}).keys())
+                if upd_keys and not (upd_keys & prop_connected_vars):
+                    raise claims.ClaimError(
+                        "disconnected_dummy_action_forbidden",
+                        f"Proposed action '{act.get('name')}' mutates only variables {sorted(upd_keys)} unrelated to the claim property.",
+                    )
+
+    # B-05 & B4-PM-05: Forbid unauthenticated bounds/constants/init sabotage (even when prior_model_digest is None!)
+    if not direct_user:
+        ref_ir = base_ir
+        from_synth = False
+        if ref_ir is None:
+            try:
+                ref_ir = synthesize_ir_for_claim(store, scope, claim_id, claim_version, repo_root=repo_root)
+                from_synth = True
+            except IRValidationError:
+                ref_ir = None
+        new_steps = int((ir.get("search") or {}).get("max_successful_actions", 2))
+        if ref_ir is not None:
+            ref_steps = int((ref_ir.get("search") or {}).get("max_successful_actions", 2))
+            min_allowed_steps = min(2, ref_steps) if from_synth else ref_steps
+            if new_steps < min_allowed_steps:
+                raise claims.ClaimError(
+                    "bounds_weakening_forbidden",
+                    f"Model proposal cannot reduce search.max_successful_actions ({min_allowed_steps} -> {new_steps}) without direct user approval.",
+                )
+            if ir.get("init") != ref_ir.get("init"):
+                raise claims.ClaimError(
+                    "bounds_weakening_forbidden",
+                    "Model proposal cannot alter initial state `init` without direct user approval.",
+                )
+            ref_consts = ref_ir.get("constants") or {}
+            new_consts = ir.get("constants") or {}
+            for ck, bv in ref_consts.items():
+                if isinstance(bv, int) and not isinstance(bv, bool) and ck in new_consts:
+                    nv = new_consts[ck]
+                    if isinstance(nv, int) and not isinstance(nv, bool):
+                        # When updating an existing model (`base_ir`), forbid ANY constant mutation;
+                        # when proposing initially against synthesized `ref_ir`, forbid inflating constants above `bv`!
+                        if (not from_synth and nv != bv) or (from_synth and nv > bv):
+                            raise claims.ClaimError(
+                                "bounds_weakening_forbidden",
+                                f"Model proposal cannot alter constant '{ck}' ({bv} -> {nv}) without direct user approval.",
+                            )
+        else:
+            if new_steps < 2:
+                raise claims.ClaimError(
+                    "bounds_weakening_forbidden",
+                    f"Unauthenticated model proposal requires search.max_successful_actions >= 2 (got {new_steps}).",
+                )
+            # B4-PM-05 & B-R5-03: Even when `ref_ir is None`, reject inflated constants using TRUE evaluated
+            # `max_actual_step_delta` (never trusting dead `if(0 == 1, 100, ...)` AST literals!)
+            new_consts = ir.get("constants") or {}
+            new_init = ir.get("init") or {}
+            max_init = max((v for v in new_init.values() if isinstance(v, int) and not isinstance(v, bool)), default=0)
+            for ck, nv in new_consts.items():
+                if isinstance(nv, int) and not isinstance(nv, bool) and nv > max_init + new_steps * max_actual_step_delta + 1:
+                    raise claims.ClaimError(
+                        "bounds_weakening_forbidden",
+                        f"Constant '{ck}={nv}' exceeds reachable bound within max_successful_actions={new_steps}; cannot falsify invariant.",
+                    )
 
     try:
         digest = store_model(store, ir, repo_root=repo_root)
@@ -1293,20 +1767,22 @@ def _shared_writers_signature(store: V2Store, scope_id: str, sym_keys: set[str])
         if r.startswith("field:attr."):
             resources.add("field:attr.dynamic")
             parts = r.split(".")
-            if len(parts) == 3 and parts[1] != "*":
-                resources.add(f"field:attr.*.{parts[2]}")
+            if len(parts) >= 3 and parts[1] != "*":
+                resources.add(f"field:attr.*.{parts[-1]}")
     if not resources:
         return "no_shared_resources"
     rph = ",".join("?" * len(resources))
     wrows = store.conn.execute(
-        f"SELECT d.dependent, d.dependency, d.role, d.resolution, COALESCE(n.digest, '') AS dig "
+        f"SELECT d.dependent, d.dependency, d.role, d.resolution, COALESCE(n.digest, '') AS dig, "
+        f"COALESCE(fn.digest, '') AS fdig "
         f"FROM dep d LEFT JOIN node n ON n.scope_id = d.scope_id AND n.key = d.dependency "
+        f"LEFT JOIN node fn ON fn.scope_id = d.scope_id AND fn.key = ('file:' || n.path) "
         f"WHERE d.scope_id = ? AND d.dependent IN ({rph}) "
         f"AND d.role IN ('writes', 'unresolved_writer') "
         f"ORDER BY d.dependent, d.dependency, d.role",
         (scope_id, *resources),
     ).fetchall()
-    sig_items = [(r["dependent"], r["dependency"], r["role"], r["resolution"], r["dig"]) for r in wrows]
+    sig_items = [(r["dependent"], r["dependency"], r["role"], r["resolution"], r["dig"], r["fdig"]) for r in wrows]
     return hashlib.sha256(canonical_json(sig_items).encode("utf-8")).hexdigest()[:32]
 
 
@@ -1357,13 +1833,14 @@ def compare_model_and_property_change(
     new_v = validate_ir(new_ir)["normalized_ir"]
     if (
         old_v["variables"] != new_v["variables"]
+        or old_v["init"] != new_v["init"]
         or (old_v.get("constants") or {}) != (new_v.get("constants") or {})
         or (old_v.get("search") or {}) != (new_v.get("search") or {})
     ):
         return {
             "comparable": False,
             "reason": "incomparable_scopes",
-            "detail": "Variables, constants, or search bounds differ between old and new models.",
+            "detail": "Variables, initial state, constants, or search bounds differ between old and new models.",
         }
 
     def _run_pair(base_ir: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any]:
@@ -1406,13 +1883,16 @@ def compare_model_and_property_change(
         and v_no == "counterexample"
         and v_oo in ("complete", "counterexample")
     )
-    if both_original_pass:
+    decisive_cells = all(v in ("complete", "counterexample") for v in (v_oo, v_on, v_no, v_nn))
+    if not decisive_cells:
+        classification = "inconclusive"
+    elif both_original_pass:
         classification = "paired_shift_both_aligned"
     elif only_new_passes:
         classification = "only_new_pair_passes"
     elif property_weakened:
         classification = "property_weakening_suspect"
-    elif v_nn == "complete" and v_on == "counterexample" and v_oo in ("complete", "counterexample"):
+    elif v_nn == "complete" and v_on == "counterexample" and v_no == "complete" and v_oo in ("complete", "counterexample"):
         classification = "behavior_fixed_for_new_property"
     elif v_nn == "counterexample":
         classification = "new_pair_fails"
@@ -1431,5 +1911,7 @@ def compare_model_and_property_change(
             or matrix["old_model_new_prop"]["witness"]
             or matrix["old_model_old_prop"]["witness"]
         ),
-        "requires_independent_intent_evidence": bool(both_original_pass or only_new_passes or property_weakened),
+        "requires_independent_intent_evidence": bool(
+            (not decisive_cells) or both_original_pass or only_new_passes or property_weakened
+        ),
     }

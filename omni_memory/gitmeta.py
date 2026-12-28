@@ -8,6 +8,8 @@ archaeology is excluded from the hot path.
 from __future__ import annotations
 
 import hashlib
+import os
+import unicodedata
 from pathlib import Path
 
 TYPE_CHECKING = False
@@ -145,17 +147,59 @@ def hash_paths(root: Path, rel_paths: Iterable[str]) -> dict[str, str]:
     return out
 
 
+def _canonicalize_on_disk_rel(root_res: Path, rel_parts: tuple[str, ...]) -> str:
+    """Resolve actual on-disk case & Unicode NFC normalization for existing paths on macOS/APFS (C4-14)."""
+    cur = root_res
+    out_parts: list[str] = []
+    for part in rel_parts:
+        chosen = unicodedata.normalize("NFC", part)
+        try:
+            if cur.is_dir():
+                entries = os.listdir(cur)
+                if chosen in entries:
+                    pass
+                elif part in entries:
+                    chosen = unicodedata.normalize("NFC", part)
+                else:
+                    part_cf = unicodedata.normalize("NFC", part).casefold()
+                    for ent in entries:
+                        ent_nfc = unicodedata.normalize("NFC", ent)
+                        if ent_nfc.casefold() == part_cf:
+                            chosen = ent_nfc
+                            break
+        except OSError:
+            pass
+        out_parts.append(chosen)
+        cur = cur / chosen
+    return "/".join(out_parts)
+
+
 def normalize_rel_path(path_str: str, root: Path) -> Optional[str]:
-    """Normalize a path inside `root` to POSIX relative form, rejecting escapes."""
+    """Normalize a path inside `root` to POSIX relative form, rejecting escapes and canonicalizing case/NFC (C4-14 / C4-22a)."""
     if not path_str:
         return None
+    root_res = root.resolve()
     raw = Path(path_str)
     try:
-        resolved = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
-        rel = resolved.relative_to(root.resolve())
-        return rel.as_posix()
+        candidate = raw if raw.is_absolute() else (root_res / raw)
+        resolved = candidate.resolve()
+        rel_resolved = resolved.relative_to(root_res)
     except ValueError:
         return None
+    # C4-22a & C-R5-09: Preserve in-repo symlink paths (e.g. `alias_db.py -> real_db.py`) when BOTH
+    # the symlink path and its resolved target stay inside `root_res` (including macOS `/tmp -> /private/tmp`!).
+    try:
+        cand_parent_res = candidate.parent.resolve()
+        unfollowed_abs = cand_parent_res / candidate.name
+        rel_unfollowed = unfollowed_abs.relative_to(root_res)
+        if unfollowed_abs.is_symlink() or any(
+            (root_res.joinpath(*rel_unfollowed.parts[: i + 1])).is_symlink()
+            for i in range(len(rel_unfollowed.parts))
+        ):
+            return _canonicalize_on_disk_rel(root_res, rel_unfollowed.parts)
+    except (ValueError, OSError):
+        pass
+    return _canonicalize_on_disk_rel(root_res, rel_resolved.parts)
 
 
 def list_inventory(root: Path) -> list[str]:
@@ -396,8 +440,12 @@ def snapshot_token(
     h = hashlib.sha256()
     h.update(f"ref:{r_name}\nhead:{h_sha}\n".encode("utf-8"))
     if dirty_paths is None:
-        delta = working_tree_delta(root)
-        paths = sorted(delta.all_touched)
+        if is_repo(root):
+            delta = working_tree_delta(root, known_repo=True)
+            paths = sorted(delta.all_touched)
+        else:
+            # C4-11: Non-git directories have no git status -> incorporate live inventory bytes!
+            paths = list_inventory(root)
     else:
         paths = sorted(set(dirty_paths))
     for rel in paths:

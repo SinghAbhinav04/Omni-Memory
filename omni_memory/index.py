@@ -18,6 +18,7 @@ Implements Sections 2.3, 5.2, and 6.1:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -28,18 +29,44 @@ from .store import Scope, V2Store, canonical_json, now_ms, sha256_text
 LANGUAGES_BY_EXT: dict[str, str] = {
     ".py": "python",
     ".pyi": "python",
+    ".pyw": "python",
+    ".pyx": "cython",
     ".sql": "sql",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".ps1": "powershell",
+    ".bat": "batch",
+    ".cmd": "batch",
     ".js": "javascript",
     ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
     ".ts": "typescript",
     ".tsx": "tsx",
+    ".mts": "typescript",
+    ".cts": "typescript",
     ".go": "go",
     ".rs": "rust",
+    ".dart": "dart",
+    ".ex": "elixir",
+    ".exs": "elixir",
+    ".zig": "zig",
     ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
     ".rb": "ruby",
+    ".php": "php",
+    ".cs": "csharp",
+    ".swift": "swift",
+    ".scala": "scala",
+    ".lua": "lua",
+    ".pl": "perl",
     ".c": "c",
     ".h": "c",
     ".cpp": "cpp",
+    ".cc": "cpp",
+    ".cxx": "cpp",
     ".md": "markdown",
     ".json": "json",
     ".yaml": "yaml",
@@ -48,11 +75,31 @@ LANGUAGES_BY_EXT: dict[str, str] = {
 }
 
 UNSUPPORTED_CODE_LANGS = frozenset({
-    "sql", "javascript", "typescript", "tsx", "go", "rust", "java", "ruby", "c", "cpp",
+    "sql", "shell", "powershell", "batch", "makefile", "cython", "javascript", "typescript", "tsx",
+    "go", "rust", "dart", "elixir", "zig", "java", "kotlin", "ruby", "php", "csharp", "swift",
+    "scala", "lua", "perl", "c", "cpp",
 })
+_SPECIAL_CODE_FILENAMES = {
+    "makefile": "makefile",
+    "gnumakefile": "makefile",
+    "rakefile": "ruby",
+    "justfile": "makefile",
+    "dockerfile": "shell",
+    "vagrantfile": "ruby",
+}
 CODE_EXTS = tuple(
     ext for ext, lang in LANGUAGES_BY_EXT.items()
     if lang == "python" or lang in UNSUPPORTED_CODE_LANGS
+)
+
+_NON_PY_SQL_DML_RE = re.compile(
+    r"\b(?:UPDATE(?:\s+OR\s+\w+)?|INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|DELETE\s+FROM)\s+"
+    r"(?:[`\"'\[]?[A-Za-z_][A-Za-z0-9_]*[`\"'\]]?\.)?[`\"'\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"'\]]?",
+    re.IGNORECASE,
+)
+_NON_PY_SQL_READ_RE = re.compile(
+    r"\bFROM\s+(?:[`\"'\[]?[A-Za-z_][A-Za-z0-9_]*[`\"'\]]?\.)?[`\"'\[]?([A-Za-z_][A-Za-z0-9_]*)[`\"'\]]?",
+    re.IGNORECASE,
 )
 
 _GENERATED_SUFFIXES = (".min.js", ".bundle.js", ".min.css", ".chunk.js", ".generated.ts", ".generated.py", ".pb.go")
@@ -63,24 +110,26 @@ def classify_file_role(rel_path: str, head_text: str = "") -> str:
     """Tag file role: `source`, `test`, `fixture`, `example`, `vendor`, or `generated`."""
     low = rel_path.lower()
     parts = set(low.split("/"))
+    dir_parts = set(low.split("/")[:-1])
     name = low.rsplit("/", 1)[-1]
 
-    if any(name.endswith(suf) for suf in _GENERATED_SUFFIXES) or "generated" in parts:
+    if any(name.endswith(suf) for suf in _GENERATED_SUFFIXES) or "generated" in dir_parts:
         return "generated"
     if head_text:
         first_lines = "\n".join(head_text.splitlines()[:5]).lower()
         if "do not edit" in first_lines or "auto-generated" in first_lines or "@generated" in first_lines:
             return "generated"
     # C09: Keep `external/` treated as production source (not vendor) so external-sync services aren't blind!
-    if parts & {"vendor", "third_party", "node_modules"}:
+    if dir_parts & {"vendor", "third_party", "node_modules"}:
         return "vendor"
-    if parts & {"fixtures", "fixture", "testdata", "mocks", "samples"} or "fixture" in name:
+    # C4-21: Only classify as `fixture` when inside an actual fixtures/testdata/mocks directory
+    # (never misclassify production services like `app/fixture_sync.py`!)
+    if dir_parts & {"fixtures", "fixture", "testdata", "mocks"}:
         return "fixture"
-    if parts & {"example", "examples", "demo", "demos"}:
+    if dir_parts & {"example", "examples"}:
         return "example"
     # C-R5: Only classify `test_*.py` as `test` when under a test directory OR importing a test runner
-    # (prevents production services like `app/test_order_service.py` from being silently dropped!)
-    is_test_dir = bool(parts & {"tests", "test", "__tests__"})
+    is_test_dir = bool(dir_parts & {"tests", "test", "__tests__"})
     has_test_import = bool(head_text and ("import pytest" in head_text or "from pytest" in head_text or "import unittest" in head_text or "from unittest" in head_text))
     if (
         is_test_dir
@@ -91,9 +140,31 @@ def classify_file_role(rel_path: str, head_text: str = "") -> str:
     return "source"
 
 
-def detect_language(rel_path: str) -> str:
-    ext = Path(rel_path).suffix.lower()
-    return LANGUAGES_BY_EXT.get(ext, "other")
+def detect_language(rel_path: str, head_text: str = "") -> str:
+    p = Path(rel_path)
+    ext = p.suffix.lower()
+    lang = LANGUAGES_BY_EXT.get(ext, "other")
+    if lang == "other":
+        special = _SPECIAL_CODE_FILENAMES.get(p.name.lower())
+        if special:
+            return special
+    # C4-04: Detect shebang scripts (e.g. extensionless `#!/usr/bin/env python3` or `#!/bin/bash`)!
+    if lang == "other" and head_text.startswith("#!"):
+        first = head_text.splitlines()[0].lower()
+        if "python" in first:
+            return "python"
+        if any(s in first for s in ("sh", "bash", "zsh", "dash")):
+            return "shell"
+        if any(s in first for s in ("node", "deno", "bun")):
+            return "javascript"
+        if "ruby" in first:
+            return "ruby"
+        if "perl" in first:
+            return "perl"
+        if "php" in first:
+            return "php"
+        return "shell"
+    return lang
 
 
 def index_single_file(
@@ -135,12 +206,12 @@ def index_single_file(
                 "language": existing["facts"].get("language", "other"),
             }
 
-    lang = detect_language(norm)
     try:
         text = abs_path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return {"changed": False, "skipped": "read_error"}
 
+    lang = detect_language(norm, text[:256])
     role = classify_file_role(norm, text[:512])
     line_count = text.count("\n") + (1 if text else 0)
 
@@ -158,7 +229,8 @@ def index_single_file(
             "symbols": len(fx.symbols),
         }
 
-    # Non-Python file: preserve file provenance & role honestly; no fake authoritative analysis
+    # Non-Python file: preserve file provenance & role honestly; extract non-authoritative SQL table
+    # writer hints for `.sql` and unsupported code languages so context pulls & freshness catch them (C4-04 / C4-23)!
     with store.transaction():
         _clear_file_nodes_and_edges(store, scope.id, norm)
         facts = {
@@ -175,6 +247,37 @@ def index_single_file(
             "ON CONFLICT(scope_id, key) DO UPDATE SET digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
             (scope.id, file_key, digest, norm, canonical_json(facts)),
         )
+        if lang in UNSUPPORTED_CODE_LANGS and role in ("source", "generated", "vendor"):
+            prov = f"index:{norm}"
+            # C-R5-08: Strip SQL block/line comments before extracting table names so `UPDATE /* c */ pool` matches!
+            scan_text = effects._strip_sql_comments(text) if lang == "sql" else text
+            write_tbls: set[str] = set()
+            for m in _NON_PY_SQL_DML_RE.finditer(scan_text):
+                tbl = (m.group(1) or "").lower()
+                if tbl and tbl.upper() not in effects._SQL_RESERVED:
+                    write_tbls.add(tbl)
+            read_tbls: set[str] = set()
+            if lang == "sql":
+                for m in _NON_PY_SQL_READ_RE.finditer(scan_text):
+                    tbl = (m.group(1) or "").lower()
+                    if tbl and tbl.upper() not in effects._SQL_RESERVED and tbl not in write_tbls:
+                        read_tbls.add(tbl)
+            for tbl in sorted(write_tbls):
+                res_key = f"field:sql.{tbl}"
+                _ensure_resource_node(store, scope.id, res_key, {"kind": "sql_table", "table": tbl})
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                    "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
+                    (scope.id, res_key, file_key, prov),
+                )
+            for tbl in sorted(read_tbls):
+                res_key = f"field:sql.{tbl}"
+                _ensure_resource_node(store, scope.id, res_key, {"kind": "sql_table", "table": tbl})
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                    "VALUES (?, ?, ?, 'reads', 'possible', ?)",
+                    (scope.id, file_key, res_key, prov),
+                )
     return {
         "changed": True,
         "cache_hit": False,
@@ -189,7 +292,14 @@ def index_single_file(
 
 def _clear_file_nodes_and_edges(store: V2Store, scope_id: str, rel_path: str) -> None:
     """Clear previously extracted symbol nodes and file-sourced dep edges for `rel_path`."""
-    # Never delete rule bindings (`provenance LIKE 'claim:%'` or `'legacy:%'`)
+    # Never delete rule bindings (`provenance LIKE 'claim:%'` or `'legacy:%'`),
+    # but downgrade exact symbol bindings in this file to `unknown` until re-verified (D4-04)!
+    store.conn.execute(
+        "UPDATE dep SET resolution = 'unknown' "
+        "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND role = 'binds' "
+        "AND dependency LIKE ? AND resolution = 'exact'",
+        (scope_id, f"symbol:{rel_path}::%"),
+    )
     store.conn.execute(
         "DELETE FROM dep WHERE scope_id = ? AND provenance = ?",
         (scope_id, f"index:{rel_path}"),
@@ -266,6 +376,7 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                 "semantic_digest": sym.semantic_digest,
                 "atomicity": sym.atomicity,
                 "calls": sym.calls,
+                "referenced_names": sym.referenced_names,
                 "state_reads": sym.state_reads,
                 "state_writes": sym.state_writes,
                 "sql_effects": sym.sql_effects,
@@ -273,12 +384,21 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                 "guarded_transition": sym.guarded_transition,
                 "in_transaction": sym.in_transaction,
                 "bases": sym.bases,
+                "class_attr_defaults": sym.class_attr_defaults,
+                "self_exec_aliases": sym.self_exec_aliases,
+                "is_pure_passthrough_wrapper": sym.is_pure_passthrough_wrapper,
                 "extractor_version": effects.EXTRACTOR_VERSION,
             }
             store.conn.execute(
                 "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(scope_id, key) DO UPDATE SET digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
                 (scope_id, sym.symbol_key, sym.semantic_digest, fx.rel_path, canonical_json(sym_facts)),
+            )
+            # Re-confirm rule bindings that match this still-existing symbol (D4-04)
+            store.conn.execute(
+                "UPDATE dep SET resolution = 'exact' "
+                "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND role = 'binds' AND dependency = ?",
+                (scope_id, sym.symbol_key),
             )
             # Symbol depends on its containing file
             store.conn.execute(
@@ -427,9 +547,13 @@ def link_cross_file_calls(
     ).fetchall()
     all_sym_keys: set[str] = set()
     symbols_by_file: dict[str, dict[str, str]] = {}
-    sym_calls_by_file: dict[str, list[tuple[str, list[str]]]] = {}
+    sym_calls_by_file: dict[str, list[tuple[str, list[str], list[str], str]]] = {}
     class_bases: dict[tuple[str, str], list[str]] = {}  # (rel_path, class_name) -> bases
-    class_methods_writes: dict[tuple[str, str], list[tuple[str, list[str]]]] = {}  # (rel_path, class_name) -> [(sym_key, state_writes)]
+    class_methods_writes: dict[tuple[str, str], list[tuple[str, list[str]]]] = {}
+    class_methods_by_name: dict[str, dict[str, list[str]]] = {}  # cls_name -> method_name -> [sym_key]
+    class_defaults_by_key: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}  # (rel_path, cls_name) -> (sym_key, defaults)
+    class_exec_aliases_by_name: dict[str, set[str]] = {}  # cls_name -> {self_exec_alias}
+    sym_facts_by_key: dict[str, tuple[str, dict[str, Any]]] = {}
     sym_by_short_name: dict[str, list[str]] = {}
 
     for sr in sym_rows:
@@ -438,21 +562,30 @@ def link_cross_file_calls(
             continue
         all_sym_keys.add(sr["key"])
         facts = json.loads(sr["facts_json"])
+        sym_facts_by_key[sr["key"]] = (p, facts)
         qn = facts.get("qualname")
         if qn:
             symbols_by_file.setdefault(p, {})[qn] = sr["key"]
             short = qn.split(".")[-1]
             sym_by_short_name.setdefault(short, []).append(sr["key"])
-            if facts.get("kind") == "class" and facts.get("bases"):
-                class_bases[(p, qn)] = list(facts["bases"])
-            elif "." in qn and facts.get("state_writes"):
-                cls_nm = qn.split(".", 1)[0]
-                class_methods_writes.setdefault((p, cls_nm), []).append((sr["key"], list(facts["state_writes"])))
-        calls = facts.get("calls") or []
-        if calls:
-            sym_calls_by_file.setdefault(p, []).append((sr["key"], list(calls)))
+            if facts.get("kind") == "class":
+                if facts.get("bases"):
+                    class_bases[(p, qn)] = list(facts["bases"])
+                if facts.get("class_attr_defaults"):
+                    class_defaults_by_key[(p, qn)] = (sr["key"], dict(facts["class_attr_defaults"]))
+                if facts.get("self_exec_aliases"):
+                    class_exec_aliases_by_name.setdefault(qn, set()).update(facts["self_exec_aliases"])
+            elif "." in qn:
+                cls_nm, meth_nm = qn.rsplit(".", 1)
+                class_methods_by_name.setdefault(cls_nm, {}).setdefault(meth_nm, []).append(sr["key"])
+                if facts.get("state_writes"):
+                    class_methods_writes.setdefault((p, cls_nm), []).append((sr["key"], list(facts["state_writes"])))
+        calls = list(facts.get("calls") or [])
+        refs = list(facts.get("referenced_names") or [])
+        if calls or refs:
+            sym_calls_by_file.setdefault(p, []).append((sr["key"], calls, refs, str(qn or "")))
 
-    # C15: Recursive re-export resolver (`from pkg import fn` where `pkg/__init__.py` does `from .db import fn`)
+    # C15 & C4-20: Recursive re-export resolver (`from pkg import fn` & `from .db import *`)
     def _resolve_exported_symbol(file_path: str, name: str, seen: set[tuple[str, str]]) -> Optional[str]:
         if (file_path, name) in seen:
             return None
@@ -461,12 +594,20 @@ def link_cross_file_calls(
         if local:
             return local
         for imp in file_imports.get(file_path) or []:
-            asname = str(imp.get("asname") or imp.get("name") or "")
-            if asname != name:
-                continue
             mod = str(imp.get("module") or "")
             orig_name = str(imp.get("name") or "")
-            if orig_name == mod:
+            asname = str(imp.get("asname") or orig_name)
+            imp_kind = str(imp.get("kind") or ("from" if orig_name != mod else "import"))
+            if imp_kind == "from" and orig_name == "*":
+                tgt_f = _resolve_import_module_to_file(mod, file_path, indexed_py_files)
+                if tgt_f:
+                    found = _resolve_exported_symbol(tgt_f, name, seen)
+                    if found:
+                        return found
+                continue
+            if asname != name:
+                continue
+            if imp_kind == "import":
                 continue
             tgt_f = _resolve_import_module_to_file(mod, file_path, indexed_py_files)
             if tgt_f:
@@ -534,6 +675,31 @@ def link_cross_file_calls(
                         (scope_id, pr["dependent"], dep_k, pr["role"]),
                     )
 
+        def _expand_star_exports(tgt_f: str, seen_f: set[str]) -> dict[str, str]:
+            """Recursively expand `from pkg import *` including chained star re-exports (C-R5-07)."""
+            if tgt_f in seen_f:
+                return {}
+            seen_f.add(tgt_f)
+            out: dict[str, str] = {}
+            for qn_e, sk_e in symbols_by_file.get(tgt_f, {}).items():
+                if "." not in qn_e and not qn_e.startswith("_"):
+                    out[qn_e] = sk_e
+            for sub_imp in file_imports.get(tgt_f) or []:
+                sub_mod = str(sub_imp.get("module") or "")
+                sub_nm = str(sub_imp.get("name") or "")
+                sub_as = str(sub_imp.get("asname") or sub_nm)
+                sub_kind = str(sub_imp.get("kind") or ("from" if sub_nm != sub_mod else "import"))
+                if sub_kind == "from" and sub_nm == "*":
+                    sf = _resolve_import_module_to_file(sub_mod, tgt_f, indexed_py_files)
+                    if sf:
+                        for k_s, v_s in _expand_star_exports(sf, seen_f).items():
+                            out.setdefault(k_s, v_s)
+                elif sub_as and not sub_as.startswith("_") and sub_as not in out:
+                    found_s = _resolve_exported_symbol(tgt_f, sub_as, set())
+                    if found_s:
+                        out[sub_as] = found_s
+            return out
+
         file_direct_aliases: dict[str, dict[str, str]] = {}
         file_mod_aliases: dict[str, dict[str, str]] = {}
         for rel_path in sorted(indexed_py_files):
@@ -546,22 +712,23 @@ def link_cross_file_calls(
                 mod = str(imp.get("module") or "")
                 name = str(imp.get("name") or "")
                 asname = str(imp.get("asname") or name)
+                imp_kind = str(imp.get("kind") or ("from" if name != mod else "import"))
                 if not name:
                     continue
                 if name == "*":
-                    # C-R7: Expand `from db import *` to all exported symbols of `tgt_file`!
+                    # C-R7, C4-20 & C-R5-07: Recursively expand `from pkg import *` -> `from .db import *`!
                     tgt_file = _resolve_import_module_to_file(mod, rel_path, indexed_py_files)
                     if tgt_file:
-                        for qn_e, sk_e in symbols_by_file.get(tgt_file, {}).items():
-                            if "." not in qn_e and not qn_e.startswith("_"):
-                                direct_alias[qn_e] = sk_e
-                elif name == mod:
+                        for qn_e, sk_e in _expand_star_exports(tgt_file, set()).items():
+                            direct_alias.setdefault(qn_e, sk_e)
+                elif imp_kind == "import":
                     tgt_file = _resolve_import_module_to_file(mod, rel_path, indexed_py_files)
                     if tgt_file:
                         mod_alias[asname] = tgt_file
                         if "." in mod and asname == mod:
                             mod_alias[mod] = tgt_file
                 else:
+                    # C4-17: `from hold import hold` has imp_kind == "from", so ALWAYS try symbol resolution first!
                     tgt_file = _resolve_import_module_to_file(mod, rel_path, indexed_py_files)
                     if tgt_file:
                         sym_found = _resolve_exported_symbol(tgt_file, name, set())
@@ -575,60 +742,7 @@ def link_cross_file_calls(
             file_direct_aliases[rel_path] = direct_alias
             file_mod_aliases[rel_path] = mod_alias
 
-        for rel_path in sorted(paths_to_link & indexed_py_files):
-            direct_alias = file_direct_aliases.get(rel_path) or {}
-            mod_alias = file_mod_aliases.get(rel_path) or {}
-            if not direct_alias and not mod_alias:
-                continue
-            prov = f"index:{rel_path}"
-            # Collect imported class method maps for C-R7 (`svc = Service(); svc.do_hold(conn)`)
-            imported_class_methods: dict[str, list[str]] = {}
-            for _, sk_imp in direct_alias.items():
-                if "::" in sk_imp:
-                    f_imp, q_imp = sk_imp.removeprefix("symbol:").split("::", 1)
-                    cls_pref = f"{q_imp}."
-                    for qn_c, sk_c in symbols_by_file.get(f_imp, {}).items():
-                        if qn_c.startswith(cls_pref):
-                            m_nm = qn_c[len(cls_pref):]
-                            imported_class_methods.setdefault(m_nm, []).append(sk_c)
-            for sym_key, calls in sym_calls_by_file.get(rel_path, []):
-                for cname in calls:
-                    tgt_key: Optional[str] = None
-                    res_kind = "exact"
-                    if cname in direct_alias:
-                        tgt_key = direct_alias[cname]
-                    elif "." in cname:
-                        parts = cname.split(".")
-                        for split_i in range(len(parts) - 1, 0, -1):
-                            mod_prefix = ".".join(parts[:split_i])
-                            tail = ".".join(parts[split_i:])
-                            if mod_prefix in mod_alias:
-                                tgt_f = mod_alias[mod_prefix]
-                                tgt_key = _resolve_exported_symbol(tgt_f, tail, set())
-                                if tgt_key:
-                                    break
-                        # C-R7: Instance method call `svc.do_hold` matching imported class method `Service.do_hold`
-                        if tgt_key is None and len(parts) == 2 and parts[1] in imported_class_methods:
-                            cands = imported_class_methods[parts[1]]
-                            for cand_sk in cands:
-                                if cand_sk != sym_key:
-                                    store.conn.execute(
-                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                        "VALUES (?, ?, ?, 'calls', 'possible', ?)",
-                                        (scope_id, sym_key, cand_sk, prov),
-                                    )
-                                    added += 1
-                            continue
-                    if tgt_key and tgt_key != sym_key:
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'calls', ?, ?)",
-                            (scope_id, sym_key, tgt_key, res_kind, prov),
-                        )
-                        added += 1
-
-        # C07 & C-R3: Class inheritance linking resolving imported & aliased base classes
-        # (`from pool import Pool as BasePool; class AdminPool(BasePool)` -> `field:attr.Pool.pending`)!
+        # Helper for resolving base class names (C07 / C-R3 / C4-07 / C4-19 / P-A05c)
         def _resolve_base_class_name(src_file: str, base_expr: str) -> str:
             d_al = file_direct_aliases.get(src_file) or {}
             m_al = file_mod_aliases.get(src_file) or {}
@@ -645,22 +759,191 @@ def link_cross_file_calls(
                             return found.split("::", 1)[1]
             return base_expr.split(".")[-1]
 
-        for (sub_path, sub_cls), bases in class_bases.items():
-            sub_methods = class_methods_writes.get((sub_path, sub_cls)) or []
-            if not sub_methods:
-                continue
-            prov = f"index:{sub_path}"
-            ancestor_names: set[str] = set()
-            q = [_resolve_base_class_name(sub_path, b) for b in bases]
+        def _ancestor_classes(src_file: str, cls_name: str) -> set[str]:
+            ancs: set[str] = set()
+            q = [_resolve_base_class_name(src_file, b) for b in class_bases.get((src_file, cls_name), [])]
             while q:
                 bname = q.pop(0)
-                if bname in ancestor_names or bname == sub_cls:
+                if bname in ancs or bname == cls_name:
                     continue
-                ancestor_names.add(bname)
+                ancs.add(bname)
                 for (cpath, cnm), cbases in class_bases.items():
                     if cnm == bname:
                         q.extend(_resolve_base_class_name(cpath, cb) for cb in cbases)
-            for sym_key, sw_list in sub_methods:
+            return ancs
+
+        # Pre-index file roles so C4-21 / C-R5-05 ONLY promotes fixture/example callees when called by
+        # production `source`/`generated`/`vendor` files (NEVER when called by `test` files!)
+        file_roles_map: dict[str, str] = {}
+        for r_fr in file_rows:
+            if r_fr["path"]:
+                file_roles_map[r_fr["path"]] = json.loads(r_fr["facts_json"]).get("file_role", "source")
+
+        called_fixture_or_example_syms: set[str] = set()
+        for rel_path in sorted(paths_to_link & indexed_py_files):
+            caller_is_prod = file_roles_map.get(rel_path, "source") in ("source", "generated", "vendor")
+            direct_alias = file_direct_aliases.get(rel_path) or {}
+            mod_alias = file_mod_aliases.get(rel_path) or {}
+            prov = f"index:{rel_path}"
+            # C-R7 & C4-19: Collect imported class method maps from BOTH direct_alias AND mod_alias
+            imported_class_methods: dict[str, list[str]] = {}
+            for _, sk_imp in direct_alias.items():
+                if "::" in sk_imp:
+                    f_imp, q_imp = sk_imp.removeprefix("symbol:").split("::", 1)
+                    cls_pref = f"{q_imp}."
+                    for qn_c, sk_c in symbols_by_file.get(f_imp, {}).items():
+                        if qn_c.startswith(cls_pref):
+                            m_nm = qn_c[len(cls_pref):]
+                            imported_class_methods.setdefault(m_nm, []).append(sk_c)
+            for _, mod_f in mod_alias.items():
+                for qn_c, sk_c in symbols_by_file.get(mod_f, {}).items():
+                    if "." in qn_c:
+                        m_nm = qn_c.rsplit(".", 1)[1]
+                        if sk_c not in imported_class_methods.get(m_nm, []):
+                            imported_class_methods.setdefault(m_nm, []).append(sk_c)
+
+            for sym_key, calls, refs, sym_qn in sym_calls_by_file.get(rel_path, []):
+                # C4-18 & C-R5-06: Value-referenced imported symbols — BOTH bare (`hold`) AND module-qualified
+                # (`db.hold`, `@auth.require_auth`)!
+                for rname in refs:
+                    tgt_ref: Optional[str] = None
+                    if rname in direct_alias:
+                        tgt_ref = direct_alias[rname]
+                    elif "." in rname:
+                        rparts = rname.split(".")
+                        for split_i in range(len(rparts) - 1, 0, -1):
+                            mp = ".".join(rparts[:split_i])
+                            tl = ".".join(rparts[split_i:])
+                            if mp in mod_alias:
+                                tgt_ref = _resolve_exported_symbol(mod_alias[mp], tl, set())
+                                if tgt_ref:
+                                    break
+                    if tgt_ref and tgt_ref != sym_key:
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'calls', 'possible', ?)",
+                            (scope_id, sym_key, tgt_ref, prov),
+                        )
+                        added += 1
+                        if caller_is_prod:
+                            called_fixture_or_example_syms.add(tgt_ref)
+
+                for cname in calls:
+                    tgt_key: Optional[str] = None
+                    res_kind = "exact"
+                    # C-R5-02: Inherited `self.<alias>(...)` where ancestor class assigned `self.<alias> = conn.execute`!
+                    if cname.startswith("self.") and "." in sym_qn and caller_is_prod:
+                        enclosing_cls = sym_qn.rsplit(".", 1)[0]
+                        attr_called = cname.split(".", 1)[1]
+                        for anc_cls in _ancestor_classes(rel_path, enclosing_cls):
+                            if attr_called in class_exec_aliases_by_name.get(anc_cls, set()):
+                                _ensure_resource_node(store, scope_id, "field:sql.dynamic", {"kind": "sql_dynamic", "reason": "inherited_self_exec_alias"})
+                                store.conn.execute(
+                                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                    "VALUES (?, 'field:sql.dynamic', ?, 'unresolved_writer', 'unknown', ?)",
+                                    (scope_id, sym_key, prov),
+                                )
+                                break
+                    # C4-19: `super().hold(...)` -> resolve against ancestor base classes of enclosing class!
+                    if cname.startswith("super.") and "." in sym_qn:
+                        enclosing_cls = sym_qn.rsplit(".", 1)[0]
+                        meth_nm = cname.split(".", 1)[1]
+                        for anc_cls in _ancestor_classes(rel_path, enclosing_cls):
+                            for base_sk in class_methods_by_name.get(anc_cls, {}).get(meth_nm, []):
+                                if base_sk != sym_key:
+                                    store.conn.execute(
+                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                        "VALUES (?, ?, ?, 'calls', 'exact', ?)",
+                                        (scope_id, sym_key, base_sk, prov),
+                                    )
+                                    added += 1
+                                    if caller_is_prod:
+                                        called_fixture_or_example_syms.add(base_sk)
+                        continue
+                    if cname in direct_alias:
+                        tgt_key = direct_alias[cname]
+                    elif "." in cname:
+                        parts = cname.split(".")
+                        for split_i in range(len(parts) - 1, 0, -1):
+                            mod_prefix = ".".join(parts[:split_i])
+                            tail = ".".join(parts[split_i:])
+                            if mod_prefix in mod_alias:
+                                tgt_f = mod_alias[mod_prefix]
+                                tgt_key = _resolve_exported_symbol(tgt_f, tail, set())
+                                if tgt_key:
+                                    break
+                        # C-R7 & C4-19: Instance method call `svc.do_hold` matching imported class method
+                        if tgt_key is None and len(parts) == 2 and parts[1] in imported_class_methods:
+                            cands = imported_class_methods[parts[1]]
+                            for cand_sk in cands:
+                                if cand_sk != sym_key:
+                                    store.conn.execute(
+                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                        "VALUES (?, ?, ?, 'calls', 'possible', ?)",
+                                        (scope_id, sym_key, cand_sk, prov),
+                                    )
+                                    added += 1
+                                    if caller_is_prod:
+                                        called_fixture_or_example_syms.add(cand_sk)
+                            continue
+                    if tgt_key and tgt_key != sym_key:
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'calls', ?, ?)",
+                            (scope_id, sym_key, tgt_key, res_kind, prov),
+                        )
+                        added += 1
+                        if caller_is_prod:
+                            called_fixture_or_example_syms.add(tgt_key)
+
+        # C4-21: If a production `source` file imports/calls a symbol in an `example`/`fixture` file,
+        # emit that symbol's resource `writes` / `unresolved_writer` edges so it is never silently blind!
+        for tgt_sk in called_fixture_or_example_syms:
+            info_pair = sym_facts_by_key.get(tgt_sk)
+            if not info_pair:
+                continue
+            tfp, tfacts = info_pair
+            if tfacts.get("file_role") not in ("fixture", "example"):
+                continue
+            tprov = f"index:{tfp}"
+            for eff in tfacts.get("sql_effects") or []:
+                if eff.get("kind") == "write" and eff.get("table"):
+                    res_key = f"field:sql.{eff['table']}"
+                    _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_table", "table": eff["table"]})
+                    store.conn.execute(
+                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                        "VALUES (?, ?, ?, 'writes', ?, ?)",
+                        (scope_id, res_key, tgt_sk, eff.get("resolution", "exact"), tprov),
+                    )
+            for uw in tfacts.get("unresolved_writers") or []:
+                res_key = uw["resource"]
+                _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_dynamic", "reason": uw["reason"]})
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                    "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
+                    (scope_id, res_key, tgt_sk, tprov),
+                )
+            for wkey in tfacts.get("state_writes") or []:
+                _ensure_resource_node(store, scope_id, wkey, {"kind": "state_field"})
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                    "VALUES (?, ?, ?, 'writes', 'exact', ?)",
+                    (scope_id, wkey, tgt_sk, tprov),
+                )
+
+        # C07, C-R3, P-A05c & C4-07: Bidirectional + sibling-mixin class inheritance propagation!
+        # Group methods by simple class name across files so ancestor/mixin writes propagate cleanly.
+        writes_by_cls_name: dict[str, list[tuple[str, str, list[str]]]] = {}
+        for (cpath, cnm), mlist in class_methods_writes.items():
+            writes_by_cls_name.setdefault(cnm, []).extend((cpath, sk, sw) for sk, sw in mlist)
+
+        for (sub_path, sub_cls), bases in class_bases.items():
+            prov = f"index:{sub_path}"
+            ancestor_names = _ancestor_classes(sub_path, sub_cls)
+            if not ancestor_names:
+                continue
+            # 1) Subclass writes -> Ancestor fields
+            for sym_key, sw_list in class_methods_writes.get((sub_path, sub_cls)) or []:
                 prefix = f"field:attr.{sub_cls}."
                 for wkey in sw_list:
                     if wkey.startswith(prefix):
@@ -673,6 +956,50 @@ def link_cross_file_calls(
                                 "VALUES (?, ?, ?, 'writes', 'exact', ?)",
                                 (scope_id, anc_key, sym_key, prov),
                             )
+            # C-R5-04: Subclass class-body default overrides (`class AdminPool(Pool): pending = 10`) ->
+            # flag ancestor `field:attr.<Anc>.<attr>` as an unresolved/overriding writer!
+            if (sub_path, sub_cls) in class_defaults_by_key and file_roles_map.get(sub_path, "source") in ("source", "generated", "vendor"):
+                sub_cls_sk, sub_defs = class_defaults_by_key[(sub_path, sub_cls)]
+                for attr_nm, dval in sub_defs.items():
+                    if dval != 0:
+                        for anc in ancestor_names:
+                            anc_key = f"field:attr.{anc}.{attr_nm}"
+                            _ensure_resource_node(store, scope_id, anc_key, {"kind": "state_field"})
+                            store.conn.execute(
+                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
+                                (scope_id, anc_key, sub_cls_sk, prov),
+                            )
+            # 2) P-A05c: Ancestor writes -> Subclass fields (catches `BasePool.bypass_confirm` mutating
+            #    an attribute `ChildPool.hold` only reads!)
+            # 3) C4-07: Sibling-base mixin writes (`class AdminPool(BumpMixin, Pool): pass`) -> co-inherited
+            #    bases (`Pool`) AND `AdminPool`, even when `AdminPool` defines zero own methods!
+            for anc in ancestor_names:
+                anc_prefix = f"field:attr.{anc}."
+                for anc_path, anc_sym_key, anc_sw in writes_by_cls_name.get(anc) or []:
+                    for wkey in anc_sw:
+                        if not wkey.startswith(anc_prefix):
+                            continue
+                        attr = wkey[len(anc_prefix):]
+                        # Downward to subclass
+                        sub_key = f"field:attr.{sub_cls}.{attr}"
+                        _ensure_resource_node(store, scope_id, sub_key, {"kind": "state_field"})
+                        store.conn.execute(
+                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                            "VALUES (?, ?, ?, 'writes', 'exact', ?)",
+                            (scope_id, sub_key, anc_sym_key, f"index:{anc_path}"),
+                        )
+                        # Crosswise to co-inherited sibling bases (mixins!)
+                        for sib in ancestor_names:
+                            if sib == anc:
+                                continue
+                            sib_key = f"field:attr.{sib}.{attr}"
+                            _ensure_resource_node(store, scope_id, sib_key, {"kind": "state_field"})
+                            store.conn.execute(
+                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                "VALUES (?, ?, ?, 'writes', 'exact', ?)",
+                                (scope_id, sib_key, anc_sym_key, f"index:{anc_path}"),
+                            )
     return added
 
 
@@ -684,11 +1011,91 @@ def _ensure_resource_node(store: V2Store, scope_id: str, key: str, facts: dict[s
 
 
 def ensure_file_indexed(store: V2Store, scope: Scope, repo_root: Path, rel_path: str) -> dict[str, Any]:
-    """Fast single-file prioritization for active-file context pulls (H08 & D-09)."""
+    """Fast single-file prioritization for active-file context pulls (H08, D-09 & C4-13)."""
     res = index_single_file(store, scope, repo_root, rel_path)
+    if res.get("path"):
+        # C4-13: Track explicitly indexed paths (including `.gitignore`d files) so freshness always checks them!
+        key = f"extra_indexed:{scope.id}"
+        try:
+            cur = set(json.loads(store.get_meta(key, "[]") or "[]"))
+        except ValueError:
+            cur = set()
+        if res["path"] not in cur:
+            cur.add(res["path"])
+            store.set_meta(key, sorted(cur))
     if res.get("changed") and res.get("path"):
         link_cross_file_calls(store, scope.id, target_paths=[res["path"]])
     return res
+
+
+def discover_imported_gitignored_files(
+    store: V2Store,
+    scope_id: str,
+    repo_root: Path,
+) -> list[str]:
+    """Find local `.gitignore`d `.py` modules imported by indexed production files (C4-13 / C-R5-01).
+
+    Handles absolute imports, relative dot imports (`from .local_override import x`, `from . import local_override`),
+    package `__init__.py` (`from plugins import x`), and `src/`/`lib/` prefixes!
+    """
+    rows = store.conn.execute(
+        "SELECT path, facts_json FROM node WHERE scope_id = ? AND key LIKE 'file:%' AND path IS NOT NULL",
+        (scope_id,),
+    ).fetchall()
+    indexed_set = {r["path"] for r in rows}
+    discovered: set[str] = set()
+
+    def _candidates_for(mod_spec: str, importer: str) -> list[str]:
+        if not mod_spec:
+            return []
+        if mod_spec.startswith("."):
+            dots = len(mod_spec) - len(mod_spec.lstrip("."))
+            rest = mod_spec[dots:]
+            base_parts = importer.split("/")[:-1]
+            up = dots - 1
+            if up > len(base_parts):
+                return []
+            prefix_parts = base_parts[: len(base_parts) - up] if up > 0 else base_parts
+            mod_parts = [p for p in rest.split(".") if p]
+            rel_parts = prefix_parts + mod_parts
+        else:
+            rel_parts = [p for p in mod_spec.split(".") if p]
+        if not rel_parts:
+            return []
+        joined = "/".join(rel_parts)
+        cands = [joined + ".py", joined + "/__init__.py"]
+        for pref in ("src/", "lib/"):
+            cands.append(pref + joined + ".py")
+            cands.append(pref + joined + "/__init__.py")
+        return cands
+
+    for r in rows:
+        imp_path = r["path"]
+        if not imp_path or not imp_path.endswith((".py", ".pyi", ".pyw")):
+            continue
+        try:
+            facts = json.loads(r["facts_json"])
+        except ValueError:
+            continue
+        if facts.get("file_role", "source") not in ("source", "generated", "vendor"):
+            continue
+        for imp in facts.get("imports") or []:
+            mod = str(imp.get("module") or "")
+            name = str(imp.get("name") or "")
+            specs: list[str] = []
+            if mod:
+                specs.append(mod)
+            if name and name != "*" and name != mod:
+                sub = f"{mod}{name}" if mod.endswith(".") else (f"{mod}.{name}" if mod else name)
+                specs.append(sub)
+            for sp in specs:
+                for cand in _candidates_for(sp, imp_path):
+                    if cand in indexed_set or cand in discovered:
+                        continue
+                    norm = gitmeta.normalize_rel_path(cand, repo_root)
+                    if norm and norm not in indexed_set and (repo_root / norm).is_file():
+                        discovered.add(norm)
+    return sorted(discovered)
 
 
 def index_repository(
@@ -739,11 +1146,14 @@ def index_repository(
     parse_errors = 0
     python_files = 0
     other_code_files = 0
+    skipped_external = 0
     truncated = len(ordered) > max_files
 
     for rel in ordered[:max_files]:
         res = index_single_file(store, scope, repo_root, rel)
         if res.get("skipped"):
+            if res.get("skipped") in ("out_of_root", "too_large", "read_error"):
+                skipped_external += 1
             continue
         indexed += 1
         if res.get("cache_hit"):
@@ -753,20 +1163,40 @@ def index_repository(
         lang = res.get("language")
         if lang == "python":
             python_files += 1
-        elif lang in ("javascript", "typescript", "tsx", "go", "rust", "java", "ruby", "c", "cpp"):
+        elif lang in UNSUPPORTED_CODE_LANGS:
             other_code_files += 1
+
+    # C-R5-01: Discover and index local `.gitignore`d Python modules imported by production files at `init`!
+    if not truncated:
+        for _ in range(3):
+            extra_ignored = discover_imported_gitignored_files(store, scope.id, repo_root)
+            if not extra_ignored:
+                break
+            extra_key = f"extra_indexed:{scope.id}"
+            try:
+                cur_extra = set(json.loads(store.get_meta(extra_key, "[]") or "[]"))
+            except ValueError:
+                cur_extra = set()
+            for rel_ig in extra_ignored:
+                res_ig = index_single_file(store, scope, repo_root, rel_ig)
+                if not res_ig.get("skipped"):
+                    indexed += 1
+                    python_files += 1
+                    if not res_ig.get("parse_ok", True):
+                        parse_errors += 1
+                    cur_extra.add(rel_ig)
+            store.set_meta(extra_key, sorted(cur_extra))
 
     # Resolve cross-file Python call edges after all files are indexed (RT08)
     link_cross_file_calls(store, scope.id)
 
-    # Determine honest index_state (RT07):
+    # Determine honest index_state (RT07 / C4-04 / C4-12):
     # - 'unsupported' if there are code files but ZERO Python files
-    # - 'partial' if truncated, parse_errors > 0, OR mixed unsupported code languages (TS/JS/Go/SQL/etc.)!
+    # - 'partial' if truncated, parse_errors > 0, external/unreadable symlinks skipped, OR unsupported code/SQL/shell files!
     # - 'current' ONLY if full inventory indexed cleanly with authoritative Python support
-    sql_files = sum(1 for r in ordered[:max_files] if r.endswith(".sql"))
-    if python_files == 0 and (other_code_files > 0 or sql_files > 0):
+    if python_files == 0 and other_code_files > 0:
         new_state = "unsupported"
-    elif truncated or parse_errors > 0 or other_code_files > 0 or sql_files > 0:
+    elif truncated or parse_errors > 0 or other_code_files > 0 or skipped_external > 0:
         new_state = "partial"
     else:
         new_state = "current"
@@ -798,6 +1228,19 @@ def index_repository(
     }
 
 
+def _coerce_opt_int(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str) and val.strip().lstrip("-").isdigit():
+        try:
+            return int(val.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def record_read_observation(
     store: V2Store,
     scope: Scope,
@@ -816,6 +1259,8 @@ def record_read_observation(
     abs_path = repo_root / norm
     if not abs_path.is_file():
         return None
+    safe_start = _coerce_opt_int(line_start)
+    safe_end = _coerce_opt_int(line_end)
     digest = gitmeta.file_sha256(abs_path)
     role = classify_file_role(norm)
     ts = now_ms()
@@ -826,7 +1271,7 @@ def record_read_observation(
             "ON CONFLICT(scope_id, session_id, path) DO UPDATE SET "
             "digest=excluded.digest, line_start=excluded.line_start, line_end=excluded.line_end, "
             "role=excluded.role, attested=excluded.attested, observed_at=excluded.observed_at",
-            (scope.id, session_id, norm, digest, line_start, line_end, role, 1 if attested else 0, ts),
+            (scope.id, session_id, norm, digest, safe_start, safe_end, role, 1 if attested else 0, ts),
         )
     return {
         "path": norm,

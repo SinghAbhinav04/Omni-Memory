@@ -248,8 +248,8 @@ def process_host_event(
             }
         delivered_blocks: list[dict[str, Any]] = []
         skipped_dedup: list[str] = []
-        # Req 5 & RT12: Reconcile committed & external working-tree writers before delivering pre-edit context!
-        # Never silently swallow reconciliation errors — surface them explicitly as a coverage gap.
+        # Req 5, RT12 & C4-02: Reconcile committed & external working-tree writers before delivering pre-edit context!
+        # Reload `scope` even on reconciliation error (and mark dirty) so stale `index_state='current'` is NEVER served!
         reconcile_gap: Optional[str] = None
         try:
             from . import worker as worker_mod
@@ -257,6 +257,13 @@ def process_host_event(
             scope = store.get_scope(scope.id) or scope
         except Exception as exc:
             reconcile_gap = f"freshness_reconciliation_failed:{type(exc).__name__}"
+            try:
+                store.set_scope_state(scope.id, "dirty")
+            except Exception:
+                pass
+            scope = store.get_scope(scope.id) or Scope(
+                id=scope.id, worktree=scope.worktree, ref=scope.ref, snapshot=scope.snapshot, index_state="dirty"
+            )
         for rel in norm_paths:
             if (repo_root / rel).is_file():
                 if store.get_node(scope.id, f"file:{rel}") is None:
@@ -271,10 +278,16 @@ def process_host_event(
             )
             if reconcile_gap and reconcile_gap not in ctx["gaps"]:
                 ctx["gaps"].append(reconcile_gap)
+            # C4-22b: Include `overflow_count` and receipt `applicable_signature` in dedup signature so newly
+            # added overflow rules are never silently suppressed!
+            rcpt_obj = store.get_receipt(ctx["receipt"], kind="receipt") if ctx.get("receipt") else None
+            app_sig = rcpt_obj["payload"].get("applicable_signature") if rcpt_obj else None
             item_sig = sha256_text(
                 canonical_json({
                     "snapshot": scope.snapshot,
-                    "items": [(it["claim_id"], it["version"], it["state"], it["evidence_summary"]) for it in ctx["items"]],
+                    "items": [(it["claim_id"], it["version"], it["state"], it.get("evidence_summary")) for it in ctx["items"]],
+                    "overflow_count": ctx.get("overflow_count", 0),
+                    "applicable_signature": app_sig,
                     "gaps": ctx["gaps"],
                 })
             )
@@ -353,6 +366,13 @@ def process_host_event(
         return {"event": "post_tool", "action": "noop"}
 
     if kind == "flush":
+        # C4-15: Reconcile freshness BEFORE applying staged Stop-hook records so new symbols bind as `exact`!
+        try:
+            from . import worker as worker_mod
+            worker_mod.reconcile_scope_freshness(store, scope, repo_root)
+            scope = store.get_scope(scope.id) or scope
+        except Exception:
+            pass
         staged = event.get("staged_records") or []
         receipts = []
         errors = []
@@ -459,6 +479,22 @@ def _strip_v2_from_hook_entries(entries: list[Any]) -> list[Any]:
     return kept
 
 
+def _assert_inside_repo_no_symlink(target: Path, repo_root: Path) -> None:
+    """Refuse symlinks or paths escaping `repo_root` so project-local adapters can NEVER overwrite global user configs (D-R5-10)."""
+    root_res = repo_root.resolve()
+    cur = target
+    while True:
+        if cur.is_symlink():
+            raise ValueError(f"Refusing to read or write symlinked adapter path: {cur}")
+        if cur == repo_root or cur == cur.parent:
+            break
+        cur = cur.parent
+    try:
+        target.resolve().relative_to(root_res)
+    except ValueError as exc:
+        raise ValueError(f"Refusing to access adapter path outside repository root: {target}") from exc
+
+
 def install_host_adapter(
     store: V2Store,
     repo_root: Path,
@@ -489,6 +525,7 @@ def install_host_adapter(
                 pass
 
         target = repo_root / ".claude" / "settings.local.json"
+        _assert_inside_repo_no_symlink(target, repo_root)
         existing_data: dict[str, Any] = {}
         backup_sha: Optional[str] = None
         if target.is_file():
@@ -503,10 +540,16 @@ def install_host_adapter(
                 raise ValueError(f"Refusing to overwrite malformed JSON in {target}: {exc}") from exc
 
         merged = dict(existing_data)
-        hooks_map = dict(merged.get("hooks") or {})
+        raw_hooks = merged.get("hooks")
+        if raw_hooks is not None and not isinstance(raw_hooks, dict):
+            raise ValueError(f"Refusing to overwrite invalid 'hooks' field (expected object) in {target}")
+        hooks_map = dict(raw_hooks or {})
         desired = _claude_hooks_config()
         for ev, entries in desired.items():
-            cur_list = _strip_v2_from_hook_entries(list(hooks_map.get(ev) or []))
+            raw_ev = hooks_map.get(ev)
+            if raw_ev is not None and not isinstance(raw_ev, list):
+                raise ValueError(f"Refusing to overwrite non-list hook entry '{ev}' in {target}")
+            cur_list = _strip_v2_from_hook_entries(list(raw_ev or []))
             cur_list.extend(entries)
             hooks_map[ev] = cur_list
         merged["hooks"] = hooks_map
@@ -556,6 +599,8 @@ def install_host_adapter(
     # Codex project-local adapter: `.codex/hooks.json` + `.codex/OMNI-MEMORY.md`
     hooks_target = repo_root / ".codex" / "hooks.json"
     instr_target = repo_root / ".codex" / "OMNI-MEMORY.md"
+    _assert_inside_repo_no_symlink(hooks_target, repo_root)
+    _assert_inside_repo_no_symlink(instr_target, repo_root)
     existing_hooks: dict[str, Any] = {}
     backup_hooks_sha: Optional[str] = None
     if hooks_target.is_file():
@@ -570,9 +615,15 @@ def install_host_adapter(
             raise ValueError(f"Refusing to overwrite malformed JSON in {hooks_target}: {exc}") from exc
 
     merged_codex = dict(existing_hooks)
-    chooks = dict(merged_codex.get("hooks") or {})
+    raw_chooks = merged_codex.get("hooks")
+    if raw_chooks is not None and not isinstance(raw_chooks, dict):
+        raise ValueError(f"Refusing to overwrite invalid 'hooks' field (expected object) in {hooks_target}")
+    chooks = dict(raw_chooks or {})
     for ev, entries in _codex_hooks_config()["hooks"].items():
-        cur_list = _strip_v2_from_hook_entries(list(chooks.get(ev) or []))
+        raw_ev = chooks.get(ev)
+        if raw_ev is not None and not isinstance(raw_ev, list):
+            raise ValueError(f"Refusing to overwrite non-list hook entry '{ev}' in {hooks_target}")
+        cur_list = _strip_v2_from_hook_entries(list(raw_ev or []))
         cur_list.extend(entries)
         chooks[ev] = cur_list
     merged_codex["hooks"] = chooks
@@ -624,8 +675,20 @@ def install_host_adapter(
         }
 
     hooks_target.parent.mkdir(parents=True, exist_ok=True)
+    # D4-23: Atomic two-file Codex write with rollback on second-file failure so no orphaned hooks.json is left!
+    prev_hooks_bytes = hooks_target.read_bytes() if hooks_target.is_file() else None
     hooks_target.write_text(rendered_hooks, encoding="utf-8")
-    instr_target.write_text(instr_content, encoding="utf-8")
+    try:
+        instr_target.write_text(instr_content, encoding="utf-8")
+    except OSError:
+        try:
+            if prev_hooks_bytes is None:
+                hooks_target.unlink(missing_ok=True)
+            else:
+                hooks_target.write_bytes(prev_hooks_bytes)
+        except OSError:
+            pass
+        raise
 
     ids = []
     with store.transaction():
@@ -695,6 +758,11 @@ def remove_host_adapter(
     preserved: list[str] = []
     for r in rows:
         target = Path(r["target_path"])
+        try:
+            _assert_inside_repo_no_symlink(target, repo_root)
+        except ValueError:
+            preserved.append(f"{target}:symlink_or_out_of_root_left_untouched")
+            continue
         meta = json.loads(r["meta_json"])
         if not target.is_file():
             if not dry_run:
@@ -708,6 +776,9 @@ def remove_host_adapter(
                 data = json.loads(cur_text)
             except json.JSONDecodeError:
                 preserved.append(f"{target}:malformed_json_left_untouched")
+                continue
+            if not isinstance(data, dict):
+                preserved.append(f"{target}:non_object_json_left_untouched")
                 continue
             hooks_map = data.get("hooks")
             if isinstance(hooks_map, dict):
@@ -772,7 +843,28 @@ def remove_host_adapter(
 
 
 def handle_hook_cli(args: argparse.Namespace) -> int:
-    """Private `omni-memory hook` CLI handler. Never breaks the editor (always returns 0)."""
+    """Private `omni-memory hook` CLI handler. Never breaks the editor (always returns 0) (D4-21)."""
+    try:
+        return _handle_hook_cli_inner(args)
+    except Exception as exc:
+        # Fail-safe contract: locked/corrupted store, read-only dir, or bad payload must NEVER break host editor!
+        try:
+            sys.stdout.write(
+                json.dumps(
+                    {
+                        "contract": CONTRACT_VERSION,
+                        "data": {"event": "error", "degraded": True, "error": type(exc).__name__},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        except Exception:
+            pass
+        return 0
+
+
+def _handle_hook_cli_inner(args: argparse.Namespace) -> int:
     hook_args = list(getattr(args, "hook_args", None) or [])
     if not hook_args:
         return 0
@@ -845,13 +937,25 @@ def _render_host_additional_context(out: dict[str, Any]) -> str:
             ctx = blk.get("context") or {}
             for it in ctx.get("items") or []:
                 if it.get("expand_before_relying"):
-                    lines.append(f"- [{it['claim_id']} v{it['version']}] {it['notice']}")
+                    exc = f" (Exception: {it['exception']})" if it.get("exception") else ""
+                    lines.append(f"- [{it['claim_id']} v{it['version']}] {it['notice']}{exc}")
                 else:
                     exc = f" (Exception: {it['exception']})" if it.get("exception") else ""
                     lines.append(
                         f"- [{it['claim_id']} v{it['version']} {it['authority']}/{it['state']}] "
                         f"{it['wording']}{exc} — {it['evidence_summary']}"
                     )
+                # D4-09: Always surface counterexample witness steps & active disputes in host additionalContext!
+                w = it.get("witness")
+                if isinstance(w, dict):
+                    steps = w.get("steps") or []
+                    step_names = [str(s.get("action") or s.get("binding") or "") for s in steps if isinstance(s, dict)]
+                    vprop = w.get("violated_property") or w.get("property") or ""
+                    w_summary = " -> ".join(s for s in step_names if s) or canonical_json(w)[:160]
+                    lines.append(f"  Counterexample witness ({vprop}): {w_summary}")
+                disputes = it.get("disputes") or []
+                if disputes:
+                    lines.append(f"  Disputes: {len(disputes)} open conflict(s)")
             if ctx.get("overflow_count"):
                 lines.append(
                     f"  Overflow: {ctx['overflow_count']} additional obligation(s) not shown — "

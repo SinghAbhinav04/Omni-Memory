@@ -17,8 +17,8 @@
 | H05 | Hypothetical safety | 0/24 hypotheticals/guesses promoted | **passed** | — |
 | H06 | Writer coverage | accounted=8/8 (100%), supported_resolved=7/7 (100.0%) | **passed** | — |
 | H07 | Freshness | 24/24 (100.0%) | **passed** | — |
-| H08 | First useful context | p50=817.7ms, p95=864.2ms across 20 cold starts (20/20 valid source pointers, 0 model calls) | **passed** | — |
-| H09 | Warm retrieval | p50=798.6ms, p95=925.4ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100) | **failed** | p95=925.4ms exceeded 100ms target on this machine; correctness preserved. |
+| H08 | First useful context | p50=1050.5ms, p95=1156.7ms across 20 cold starts (20/20 valid source pointers, 0 model calls) | **passed** | — |
+| H09 | Warm retrieval | p50=696.0ms, p95=767.1ms across 100 CLI pulls (10,000 files, 1,000 claims, 5 dirty; useful=100/100) | **failed** | p95=767.1ms exceeded 100ms target on this machine; correctness preserved. |
 | H10 | Automatic inference | provider_requests=0, checker_launches_on_reads=0 | **passed** | Extra host output tokens are null/unmeasured because no live external LLM host was billed. |
 | V01 | Cold-session rule retrieval | overall=30/30 (100.0%), cross_file=10/10 (100.0%) | **passed** | Evaluated across 40 frozen deterministic CLI tasks on synthetic + holdout fixtures. |
 | V02 | Precision at five | precision@5=41/41 (100.0%), empty_tasks_clean=10/10 | **passed** | — |
@@ -27,8 +27,8 @@
 | V05 | Model yield | 10/10 eligible behaviors yielded parseable, non-vacuous, source-mapped models via real SANY/TLC | **passed** | — |
 | V06 | Known violation sensitivity | 10/10 violating mutations caught with TLC witnesses (including 2-Hold example) | **passed** | — |
 | V07 | Harmless-edit reuse | 40/40 (100.0%) preserved model_digest with 0 regeneration | **passed** | — |
-| V08 | Incremental economics | incremental=13/50 TLC runs (34410ms CPU, 18543B TLA+) vs full_rebuild=50/50 (124983ms CPU, 61276B TLA+); run_reduction=74.0%, byte_reduction=69.7%; host_tokens=null (0 paid calls) | **passed** | Provider token counters are null because V2 uses 0 paid LLM calls by default; reported measured local checker runs, CPU ms, and compiled TLA+ bytes against full-rebuild baseline. |
-| V09 | Time to new model | p50=1.73s, p95=1.81s across 20 real SANY+TLC runs (host_inference=0s) | **passed** | — |
+| V08 | Incremental economics | incremental=13/50 TLC runs (35776ms CPU, 18543B TLA+) vs full_rebuild=50/50 (133973ms CPU, 61276B TLA+); run_reduction=74.0%, byte_reduction=69.7%; host_tokens=null (0 paid calls) | **passed** | Provider token counters are null because V2 uses 0 paid LLM calls by default; reported measured local checker runs, CPU ms, and compiled TLA+ bytes against full-rebuild baseline. |
+| V09 | Time to new model | p50=1.71s, p95=1.74s across 20 real SANY+TLC runs (host_inference=0s) | **passed** | — |
 
 ## Redacted Walkthrough Artifacts (Controlled Messy Fixture)
 
@@ -56,7 +56,7 @@
   ],
   "evidence": [
     {
-      "id": "ev_40eed34ddfc24fdfaf1f6a07311e3e72",
+      "id": "ev_010662ffc8c6426da9db60aa0868c67b",
       "kind": "user",
       "origin": "turn:founder.1",
       "source_digest": "b21e8db119451bbe58b51da82d99967c766899906899116f3c95df93ea5dd317",
@@ -73,7 +73,7 @@
   "unresolved_writers": [
     "symbol:admin_dynamic.py::dynamic_override->field:sql.seat_pools"
   ],
-  "snapshot": "ef0bc7388a78f23184dc8e76cdbc9995"
+  "snapshot": "f6fdff3d03d62f8d8c29d045caf294a4"
 }
 ```
 
@@ -110,16 +110,16 @@ Release ==
     /\ UNCHANGED confirmed
 
 Next ==
-    \/ /\ steps < 2
+    \/ /\ steps < 4
        /\ (Confirm \/ Hold \/ Release)
        /\ steps' = steps + 1
        /\ state_changed' = (state_changed \/ (confirmed' # confirmed \/ pending' # pending))
     \/ UNCHANGED vars
 
 TypeOK ==
-    /\ confirmed \in 0..3
-    /\ pending \in 0..3
-    /\ steps \in 0..2
+    /\ confirmed \in 0..6
+    /\ pending \in 0..6
+    /\ steps \in 0..4
     /\ state_changed \in BOOLEAN
 
 \* claim: booking.capacity v1
@@ -254,14 +254,14 @@ Spec == Init /\ [][Next]_vars
   ],
   "disputes": [
     {
-      "scope_id": "f4c472ba226266600909dcea",
+      "scope_id": "ffe71cd32a83ee012d5c16f2",
       "claim_a": "booking.capacity",
       "version_a": 1,
       "claim_b": "booking.capacity",
       "version_b": 2,
       "reason": "One seat remains and another user has a pending hold. Can I reserve it?",
       "resolved": 0,
-      "created_at": 1798429953409
+      "created_at": 1798455745932
     }
   ]
 }

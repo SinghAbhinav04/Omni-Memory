@@ -109,21 +109,31 @@ def _open_repo_context(
         db_path = settings.data_root / "repos" / info.repo_id / "v2.db"
     store = V2Store(db_path, repo_root=root, repo_id=info.repo_id)
     if fast_focus_paths is not None:
-        snap = gitmeta.fast_context_snapshot(info, fast_focus_paths)
-        # Avoid acquiring a write lock to update scope.snapshot on every read-only warm pull
+        # Avoid acquiring a write lock to update scope.snapshot on every read-only warm pull;
+        # respect `branch_epoch` & branch delete+recreate reflog origin (D-R5-04 / D4-24)!
+        epoch = int(store.get_meta(f"branch_epoch:{root}:{info.ref}", "0") or "0")
+        eff_ref = info.ref if epoch == 0 else f"{info.ref}#e{epoch}"
         existing_row = store.conn.execute(
-            "SELECT id, worktree, ref, index_state FROM scope WHERE worktree = ? AND ref = ?",
-            (str(root), info.ref),
+            "SELECT id, worktree, ref, snapshot, index_state FROM scope WHERE worktree = ? AND ref = ?",
+            (str(root), eff_ref),
         ).fetchone()
-        if existing_row is not None:
+        branch_recreated = False
+        if existing_row is not None and info.is_repo and info.ref not in ("local", "unborn") and not info.ref.startswith("detached:"):
+            cur_orig = V2Store._read_branch_reflog_origin(info.common_dir, info.ref)
+            prev_orig = store.get_meta(f"scope_branch_origin:{existing_row['id']}")
+            if cur_orig and prev_orig and cur_orig != prev_orig:
+                branch_recreated = True
+        if existing_row is not None and not branch_recreated:
+            snap = existing_row["snapshot"] or gitmeta.fast_context_snapshot(info, fast_focus_paths)
             scope = Scope(
                 id=existing_row["id"],
                 worktree=existing_row["worktree"],
-                ref=existing_row["ref"],
+                ref=info.ref,
                 snapshot=snap,
                 index_state=existing_row["index_state"],
             )
         else:
+            snap = gitmeta.snapshot_token(root, ref=info.ref, head=info.head)
             scope = store.ensure_scope(root, info.ref, snap, index_state="partial", mark_dirty_on_drift=False)
     else:
         snap = gitmeta.snapshot_token(root, ref=info.ref, head=info.head)
@@ -236,7 +246,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 result_data["specular_import"] = worker.import_specular_dir(
                     store, scope, Path(args.import_specular), dry_run=False
                 )
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 return 2
 
@@ -247,7 +257,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 else:
                     ad_res = adapter.install_host_adapter(store, root, args.host, dry_run=False)
                 result_data["adapter"] = ad_res
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 sys.stderr.write(f"error: {exc}\n")
                 return 2
 
@@ -422,6 +432,10 @@ def _cmd_record(args: argparse.Namespace) -> int:
 
     root, settings, store, scope = _open_repo_context(args)
     try:
+        from . import worker as worker_mod
+        # C4-15: Reconcile freshness BEFORE applying records/traces so new symbols & stale models are accurate!
+        worker_mod.reconcile_scope_freshness(store, scope, root, settings=settings)
+        scope = store.get_scope(scope.id) or scope
         try:
             if isinstance(parsed, list):
                 receipts = claims.apply_batch(

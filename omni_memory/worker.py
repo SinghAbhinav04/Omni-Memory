@@ -161,16 +161,54 @@ def reconcile_scope_freshness(
         for br in bound_rows:
             check_paths.add(br["dependency"].removeprefix("file:"))
 
+        # C4-13 & C4-23a: Also re-hash indexed files on small/medium repos (<=200 files) AND any
+        # explicitly indexed gitignored files so `.gitignore` edits & `trustctime=false` edits are caught!
+        idx_file_rows = store.conn.execute(
+            "SELECT path FROM node WHERE scope_id = ? AND key LIKE 'file:%' AND path IS NOT NULL",
+            (scope.id,),
+        ).fetchall()
+        if len(idx_file_rows) <= 200:
+            for ir_f in idx_file_rows:
+                check_paths.add(ir_f["path"])
+        extra_idx_raw = store.get_meta(f"extra_indexed:{scope.id}")
+        if extra_idx_raw:
+            try:
+                for xp in json.loads(extra_idx_raw):
+                    check_paths.add(str(xp))
+            except ValueError:
+                pass
+
+        # C4-13 & C-R5-01: Discover local `.gitignore`d Python modules imported by production files
+        # (including relative dot imports & package `__init__.py`, with no 200-file cutoff!)
+        if len(idx_file_rows) <= 2000:
+            for cand_rel in index.discover_imported_gitignored_files(store, scope.id, repo_root):
+                check_paths.add(cand_rel)
+
+        # D4-04: Detect unstaged OS renames (`mv a.py b.py`) by matching deleted indexed file digests
+        # against newly added untracked files when git status didn't emit an `R` entry!
+        deleted_by_digest: dict[str, list[str]] = {}
+        added_by_digest: dict[str, list[str]] = {}
+        existing_rename_olds = {o for o, _ in renames}
         for rel in check_paths:
             fnode = store.get_node(scope.id, f"file:{rel}")
             p = repo_root / rel
             if not p.is_file():
                 if fnode is not None:
                     drifted.add(rel)
+                    if rel not in existing_rename_olds and fnode.get("digest"):
+                        deleted_by_digest.setdefault(fnode["digest"], []).append(rel)
             else:
                 live_sha = gitmeta.file_sha256(p)
-                if fnode is None or fnode["digest"] != live_sha:
+                if fnode is None:
                     drifted.add(rel)
+                    if live_sha:
+                        added_by_digest.setdefault(live_sha, []).append(rel)
+                elif fnode["digest"] != live_sha:
+                    drifted.add(rel)
+        for dig, old_list in deleted_by_digest.items():
+            new_list = added_by_digest.get(dig) or []
+            if len(old_list) == 1 and len(new_list) == 1:
+                renames.append((old_list[0], new_list[0]))
         # Refresh dirty_indexed set
         store.set_meta(f"dirty_indexed:{scope.id}", sorted(delta.all_touched))
     else:
@@ -347,9 +385,15 @@ def on_paths_changed(
             changed_seeds.add(dep_ent)
             changed_seeds.add(dep_cy)
 
-    # C04: If wildcard dynamic SQL (`field:sql.dynamic`) or dynamic attr (`field:attr.dynamic`) changed,
-    # bridge it to ALL `field:sql.*` / `field:attr.*` nodes so every affected claim is invalidated immediately!
+    # C04 & C4-03: Expand ALL shared resources touched by ANY changed file/symbol (even on IN-PLACE
+    # edits where `edge_diff` is empty!) so peer writers, wrappers, and pre-SQL rules are ALWAYS invalidated!
     union_edges = old_edges | new_edges
+    for dep_ent, dep_cy, role in union_edges:
+        if dep_cy in changed_seeds and dep_ent.startswith(("field:", "resource:")):
+            changed_seeds.add(dep_ent)
+        if dep_ent in changed_seeds and dep_cy.startswith(("field:", "resource:")):
+            changed_seeds.add(dep_cy)
+
     if "field:sql.dynamic" in changed_seeds:
         for nr in store.conn.execute(
             "SELECT key FROM node WHERE scope_id = ? AND key LIKE 'field:sql.%'", (scope.id,)
@@ -371,9 +415,9 @@ def on_paths_changed(
 
     resource_seeds = {s for s in changed_seeds if s.startswith(("field:", "resource:"))}
     for dep_ent, dep_cy, role in union_edges:
-        if dep_ent in resource_seeds and dep_cy.startswith("symbol:"):
+        if dep_ent in resource_seeds and dep_cy.startswith(("symbol:", "file:")):
             changed_seeds.add(dep_cy)
-        elif dep_cy in resource_seeds and dep_ent.startswith("symbol:"):
+        elif dep_cy in resource_seeds and dep_ent.startswith(("symbol:", "file:")):
             changed_seeds.add(dep_ent)
 
     affected_nodes = _reverse_closure(changed_seeds, union_edges)
@@ -444,10 +488,12 @@ def on_paths_changed(
             invalidated_claims.append(f"{cid}@{ver}")
             continue
 
-        # Exact cache hit check!
+        # Exact cache hit check (D4-10: exclude rejected zombie-worker results!)
         cached_res = store.conn.execute(
             "SELECT id FROM result WHERE input_key = ? AND stage = 'model' "
-            "AND verdict IN ('complete','counterexample') ORDER BY created_at DESC LIMIT 1",
+            "AND verdict IN ('complete','counterexample') "
+            "AND COALESCE(json_extract(manifest_json, '$.stale_lease_rejected'), 0) = 0 "
+            "ORDER BY created_at DESC LIMIT 1",
             (desired_key,),
         ).fetchone()
 
@@ -599,11 +645,13 @@ def lease_next_job(
     scope_id: str,
     settings: config.Settings,
     *,
-    lease_ms: int = 30_000,
+    lease_ms: Optional[int] = None,
     ignore_hour_budget: bool = False,
+    target_job_ids: Optional[set[str]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Acquire next ready job (or reclaim expired lease) while enforcing rolling-hour CPU budget."""
+    """Acquire next ready job (or reclaim expired lease) while enforcing rolling-hour CPU budget (D4-11 / D4-12 / D-R5-01 / D-R5-02)."""
     ts = now_ms()
+    eff_lease_ms = int(lease_ms) if lease_ms is not None else max(30_000, int(settings.worker_job_seconds * 1000) + 15_000)
     hour_limit_ms = settings.repo_hour_seconds * 1000
     if not ignore_hour_budget and store.rolling_checker_ms() >= hour_limit_ms:
         # Pause queued jobs rather than retrying continuously
@@ -615,6 +663,30 @@ def lease_next_job(
         return None
 
     with store.transaction():
+        # D4-12: Automatically resume `paused` jobs once rolling-hour checker budget is available!
+        store.conn.execute(
+            "UPDATE job SET state = 'queued' WHERE scope_id = ? AND state = 'paused'",
+            (scope_id,),
+        )
+        # D4-11: Sweep superseded `queued` jobs whose generation is older than current `target.generation`
+        # OR whose claim version is already `retired`!
+        store.conn.execute(
+            "UPDATE job SET state = 'obsolete', lease_token = NULL, lease_until = NULL "
+            "WHERE scope_id = ? AND state = 'queued' "
+            "AND ("
+            "  EXISTS ("
+            "    SELECT 1 FROM target t WHERE t.scope_id = job.scope_id "
+            "    AND t.claim_id = job.claim_id AND t.version = job.version "
+            "    AND t.stage = job.stage AND t.generation != job.generation"
+            "  )"
+            "  OR EXISTS ("
+            "    SELECT 1 FROM active a WHERE a.scope_id = job.scope_id "
+            "    AND a.claim_id = job.claim_id AND a.version = job.version "
+            "    AND a.state = 'retired'"
+            "  )"
+            ")",
+            (scope_id,),
+        )
         # D-04: Mark expired leases whose generation was superseded as `obsolete` before re-queuing!
         store.conn.execute(
             "UPDATE job SET state = 'obsolete', lease_token = NULL, lease_until = NULL "
@@ -626,24 +698,41 @@ def lease_next_job(
             ")",
             (scope_id, ts),
         )
+        # D4-12 & D-R5-01: Cap poison-pill retry loops at max_attempts = 3 using schema-valid state `'obsolete'`!
+        store.conn.execute(
+            "UPDATE job SET state = 'obsolete', lease_token = NULL, lease_until = NULL "
+            "WHERE scope_id = ? AND ((state = 'leased' AND lease_until < ?) OR state = 'queued') "
+            "AND attempts >= 3",
+            (scope_id, ts),
+        )
         # Reclaim still-current expired leases
         store.conn.execute(
             "UPDATE job SET state = 'queued', lease_token = NULL, lease_until = NULL "
             "WHERE scope_id = ? AND state = 'leased' AND lease_until < ?",
             (scope_id, ts),
         )
-        row = store.conn.execute(
-            "SELECT * FROM job WHERE scope_id = ? AND state = 'queued' AND due_at <= ? "
-            "ORDER BY priority ASC, due_at ASC LIMIT 1",
-            (scope_id, ts),
-        ).fetchone()
+        if target_job_ids is not None:
+            if not target_job_ids:
+                return None
+            ph_ids = ",".join("?" * len(target_job_ids))
+            row = store.conn.execute(
+                f"SELECT * FROM job WHERE scope_id = ? AND state = 'queued' AND due_at <= ? "
+                f"AND id IN ({ph_ids}) ORDER BY priority ASC, due_at ASC LIMIT 1",
+                (scope_id, ts, *sorted(target_job_ids)),
+            ).fetchone()
+        else:
+            row = store.conn.execute(
+                "SELECT * FROM job WHERE scope_id = ? AND state = 'queued' AND due_at <= ? "
+                "ORDER BY priority ASC, due_at ASC LIMIT 1",
+                (scope_id, ts),
+            ).fetchone()
         if row is None:
             return None
         token = new_id("lease_")
         store.conn.execute(
             "UPDATE job SET state = 'leased', lease_token = ?, lease_until = ?, attempts = attempts + 1 "
             "WHERE id = ? AND state = 'queued'",
-            (token, ts + lease_ms, row["id"]),
+            (token, ts + eff_lease_ms, row["id"]),
         )
         return {
             "id": row["id"],
@@ -663,11 +752,11 @@ def complete_job(
     job: dict[str, Any],
     outcome: dict[str, Any],
 ) -> dict[str, Any]:
-    """Persist immutable result FIRST, then conditionally publish iff lease, generation & key match.
+    """Persist immutable result with lease & generation provenance, then publish iff lease, generation & key match.
 
-    Section 6.3: A stale worker finishing late (even with the same input_key)
-    cannot overwrite a newer generation or revoked target! Its result is kept
-    as immutable history and the stale job is marked `obsolete`.
+    Section 6.3, D4-10 & D-R5-03: A stale/zombie OR superseded-generation worker finishing late
+    cannot overwrite a newer generation AND its rejected result is tagged `stale_lease_rejected=True`
+    BEFORE insertion so cache lookups NEVER reuse ANY rejected result!
     """
     res_id = new_id("res_")
     ts = now_ms()
@@ -689,7 +778,36 @@ def complete_job(
     reason = "published"
 
     with store.transaction():
-        # 1. Persist immutable result unconditionally
+        # 1. Verify BOTH lease ownership AND current target generation BEFORE inserting result (D4-10 / D-R5-03)!
+        jrow = store.conn.execute(
+            "SELECT state, lease_token FROM job WHERE id = ?",
+            (job["id"],),
+        ).fetchone()
+        lease_valid = bool(jrow is not None and jrow["state"] == "leased" and jrow["lease_token"] == job["lease_token"])
+        trow = store.conn.execute(
+            "SELECT generation, input_key FROM target "
+            "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = ?",
+            (job["scope_id"], job["claim_id"], job["version"], job["stage"]),
+        ).fetchone()
+        arow = store.conn.execute(
+            "SELECT state FROM active WHERE scope_id = ? AND claim_id = ? AND version = ?",
+            (job["scope_id"], job["claim_id"], job["version"]),
+        ).fetchone()
+        target_current = bool(
+            trow is not None
+            and int(trow["generation"]) == job["generation"]
+            and trow["input_key"] == job["input_key"]
+            and arow is not None
+            and arow["state"] != "retired"
+        )
+        if not lease_valid:
+            reason = "stale_lease_rejected"
+            manifest["stale_lease_rejected"] = True
+        elif not target_current:
+            reason = "target_generation_or_claim_superseded"
+            manifest["stale_lease_rejected"] = True
+
+        # 2. Persist immutable result (tagged `stale_lease_rejected=True` whenever NOT publishable so cache skips it!)
         store.conn.execute(
             "INSERT INTO result(id, input_key, stage, verdict, manifest_json, detail_json, witness_json, "
             "cpu_ms, input_tokens, output_tokens, created_at) "
@@ -707,57 +825,39 @@ def complete_job(
             ),
         )
 
-        # 2. Verify lease ownership (D-04: NEVER mutate the job row when lease_token mismatches —
-        # another live worker may hold the reclaimed lease or have already marked it `done`!)
-        jrow = store.conn.execute(
-            "SELECT state, lease_token FROM job WHERE id = ?",
-            (job["id"],),
-        ).fetchone()
-        if jrow is None or jrow["state"] != "leased" or jrow["lease_token"] != job["lease_token"]:
-            reason = "stale_lease_rejected"
-        else:
-            # 3. Verify target generation + input_key + active claim still live
-            trow = store.conn.execute(
-                "SELECT generation, input_key FROM target "
-                "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = ?",
-                (job["scope_id"], job["claim_id"], job["version"], job["stage"]),
-            ).fetchone()
-            arow = store.conn.execute(
-                "SELECT state FROM active WHERE scope_id = ? AND claim_id = ? AND version = ?",
-                (job["scope_id"], job["claim_id"], job["version"]),
-            ).fetchone()
-            if (
-                trow is not None
-                and int(trow["generation"]) == job["generation"]
-                and trow["input_key"] == job["input_key"]
-                and arow is not None
-                and arow["state"] != "retired"
-            ):
-                store.conn.execute(
-                    "UPDATE target SET published = ? "
-                    "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = ? "
-                    "AND generation = ? AND input_key = ?",
-                    (
-                        res_id,
-                        job["scope_id"],
-                        job["claim_id"],
-                        job["version"],
-                        job["stage"],
-                        job["generation"],
-                        job["input_key"],
-                    ),
-                )
-                store.conn.execute(
-                    "UPDATE job SET state = 'done', lease_token = NULL WHERE id = ?",
-                    (job["id"],),
-                )
-                published = True
-            else:
-                store.conn.execute(
-                    "UPDATE job SET state = 'obsolete', lease_token = NULL WHERE id = ?",
-                    (job["id"],),
-                )
-                reason = "target_generation_or_claim_superseded"
+        if lease_valid and target_current:
+            store.conn.execute(
+                "UPDATE target SET published = ? "
+                "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = ? "
+                "AND generation = ? AND input_key = ?",
+                (
+                    res_id,
+                    job["scope_id"],
+                    job["claim_id"],
+                    job["version"],
+                    job["stage"],
+                    job["generation"],
+                    job["input_key"],
+                ),
+            )
+            store.conn.execute(
+                "UPDATE job SET state = 'done', lease_token = NULL WHERE id = ?",
+                (job["id"],),
+            )
+            if job["stage"] == "model":
+                md = (job.get("payload") or {}).get("model_digest")
+                if md:
+                    store.conn.execute(
+                        "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (f"last_checked_model:{job['scope_id']}:{job['claim_id']}@{job['version']}", md),
+                    )
+            published = True
+        elif lease_valid:
+            store.conn.execute(
+                "UPDATE job SET state = 'obsolete', lease_token = NULL WHERE id = ?",
+                (job["id"],),
+            )
 
     store.record_budget(job["scope_id"], "tlc", cpu_ms=cpu_ms, cache_hit=False)
     return {
@@ -778,6 +878,22 @@ def execute_leased_job(
     settings: config.Settings,
 ) -> dict[str, Any]:
     """Compile the job's model IR, run local SANY/TLC (full or focused), attach 2x2 matrix if both model & claim changed, and publish atomically."""
+    try:
+        return _execute_leased_job_inner(store, job, settings)
+    except Exception as exc:
+        # D4-12: Corrupt IR / poison-pill errors MUST terminate the leased job cleanly instead of infinite retries!
+        return complete_job(
+            store,
+            job,
+            {"verdict": "error", "detail": {"reason": "job_execution_error", "error": str(exc)}, "cpu_ms": 0},
+        )
+
+
+def _execute_leased_job_inner(
+    store: V2Store,
+    job: dict[str, Any],
+    settings: config.Settings,
+) -> dict[str, Any]:
     payload = job.get("payload") or {}
     mdigest = payload.get("model_digest")
     focused_actions = payload.get("focused_actions")
@@ -817,12 +933,15 @@ def execute_leased_job(
     ).fetchone()
     if crow is not None and crow["prior_version"] is not None:
         prior_ver = int(crow["prior_version"])
-        ptrow = store.conn.execute(
-            "SELECT model_digest FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
-            (job["scope_id"], job["claim_id"], prior_ver),
-        ).fetchone()
-        if ptrow is not None and ptrow["model_digest"] and ptrow["model_digest"] != mdigest:
-            pmrow = store.conn.execute("SELECT ir_json FROM model WHERE digest = ?", (ptrow["model_digest"],)).fetchone()
+        prior_mdigest = store.get_meta(f"last_checked_model:{job['scope_id']}:{job['claim_id']}@{prior_ver}")
+        if not prior_mdigest:
+            ptrow = store.conn.execute(
+                "SELECT model_digest FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
+                (job["scope_id"], job["claim_id"], prior_ver),
+            ).fetchone()
+            prior_mdigest = ptrow["model_digest"] if ptrow else None
+        if prior_mdigest and prior_mdigest != mdigest:
+            pmrow = store.conn.execute("SELECT ir_json FROM model WHERE digest = ?", (prior_mdigest,)).fetchone()
             if pmrow is not None:
                 old_ir = json.loads(pmrow["ir_json"])
                 old_props = old_ir.get("properties") or []
@@ -843,13 +962,20 @@ def execute_leased_job(
         "detail": {**(outcome.get("detail") or {}), "model_origin": model_origin},
     }
 
-    # B-05c: An unauthenticated `agent_proposed` model CANNOT mask a real counterexample
-    # found by deterministic AST synthesis on the same claim!
+    # B-05c & B-R5-01: An unauthenticated `agent_proposed` model CANNOT mask a real counterexample
+    # found by deterministic AST synthesis on the claim's real bound symbols (ignoring synthetic
+    # `model_action` edges added by the proposal so an attacker cannot poison AST synthesis with
+    # an existing unmodelable symbol!).
     cur_scope = store.get_scope(job["scope_id"])
     if model_origin == "agent_proposed" and outcome.get("verdict") == "complete" and cur_scope is not None:
         try:
             ast_ir = model.synthesize_ir_for_claim(
-                store, cur_scope, job["claim_id"], job["version"], repo_root=Path(cur_scope.worktree)
+                store,
+                cur_scope,
+                job["claim_id"],
+                job["version"],
+                repo_root=Path(cur_scope.worktree),
+                ignore_model_actions=True,
             )
             if model.semantic_model_digest(ast_ir) != mdigest:
                 ast_comp = tla.compile_ir(ast_ir)
@@ -866,8 +992,18 @@ def execute_leased_job(
                             "ast_verdict": "counterexample",
                         },
                     }
-        except model.IRValidationError:
-            pass
+        except model.IRValidationError as exc_ast:
+            if exc_ast.code in ("missing_bound_symbol", "unknown_atomicity"):
+                outcome = {
+                    **outcome,
+                    "verdict": "partial",
+                    "status": f"proposed_model_{exc_ast.code}",
+                    "detail": {
+                        **(outcome.get("detail") or {}),
+                        "ast_crosscheck_error": exc_ast.code,
+                        "ast_crosscheck_message": exc_ast.message,
+                    },
+                }
 
     # Downgrade `complete` -> `partial` if an unresolved writer targets a shared resource
     # OR if the scope index is not `current` (e.g. `.sql` triggers / non-Python writers / parse error) (C10)!
@@ -897,11 +1033,18 @@ def drain_jobs(
     *,
     max_jobs: int = 20,
     ignore_hour_budget: bool = False,
+    target_job_ids: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
-    """Synchronously drain queued jobs for `scope_id`."""
+    """Synchronously drain queued jobs for `scope_id` (optionally restricted to `target_job_ids`)."""
     outcomes: list[dict[str, Any]] = []
     for _ in range(max_jobs):
-        job = lease_next_job(store, scope_id, settings, ignore_hour_budget=ignore_hour_budget)
+        job = lease_next_job(
+            store,
+            scope_id,
+            settings,
+            ignore_hour_budget=ignore_hour_budget,
+            target_job_ids=target_job_ids,
+        )
         if job is None:
             break
         outcomes.append(execute_leased_job(store, job, settings))
@@ -1056,6 +1199,7 @@ def run_check_command(
         cached = store.conn.execute(
             f"SELECT id, verdict, witness_json FROM result "
             f"WHERE input_key = ? AND stage = 'model' AND verdict IN ({ph_c}) "
+            f"AND COALESCE(json_extract(manifest_json, '$.stale_lease_rejected'), 0) = 0 "
             f"ORDER BY created_at DESC LIMIT 1",
             (ikey, *allowed_cached),
         ).fetchone()
@@ -1063,6 +1207,12 @@ def run_check_command(
         new_gen = (int(trow["generation"]) + 1) if trow else 1
         if cached is not None and toolchain["available"]:
             with store.transaction():
+                store.conn.execute(
+                    "UPDATE job SET state = 'obsolete' "
+                    "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model' "
+                    "AND state IN ('queued','paused')",
+                    (scope.id, cid, ver),
+                )
                 store.conn.execute(
                     "INSERT INTO target(scope_id, claim_id, version, stage, generation, input_key, model_digest, published) "
                     "VALUES (?, ?, ?, 'model', ?, ?, ?, ?) "
@@ -1080,6 +1230,13 @@ def run_check_command(
         if focused_actions:
             job_payload["focused_actions"] = list(focused_actions)
         with store.transaction():
+            # D4-11: Mark older queued/paused jobs for this target obsolete BEFORE inserting the new generation!
+            store.conn.execute(
+                "UPDATE job SET state = 'obsolete' "
+                "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model' "
+                "AND state IN ('queued','paused')",
+                (scope.id, cid, ver),
+            )
             store.conn.execute(
                 "INSERT INTO target(scope_id, claim_id, version, stage, generation, input_key, model_digest, published) "
                 "VALUES (?, ?, ?, 'model', ?, ?, ?, NULL) "
@@ -1099,7 +1256,18 @@ def run_check_command(
 
     outcomes: list[dict[str, Any]] = []
     if wait:
-        outcomes = drain_jobs(store, scope.id, settings, max_jobs=max(1, len(scheduled) + 5), ignore_hour_budget=True)
+        # D-R5-02: Drain ONLY the jobs scheduled by this check call so unrelated queued jobs can NEVER
+        # starve `claim_id` or return false `complete` exit 0 for an unchecked claim!
+        sched_ids = {s["job_id"] for s in scheduled}
+        if sched_ids:
+            outcomes = drain_jobs(
+                store,
+                scope.id,
+                settings,
+                max_jobs=len(sched_ids),
+                ignore_hour_budget=True,
+                target_job_ids=sched_ids,
+            )
     elif scheduled and settings.allow_background_worker and toolchain["available"]:
         spawn_detached_worker(store.db_path, scope.id, settings)
 
@@ -1242,7 +1410,9 @@ def import_trace_payload(
     """
     claim_id = payload.get("claim_id")
     claim_version = payload.get("claim_version", 1)
-    trace_id = payload.get("trace_id") or new_id("trace_")
+    trace_id_raw = payload.get("trace_id") or new_id("trace_")
+    # B4-SEC-PATH-07: Redact secrets in trace_id before persisting!
+    trace_id, _ = claims.redact_secrets(str(trace_id_raw))
     mapping = payload.get("mapping")
     synthetic = bool(payload.get("synthetic", False))
     runtime_digest = payload.get("runtime_source_digest")
@@ -1260,8 +1430,14 @@ def import_trace_payload(
     else:
         raise claims.ClaimError("missing_events", "import_trace requires 'events' (list or NDJSON string).")
 
+    # P-T04: Reconcile scope freshness BEFORE validating a trace against the stored model so edits to
+    # bound files immediately invalidate a stale model (preventing `fits` against an old safe IR)!
+    if repo_root is not None:
+        reconcile_scope_freshness(store, scope, repo_root)
+        scope = store.get_scope(scope.id) or scope
+
     trow = store.conn.execute(
-        "SELECT model_digest FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
+        "SELECT model_digest, published FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
         (scope.id, claim_id, int(claim_version)),
     ).fetchone()
     if trow is None or not trow["model_digest"]:
@@ -1279,11 +1455,22 @@ def import_trace_payload(
     op_map: dict[str, str] = mapping.get("operations") or mapping
     field_map: dict[str, str] = mapping.get("fields") or {v: v for v in var_names}
 
-    # Req 6 & A-10: Require admissible source provenance across ALL bound source files (even without `::`)!
+    # Req 6, A-10 & P-T04: Require admissible source provenance AND a current (non-stale) model!
     stale_snapshot = False
     if not runtime_digest or payload.get("provenance_unverified"):
         stale_snapshot = True
     elif repo_root:
+        # If the model target's published pointer was withdrawn (e.g. source edited since model check!)
+        # or if re-synthesizing IR from current source yields a different model digest -> stale!
+        try:
+            fresh_ir = model.synthesize_ir_for_claim(store, scope, claim_id, int(claim_version), repo_root=repo_root)
+            if model.semantic_model_digest(fresh_ir) != trow["model_digest"]:
+                stale_snapshot = True
+        except model.IRValidationError:
+            if trow["published"] is None and not _is_fresh_proposed_model(
+                store, scope.id, claim_id, int(claim_version), trow["model_digest"], repo_root
+            ):
+                stale_snapshot = True
         bound_files = sorted({a["binding"].split("::", 1)[0] for a in ir["actions"] if a.get("binding")})
         if not bound_files:
             stale_snapshot = True
@@ -1434,9 +1621,22 @@ def import_trace_payload(
                         break
 
             act = actions_by_name[act_name]
-            guard_ok = bool(_eval_ir_expr(act["guard"], before_env))
-            outcome_str = str(ev.get("outcome") or "ok").lower()
             checked_steps += 1
+            # P-T02: Never crash with TypeError when `before_env` already failed domain/type validation!
+            if domain_errors:
+                continue
+            try:
+                guard_ok = bool(_eval_ir_expr(act["guard"], before_env))
+            except Exception:
+                verdict = _escalate(verdict, "mismatch")
+                issues.append({
+                    "entity": ent,
+                    "seq": ev.get("seq"),
+                    "reason": "guard_eval_type_error",
+                    "action": act_name,
+                })
+                continue
+            outcome_str = str(ev.get("outcome") or "ok").lower()
 
             # A-09 & B-10: Verify ALL outcome classes strictly!
             if outcome_str in ("ok", "success", "applied"):
@@ -1451,7 +1651,17 @@ def import_trace_payload(
                     })
                 else:
                     for v in var_names:
-                        expected = _eval_ir_expr(act["updates"][v], before_env) if v in act["updates"] else before_env[v]
+                        try:
+                            expected = _eval_ir_expr(act["updates"][v], before_env) if v in act["updates"] else before_env[v]
+                        except Exception:
+                            verdict = _escalate(verdict, "mismatch")
+                            issues.append({
+                                "entity": ent,
+                                "seq": ev.get("seq"),
+                                "reason": "update_eval_type_error",
+                                "variable": v,
+                            })
+                            continue
                         if after_env[v] != expected or type(after_env[v]) is not type(expected):
                             verdict = _escalate(verdict, "mismatch")
                             issues.append({
@@ -1510,15 +1720,21 @@ def import_trace_payload(
         f"{checked_steps} observed event(s) across {len(by_entity)} entit(ies); "
         f"{'synthetic fixture only' if synthetic else 'sampled subset'}"
     )
+    # B4-SEC-PATH-07 & B-R5-09b: Recursively redact secrets in issues, detail, witness & runtime_source_digest!
+    issues_clean, _ = claims._redact_recursive(issues)
+    witness_clean, _ = claims._redact_recursive(witness) if witness is not None else (None, False)
+    rdig_clean, _ = claims.redact_secrets(str(runtime_digest)) if runtime_digest is not None else (None, False)
     detail = {
         "trace_id": trace_id,
         "entities": len(by_entity),
         "checked_steps": checked_steps,
         "synthetic": synthetic,
-        "runtime_source_digest": runtime_digest,
-        "issues": issues,
+        "runtime_source_digest": rdig_clean,
+        "issues": issues_clean,
         "coverage_note": cov_note,
     }
+    witness = witness_clean
+    issues = issues_clean
 
     with store.transaction():
         store.conn.execute(
@@ -1629,17 +1845,26 @@ def import_specular_dir(
         if not real.is_file():
             continue
 
-        text = real.read_text(encoding="utf-8", errors="replace")
+        # D4-20: Enforce max artifact size (2MB) & handle unreadable files cleanly (no unhandled PermissionError)!
+        try:
+            fsize = real.stat().st_size
+            if fsize > 2_000_000:
+                raise ValueError(f"Specular artifact exceeds 2MB safety limit: {rel} ({fsize} bytes)")
+            text = real.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ValueError(f"Cannot read Specular artifact '{rel}': {exc}") from exc
         digest = sha256_text(text)
+        # B4-SEC-PATH-08 & D4-20: Redact secrets in parsed Specular metadata before persisting!
+        redacted_text, _ = claims.redact_secrets(text)
         meta: dict[str, Any] = {"externally_owned": True, "size_bytes": len(text.encode("utf-8"))}
 
         if atype == "reported_trace_coverage":
-            m = _COV_LINE_RE.search(text)
+            m = _COV_LINE_RE.search(redacted_text)
             if m:
                 reported_coverage = m.group(0).strip()
                 meta["headline"] = reported_coverage
         elif atype == "instrumentation_map":
-            for m in _SRC_REF_RE.finditer(text):
+            for m in _SRC_REF_RE.finditer(redacted_text):
                 src_path = m.group(1)
                 norm = gitmeta.normalize_rel_path(src_path, repo_root)
                 exists = bool(norm and (repo_root / norm).is_file())
@@ -1653,13 +1878,14 @@ def import_specular_dir(
             try:
                 parsed = json.loads(text)
                 if isinstance(parsed, dict):
-                    meta["parsed"] = {
+                    raw_parsed = {
                         "verdict": parsed.get("verdict"),
                         "run_id": parsed.get("run_id"),
                         "source_commit": parsed.get("source_commit"),
                         "limitations": parsed.get("limitations") or parsed.get("validation_limits") or [],
                         "note": "External CI report does not independently prove every local claim.",
                     }
+                    meta["parsed"], _ = claims._redact_recursive(raw_parsed)
                     ci_summary[atype] = meta["parsed"]
             except json.JSONDecodeError:
                 meta["parse_error"] = True
@@ -1717,10 +1943,11 @@ def import_specular_dir(
                 )
                 updated += 1
 
-        # Index modeling-brief.md as a versioned candidate proposal (D-12: handle empty briefs & updates!)
+        # Index modeling-brief.md as a versioned candidate proposal (D-12, D4-20, B4-SEC-PATH-08: redact secrets!)
         brief = next((a for a in discovered if a["rel_path"] == "modeling-brief.md"), None)
         if brief is not None:
-            brief_text = (root_dir / "modeling-brief.md").read_text(encoding="utf-8", errors="replace").strip()
+            raw_brief = (root_dir / "modeling-brief.md").read_text(encoding="utf-8", errors="replace").strip()
+            brief_text, _ = claims.redact_secrets(raw_brief)
             headline = (brief_text.splitlines()[0][:180] if brief_text else "(empty brief)")
             cid = f"specular.brief.{sha256_text(str(root_dir))[:10]}"
             new_wording = f"Imported Specular modeling brief ({root_dir.name}): {headline}"
@@ -1835,13 +2062,19 @@ def _worker_main() -> int:
         while time.monotonic() < idle_deadline:
             job = lease_next_job(store, args.scope_id, settings)
             if job is None:
-                # If budget paused all jobs, exit promptly rather than spinning
+                # D4-14: Exit promptly if all pending work is budget-paused; otherwise ALWAYS sleep
+                # (even when `queued > 0` with `due_at > now_ms()`) so worker never busy-spins at 98% CPU!
                 queued = store.conn.execute(
                     "SELECT COUNT(*) FROM job WHERE scope_id = ? AND state = 'queued'",
                     (args.scope_id,),
                 ).fetchone()[0]
-                if queued == 0:
-                    time.sleep(0.25)
+                paused = store.conn.execute(
+                    "SELECT COUNT(*) FROM job WHERE scope_id = ? AND state = 'paused'",
+                    (args.scope_id,),
+                ).fetchone()[0]
+                if queued == 0 and paused > 0:
+                    break
+                time.sleep(0.25)
                 continue
             execute_leased_job(store, job, settings)
             idle_deadline = time.monotonic() + max(1, args.idle_seconds)

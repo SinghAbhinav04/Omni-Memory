@@ -445,9 +445,9 @@ def _item_char_cost(item: dict[str, Any]) -> int:
 
 
 def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dict[str, Any]:
-    """Never truncate negation or exceptions. If over budget, return ID + expand flag."""
+    """Never truncate negation or exceptions. If over budget, return ID + expand flag + compact warning metadata (D4-09)."""
     if expand_required:
-        return {
+        out_c: dict[str, Any] = {
             "claim_id": item["claim_id"],
             "version": item["version"],
             "kind": item["kind"],
@@ -455,11 +455,22 @@ def _compact_item(item: dict[str, Any], *, expand_required: bool = False) -> dic
             "state": item["state"],
             "pinned": item["pinned"],
             "expand_before_relying": True,
+            "has_exception": bool(item.get("exception")),
+            "has_witness": bool(item.get("witness")),
+            "disputes_count": len(item.get("disputes") or []),
             "notice": "Mandatory rule exceeds context budget; run `omni-memory context --claim "
             f"{item['claim_id']} --json` before relying.",
             "evidence_summary": item["evidence_summary"],
             "snapshot": item["snapshot"],
         }
+        if isinstance(item.get("witness"), dict):
+            w = item["witness"]
+            steps = [str(s.get("action") or "") for s in (w.get("steps") or []) if isinstance(s, dict) and s.get("action")]
+            out_c["witness_summary"] = {
+                "violated_property": w.get("violated_property") or w.get("property"),
+                "actions": steps[:6],
+            }
+        return out_c
     return {
         "claim_id": item["claim_id"],
         "version": item["version"],
@@ -653,29 +664,28 @@ def query_context(
                 already_seen.add(pair)
 
     def _priority_key(it: dict[str, Any]) -> tuple:
-        # Broken requirement / counterexample first, then disputed, then active rule with exception/pin, then others
-        is_violation = 0 if (it.get("model_status") or {}).get("verdict") == "counterexample" else 1
-        is_disputed = 0 if it["state"] == "disputed" or it["disputes"] else 1
+        # D4-02, B4-LC-07 & D-R5-08: Rank BOTH model AND trace counterexamples/mismatches first,
+        # then authenticated pinned/user_stated rules & real disputes ahead of inferred spam,
+        # while preserving lexical relevance score (`-_lexical_score`) within equal priority tiers!
+        m_verd = (it.get("model_status") or {}).get("verdict")
+        t_verd = (it.get("trace_status") or {}).get("verdict")
+        is_violation = 0 if (m_verd == "counterexample" or t_verd in ("counterexample", "mismatch")) else 1
+        is_auth_user = 0 if (it["pinned"] or it["authority"] in ("user_stated", "project_contract", "legacy")) else 1
         is_rule = 0 if it["kind"] == "rule" else 1
+        is_disputed = 0 if (it["state"] == "disputed" or it["disputes"]) else 1
         is_pinned = 0 if it["pinned"] else 1
-        is_user = 0 if it["authority"] in ("user_stated", "project_contract") else 1
-        return (is_violation, is_disputed, is_rule, is_pinned, is_user, it["claim_id"], -it["version"])
+        lex_neg = -float(it.get("_lexical_score") or 0.0)
+        tier_rank = {"direct": 0, "resource": 1, "global": 2, "lexical": 3, "scope": 3}.get(
+            it.get("_match_tier") or "scope", 3
+        )
+        return (is_violation, is_auth_user, is_rule, is_disputed, is_pinned, lex_neg, tier_rank, it["claim_id"], -it["version"])
 
-    direct_hits.sort(key=_priority_key)
-    resource_hits.sort(key=_priority_key)
-    global_mandatory_hits.sort(key=_priority_key)
-
-    # Tier 3: Lexical fallback ONLY when query is given and space remains, OR when unfocused.
-    # Uses ONE lightweight SQL JOIN and loads full claim records ONLY for top winners!
+    # Tier 3 (D4-01): ALWAYS run lexical search when `query` is given (even when direct_hits >= max_items!)
+    # so matching unanchored reasons/observations are never silently dropped from pagination!
     lexical_hits: list[dict[str, Any]] = []
-    need_lexical = (
-        (bool(query) and (not norm_file or len(direct_hits) + len(resource_hits) < max_items))
-        or (not norm_file and not norm_symbol and not query)
-    )
+    need_lexical = bool(query) or (not norm_file and not norm_symbol)
     if need_lexical:
         if query and (norm_file or norm_symbol):
-            # When focused on a specific file/symbol, lexical fallback only considers
-            # unanchored claims (those without direct file/symbol bindings), filtered in SQL!
             light_rows = store.conn.execute(
                 "SELECT a.claim_id, a.version, a.state, a.pinned, c.kind, c.wording, c.conditions_json "
                 "FROM active a JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
@@ -721,8 +731,6 @@ def query_context(
             })
 
         if query and light_candidates:
-            # When focused on a specific file/symbol, only include lexical hits that don't belong to
-            # a DIFFERENT bound file/symbol (prevents cross-domain noise on e.g. unrelated `inventory.hold`!)
             if norm_file or norm_symbol:
                 unanchored = [
                     c for c in light_candidates
@@ -731,7 +739,6 @@ def query_context(
                 scored = rank.rank_lexical(unanchored, query)
             else:
                 scored = rank.rank_lexical(light_candidates, query)
-            # D-07 (Probe 7.2): Never hard-cap lexical hits at max_items * 3 before overflow pagination!
             for score, cand in scored:
                 full = _load_claim_record(store, scope, cand["claim_id"], cand["version"], cand["state"], cand["pinned"])
                 if full:
@@ -739,15 +746,16 @@ def query_context(
                     full["_lexical_score"] = round(score, 4)
                     lexical_hits.append(full)
         elif not norm_file and not norm_symbol and not query:
-            # D-07: NEVER hard-cap at 20 before priority sorting (would silently drop disputed/counterexample rules!)
             for cand in light_candidates:
                 full = _load_claim_record(store, scope, cand["claim_id"], cand["version"], cand["state"], cand["pinned"])
                 if full:
                     full["_match_tier"] = "scope"
                     lexical_hits.append(full)
-            lexical_hits.sort(key=_priority_key)
 
+    # D4-02: Sort the unified candidate pool by priority (with tier as tie-breaker) so low-priority
+    # inferred observations on a file can NEVER starve resource counterexamples or pinned founder rules!
     ordered = direct_hits + resource_hits + global_mandatory_hits + lexical_hits
+    ordered.sort(key=_priority_key)
 
     # Apply budget and max_items with mandatory overflow cursor (D-08: never double-count or silently drop!)
     selected: list[dict[str, Any]] = []
@@ -836,6 +844,18 @@ def query_context(
     unresolved_edges = [w for w in shared_writers if w.get("resolution") == "unknown"]
     for uw in unresolved_edges:
         gaps.append(f"unresolved_writer:{uw['actor']}->{uw['resource']}")
+    # D4-04: Surface dangling/moved symbol bindings whose symbol node disappeared!
+    for it in ordered:
+        rk = f"rule:{it['claim_id']}@{it['version']}"
+        drows = store.conn.execute(
+            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? "
+            "AND role = 'binds' AND resolution = 'unknown' AND dependency LIKE 'symbol:%'",
+            (scope.id, rk),
+        ).fetchall()
+        for dr in drows:
+            g = f"dangling_symbol_binding:{dr['dependency']}"
+            if g not in gaps:
+                gaps.append(g)
     modeling_requests = [
         {"claim_id": it["claim_id"], "version": it["version"], "wording": it["wording"]}
         for it in ordered
@@ -912,7 +932,25 @@ def resume_cursor(
         if payload.get("head") and cur_head and payload.get("head") != cur_head:
             stale = True
 
-    # D-08 (Probe 7.1): If any remaining claim was updated (v1 -> v2), invalidate cursor instead of silently skipping v2!
+    # D-08, D4-05 & C4-16: Recompute live `applicable_signature` for the same focus so newly added
+    # critical rules OR Page-1 updates invalidate the cursor instead of being silently skipped!
+    if not stale and payload.get("applicable_signature"):
+        cur_check = query_context(
+            store,
+            scope,
+            repo_root=repo_root,
+            file_path=payload.get("file"),
+            symbol=payload.get("symbol"),
+            query=payload.get("query"),
+            budget_chars=int(payload.get("budget_chars", config.DEFAULT_CONTEXT_CHARS)),
+            max_items=int(payload.get("max_items", 5)),
+        )
+        cur_rec = store.get_receipt(cur_check["receipt"], kind="receipt")
+        cur_sig = cur_rec["payload"].get("applicable_signature") if cur_rec else None
+        if cur_sig and cur_sig != payload["applicable_signature"]:
+            stale = True
+            stale_reason = "obligations_changed_pull_fresh_context"
+
     if not stale:
         for entry in payload.get("remaining") or []:
             newer = store.conn.execute(
@@ -1065,10 +1103,16 @@ def revalidate_receipt(
 
 
 def get_claim_detail(store: V2Store, scope: Scope, claim_id: str) -> Optional[dict[str, Any]]:
-    """Return full detail for `context --claim ID --json`, including readable TLA+ and config."""
+    """Return full detail for `context --claim ID --json`, including readable TLA+ and config (B-R5-10)."""
     rows = store.conn.execute(
-        "SELECT version, state, pinned FROM active WHERE scope_id = ? AND claim_id = ? "
-        "ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'disputed' THEN 1 WHEN 'candidate' THEN 2 ELSE 3 END, version DESC",
+        "SELECT a.version, a.state, a.pinned, c.authority FROM active a "
+        "JOIN claim c ON c.id = a.claim_id AND c.version = a.version "
+        "WHERE a.scope_id = ? AND a.claim_id = ? "
+        "ORDER BY CASE a.state WHEN 'active' THEN 0 ELSE 1 END, "
+        "a.pinned DESC, "
+        "CASE c.authority WHEN 'user_stated' THEN 0 WHEN 'project_contract' THEN 0 WHEN 'legacy' THEN 1 ELSE 2 END, "
+        "CASE a.state WHEN 'candidate' THEN 0 WHEN 'disputed' THEN 1 ELSE 2 END, "
+        "a.version DESC",
         (scope.id, claim_id),
     ).fetchall()
     if not rows:

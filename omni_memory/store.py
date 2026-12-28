@@ -331,6 +331,19 @@ class V2Store:
 
     # ── Scope management ────────────────────────────────────────────────
 
+    @staticmethod
+    def _read_branch_reflog_origin(common_dir: Path, ref: str) -> Optional[str]:
+        """Read first line of `.git/logs/refs/heads/<ref>` in pure Python (0 subprocesses!) to detect branch delete+recreate (D-R5-05 / D-R5-11)."""
+        log_file = common_dir / "logs" / "refs" / "heads" / ref
+        if not log_file.is_file():
+            return None
+        try:
+            with log_file.open("r", encoding="utf-8", errors="replace") as fh:
+                first_line = fh.readline().strip()
+            return first_line or None
+        except OSError:
+            return None
+
     def ensure_scope(
         self,
         worktree: str | Path,
@@ -340,15 +353,40 @@ class V2Store:
         *,
         mark_dirty_on_drift: bool = False,
     ) -> Scope:
-        wt = str(Path(worktree).resolve())
-        sid = scope_id_for(wt, ref)
+        wt_path = Path(worktree).resolve()
+        wt = str(wt_path)
+        epoch_key = f"branch_epoch:{wt}:{ref}"
+        epoch = int(self.get_meta(epoch_key, "0") or "0")
+        eff_ref = ref if epoch == 0 else f"{ref}#e{epoch}"
+        sid = scope_id_for(wt, eff_ref)
+
+        # D4-06, D-R5-04, D-R5-05 & D-R5-11: Detect deleted-and-recreated unrelated branch in pure Python
+        # (0 git subprocesses!) via first-line reflog origin! Store `eff_ref` in `scope.ref` so
+        # `UNIQUE(worktree, ref)` never collides, and return logical `ref` on the `Scope` object.
+        is_named_branch = ref not in ("local", "unborn") and not ref.startswith("detached:")
+        cur_head = ""
+        cur_origin: Optional[str] = None
+        if is_named_branch:
+            info = gitmeta.probe_repo(wt_path)
+            if info.is_repo:
+                cur_head = info.head if info.ref == ref else ""
+                cur_origin = self._read_branch_reflog_origin(info.common_dir, ref)
+                prev_origin = self.get_meta(f"scope_branch_origin:{sid}")
+                if cur_origin and prev_origin and cur_origin != prev_origin:
+                    epoch += 1
+                    self.set_meta(epoch_key, str(epoch))
+                    eff_ref = f"{ref}#e{epoch}"
+                    sid = scope_id_for(wt, eff_ref)
+
         # Fast read path when scope exists with identical snapshot (0 write locks!)
         row = self.conn.execute("SELECT * FROM scope WHERE id = ?", (sid,)).fetchone()
         if row is not None and row["snapshot"] == snapshot:
+            if is_named_branch and cur_origin and self.get_meta(f"scope_branch_origin:{sid}") != cur_origin:
+                self.set_meta(f"scope_branch_origin:{sid}", cur_origin)
             return Scope(
                 id=row["id"],
                 worktree=row["worktree"],
-                ref=row["ref"],
+                ref=ref,
                 snapshot=row["snapshot"],
                 index_state=row["index_state"],
             )
@@ -357,8 +395,61 @@ class V2Store:
             if row is None:
                 self.conn.execute(
                     "INSERT INTO scope(id, worktree, ref, snapshot, index_state) VALUES (?, ?, ?, ?, ?)",
-                    (sid, wt, ref, snapshot, index_state),
+                    (sid, wt, eff_ref, snapshot, index_state),
                 )
+                # D4-07 & D-R5-06: When committing on detached HEAD (1 or more commits before next call!),
+                # walk up to 32 ancestor commits to find the nearest existing detached scope in this SAME
+                # worktree and inherit live claims, rule bindings, AND open conflict pairs!
+                if ref.startswith("detached:") and (wt_path / ".git").exists():
+                    rc_p, out_p = gitmeta._git(wt_path, "rev-list", "--max-count=32", "HEAD")
+                    if rc_p == 0 and out_p.strip():
+                        anc_shas = [ln.strip()[:12] for ln in out_p.splitlines() if ln.strip()][1:]
+                        parent_sid: Optional[str] = None
+                        for asha in anc_shas:
+                            cand_sid = scope_id_for(wt, f"detached:{asha}")
+                            if cand_sid == sid:
+                                continue
+                            if self.conn.execute("SELECT 1 FROM scope WHERE id = ?", (cand_sid,)).fetchone() is not None:
+                                parent_sid = cand_sid
+                                break
+                        if parent_sid is not None:
+                            self.conn.execute(
+                                "INSERT OR IGNORE INTO active(scope_id, claim_id, version, state, pinned) "
+                                "SELECT ?, claim_id, version, state, pinned FROM active "
+                                "WHERE scope_id = ? AND state IN ('active','candidate','disputed')",
+                                (sid, parent_sid),
+                            )
+                            self.conn.execute(
+                                "INSERT OR IGNORE INTO node(scope_id, key, digest, path, facts_json) "
+                                "SELECT ?, key, digest, path, facts_json FROM node "
+                                "WHERE scope_id = ? AND key LIKE 'rule:%'",
+                                (sid, parent_sid),
+                            )
+                            self.conn.execute(
+                                "INSERT OR IGNORE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                                "SELECT ?, dependent, dependency, role, resolution, provenance FROM dep "
+                                "WHERE scope_id = ? AND dependent LIKE 'rule:%'",
+                                (sid, parent_sid),
+                            )
+                            self.conn.execute(
+                                "INSERT OR IGNORE INTO conflict_pair("
+                                "scope_id, claim_a, version_a, claim_b, version_b, reason, resolved, created_at) "
+                                "SELECT ?, claim_a, version_a, claim_b, version_b, reason, resolved, created_at "
+                                "FROM conflict_pair WHERE scope_id = ? AND resolved = 0",
+                                (sid, parent_sid),
+                            )
+                if is_named_branch and cur_origin:
+                    self.conn.execute(
+                        "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (f"scope_branch_origin:{sid}", cur_origin),
+                    )
+                if is_named_branch and cur_head:
+                    self.conn.execute(
+                        "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (f"scope_branch_tip:{sid}", cur_head),
+                    )
                 return Scope(id=sid, worktree=wt, ref=ref, snapshot=snapshot, index_state=index_state)
             new_state = row["index_state"]
             if row["snapshot"] != snapshot:
@@ -368,10 +459,22 @@ class V2Store:
                     "UPDATE scope SET snapshot = ?, index_state = ? WHERE id = ?",
                     (snapshot, new_state, sid),
                 )
+            if is_named_branch and cur_origin:
+                self.conn.execute(
+                    "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"scope_branch_origin:{sid}", cur_origin),
+                )
+            if is_named_branch and cur_head:
+                self.conn.execute(
+                    "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"scope_branch_tip:{sid}", cur_head),
+                )
             return Scope(
                 id=row["id"],
                 worktree=row["worktree"],
-                ref=row["ref"],
+                ref=ref,
                 snapshot=snapshot,
                 index_state=new_state,
             )
@@ -545,13 +648,16 @@ class V2Store:
         text: str,
         max_excerpt: int = 4000,
     ) -> str:
-        """Record authenticated turn metadata (digest + bounded excerpt) immutably (B-03).
+        """Record authenticated turn metadata (digest + bounded redacted excerpt) immutably (B-03 / B4-SEC-PATH-05).
 
         Existing `turn_ref` entries are immutable: re-registering identical text is idempotent,
         but attempting to overwrite an existing `turn_ref` with different text raises ValueError.
         """
+        from . import claims as claims_mod
+
+        redacted_text, _ = claims_mod.redact_secrets(text)
         digest = sha256_text(text)
-        excerpt = text.strip()[:max_excerpt]
+        excerpt = redacted_text.strip()[:max_excerpt]
         with self.transaction():
             existing = self.conn.execute(
                 "SELECT text_digest FROM turn_registry WHERE scope_id = ? AND turn_ref = ?",
