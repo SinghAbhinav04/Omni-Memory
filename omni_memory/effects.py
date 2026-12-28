@@ -24,7 +24,7 @@ from typing import Any, Optional
 
 from .store import canonical_json
 
-EXTRACTOR_VERSION = "py-ast-sqlite-v2.3"
+EXTRACTOR_VERSION = "py-ast-sqlite-v2.4"
 
 _TBL_QUAL = r"(?:[`\"'\[]?[A-Za-z_][A-Za-z0-9_]*[`\"'\]]?\.)?[`\"'\[]?(?P<table>[A-Za-z_][A-Za-z0-9_]*)[`\"'\]]?"
 _SQL_SELECT = re.compile(

@@ -23,7 +23,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
-from . import claims, gitmeta
+from . import claims, dbschema, gitmeta
 from .store import Scope, V2Store, canonical_json, now_ms
 
 IR_ABI_VERSION = 1
@@ -1287,13 +1287,33 @@ def synthesize_ir_for_claim(
         validate_ir(ir, repo_root=repo_root)
         return ir
 
-    # Path B: Synthesize from literal SQLite UPDATE actions (A-06: case-insensitive SQL column matching!)
+    # Path B: Synthesize from literal SQLite/Postgres UPDATE actions (A-06: case-insensitive SQL column matching!)
     if sql_actions:
+        sql_tables = {str(eff.get("table") or "").lower() for _, _, eff in sql_actions if eff.get("table")}
+        ddl_schemas = dbschema.load_scope_schemas(store, scope.id, tables=sql_tables) if sql_tables else {}
+        ddl_int_defaults: dict[str, int] = {}
+        ddl_check_assumptions: list[str] = []
+        for tbl_s, sch_s in sorted(ddl_schemas.items()):
+            for cname_s, cobj_s in (sch_s.get("columns") or {}).items():
+                dval_s = cobj_s.get("default_value")
+                if isinstance(dval_s, int) and not isinstance(dval_s, bool):
+                    ddl_int_defaults.setdefault(cname_s.lower(), dval_s)
+            for chk_s in sch_s.get("checks") or []:
+                if chk_s.get("expr"):
+                    ddl_check_assumptions.append(f"DB CHECK on {tbl_s}: {chk_s['expr']}")
+
         pred_ids = _collect_expr_identifiers(predicate)
         pred_by_lower = {i.lower(): i for i in pred_ids}
         mutated_cols: list[str] = []
-        for _, _, eff in sql_actions:
+        for sk_chk, _, eff in sql_actions:
+            tbl_e = str(eff.get("table") or "").lower()
+            declared_cols_e = set((ddl_schemas.get(tbl_e, {}).get("columns") or {}).keys())
             for col in eff.get("columns") or []:
+                if declared_cols_e and col.lower() not in declared_cols_e:
+                    raise IRValidationError(
+                        "unknown_sql_column",
+                        f"SQL UPDATE in {sk_chk} writes undeclared column '{tbl_e}.{col}' (declared: {sorted(declared_cols_e)}).",
+                    )
                 canon_col = pred_by_lower.get(col.lower(), col.lower())
                 if canon_col not in mutated_cols:
                     mutated_cols.append(canon_col)
@@ -1376,7 +1396,14 @@ def synthesize_ir_for_claim(
                 f"SQL guard offset literal {max_sql_guard_lit} exceeds bounded auto-synthesis threshold.",
             )
         sql_default_const = max(1, min(8, max_sql_guard_lit + 1))
-        constants = {c: sql_default_const for c in const_vars}
+        constants = {
+            c: (
+                ddl_int_defaults[c.lower()]
+                if (c.lower() in ddl_int_defaults and ddl_int_defaults[c.lower()] >= max(1, max_sql_guard_lit + 1))
+                else sql_default_const
+            )
+            for c in const_vars
+        }
         if extra_consts:
             constants.update(extra_consts)
         max_const_int = max((v for v in constants.values() if isinstance(v, int) and not isinstance(v, bool)), default=1)
@@ -1386,9 +1413,17 @@ def synthesize_ir_for_claim(
                 f"SQL constant value {max_const_int} exceeds bounded automatic search depth; supply explicit search bounds.",
             )
         max_steps = max(4, min(24, max_const_int + 2))
-        hi_sql = max(4, max_steps + sum(cv for cv in constants.values() if isinstance(cv, int) and not isinstance(cv, bool)) + max_sql_upd_lit + 2)
-        variables = {v: [0, hi_sql] for v in state_vars}
-        init = {v: 0 for v in state_vars}
+        init = {v: ddl_int_defaults.get(v.lower(), 0) for v in state_vars}
+        lo_sql = min(0, *(iv for iv in init.values() if isinstance(iv, int)))
+        hi_sql = max(
+            4,
+            max((abs(iv) for iv in init.values() if isinstance(iv, int)), default=0)
+            + max_steps
+            + sum(cv for cv in constants.values() if isinstance(cv, int) and not isinstance(cv, bool))
+            + max_sql_upd_lit
+            + 2,
+        )
+        variables = {v: [lo_sql, hi_sql] for v in state_vars}
         if isinstance(extra.get("init"), dict):
             for k, val in extra["init"].items():
                 if k in init:
@@ -1409,6 +1444,7 @@ def synthesize_ir_for_claim(
             "assumptions": [
                 conditions.get("scope") or "Single SQLite row/pool",
                 "Each SQL UPDATE statement executes atomically",
+                *ddl_check_assumptions,
             ],
             "exclusions": [
                 "Concurrent database transactions",

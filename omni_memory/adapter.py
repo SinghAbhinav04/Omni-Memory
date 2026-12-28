@@ -397,6 +397,7 @@ def process_host_event(
                     "items": [(it["claim_id"], it["version"], it["state"], it.get("evidence_summary")) for it in ctx["items"]],
                     "overflow_count": ctx.get("overflow_count", 0),
                     "applicable_signature": app_sig,
+                    "db_schema": ctx.get("db_schema"),
                     "gaps": ctx["gaps"],
                 })
             )
@@ -1038,7 +1039,23 @@ def _render_host_additional_context(out: dict[str, Any]) -> str:
                     f"  Overflow: {ctx['overflow_count']} additional obligation(s) not shown — "
                     f"run `omni-memory context --cursor {ctx.get('cursor')} --json` before relying."
                 )
+            if ctx.get("db_schema"):
+                for sch in ctx["db_schema"]:
+                    parts_s: list[str] = [f"cols=({', '.join(sch.get('columns') or [])})"]
+                    if sch.get("checks"):
+                        parts_s.append(f"CHECK=({'; '.join(sch['checks'])})")
+                    if sch.get("foreign_keys"):
+                        fk_txt = ", ".join(
+                            f"{','.join(fk['columns'])}->{fk['references']} [del:{fk.get('on_delete')}]"
+                            for fk in sch["foreign_keys"]
+                        )
+                        parts_s.append(f"FK=({fk_txt})")
+                    if sch.get("triggers"):
+                        parts_s.append(f"TRIGGERS=({', '.join(sch['triggers'])})")
+                    if sch.get("rls_enabled"):
+                        parts_s.append(f"RLS=enabled ({len(sch.get('policies') or [])} policies)")
+                    lines.append(f"  DB schema [{sch['table']}]: {'; '.join(parts_s)}")
             if ctx.get("gaps"):
                 lines.append(f"  Gaps: {', '.join(ctx['gaps'])}")
-        return "\n".join(lines)
+        return "\n".join(lines) if len(lines) > 1 else ""
     return ""

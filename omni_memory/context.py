@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from . import config, gitmeta, rank
+from . import config, dbschema, gitmeta, rank
 from .store import Scope, V2Store, canonical_json, sha256_text
 
 
@@ -928,6 +928,33 @@ def query_context(
         if (it.get("conditions") or {}).get("modeling_requested") and not (it.get("model_status") or {}).get("published")
     ]
 
+    # DB Schema & code-vs-schema drift for any SQL tables in the focus neighborhood (SQLite/Postgres/Supabase)
+    focus_sql_tables: set[str] = set()
+    for rk in resource_keys:
+        if rk.startswith("field:sql.") and rk != "field:sql.dynamic":
+            tbl_part = rk.removeprefix("field:sql.")
+            if tbl_part.count(".") <= 1:
+                focus_sql_tables.add(tbl_part)
+    for w in shared_writers:
+        res_w = str(w.get("resource") or "")
+        if res_w.startswith("field:sql.") and res_w != "field:sql.dynamic":
+            focus_sql_tables.add(res_w.removeprefix("field:sql."))
+    if norm_file and norm_file.lower().endswith(".sql"):
+        for dr in store.conn.execute(
+            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? AND role = 'defines_schema'",
+            (scope.id, f"file:{norm_file}"),
+        ).fetchall():
+            if dr["dependency"].startswith("field:sql."):
+                focus_sql_tables.add(dr["dependency"].removeprefix("field:sql."))
+
+    db_schema_map = dbschema.load_scope_schemas(store, scope.id, tables=focus_sql_tables) if focus_sql_tables else {}
+    db_schema_summaries = [dbschema.summarize_table_schema(db_schema_map[t]) for t in sorted(db_schema_map)]
+    schema_drift = dbschema.detect_schema_drift(store, scope.id, tables=set(db_schema_map.keys())) if db_schema_map else []
+    for d in schema_drift:
+        g_drift = f"schema_drift:{d['kind']}:{d['table']}:{d['detail']}"
+        if g_drift not in gaps:
+            gaps.append(g_drift)
+
     # Issue an opaque session-scoped receipt referencing actual selected items, applicable signature, & input digests
     rcpt_digests = _input_digests_for_receipt(store, scope, selected_full, norm_file, repo_root)
     receipt_payload = {
@@ -955,7 +982,7 @@ def query_context(
     }
     receipt_token = store.put_receipt(scope.id, "receipt", receipt_payload)
 
-    return {
+    res_out: dict[str, Any] = {
         "items": selected,
         "total_matched": len(ordered),
         "overflow_count": len(overflow),
@@ -968,6 +995,11 @@ def query_context(
         "gaps": gaps,
         "budget": {"limit_chars": budget_chars, "used_chars": used_chars},
     }
+    if db_schema_summaries:
+        res_out["db_schema"] = db_schema_summaries
+    if schema_drift:
+        res_out["schema_drift"] = schema_drift
+    return res_out
 
 
 def resume_cursor(

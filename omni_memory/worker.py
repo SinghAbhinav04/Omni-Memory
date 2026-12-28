@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import checks, claims, config, gitmeta, index, model, tla
+from . import checks, claims, config, dbschema, gitmeta, index, model, tla
 from .store import Scope, V2Store, canonical_json, new_id, now_ms, sha256_text
 
 
@@ -445,7 +445,7 @@ def on_paths_changed(
         if new_p not in norm_paths:
             norm_paths.append(new_p)
 
-    # Step 1: Collect old edges & old symbol digests BEFORE modifying index
+    # Step 1: Collect old edges, old symbol digests, & old DB schema digests BEFORE modifying index
     old_edges = _load_all_edges(store, scope.id)
     old_symbol_digests: dict[str, str] = {}
     for r in store.conn.execute(
@@ -453,6 +453,12 @@ def on_paths_changed(
         (scope.id,),
     ).fetchall():
         old_symbol_digests[r["key"]] = r["digest"]
+    old_schema_digests: dict[str, str] = {}
+    for r in store.conn.execute(
+        "SELECT key, digest FROM node WHERE scope_id = ? AND key LIKE 'field:sql.%'",
+        (scope.id,),
+    ).fetchall():
+        old_schema_digests[r["key"]] = r["digest"]
 
     # Immediately mark scope dirty so no concurrent reader mistakes stale state for current
     new_snap = gitmeta.snapshot_token(repo_root)
@@ -465,8 +471,11 @@ def on_paths_changed(
     except ValueError:
         skipped_set = set()
     parse_errors = 0
+    sql_touched = False
     for rel in norm_paths:
-        res = index.index_single_file(store, scope, repo_root, rel, force=True)
+        if rel.lower().endswith(".sql"):
+            sql_touched = True
+        res = index.index_single_file(store, scope, repo_root, rel, force=True, rebuild_schema=False)
         if res.get("skipped") in ("out_of_root", "too_large", "read_error"):
             skipped_set.add(rel)
         elif not res.get("skipped"):
@@ -539,6 +548,8 @@ def on_paths_changed(
                             (scope.id, rk_d, f"file:{df}", f"rebind:{del_p}"),
                         )
     index.link_cross_file_calls(store, scope.id)
+    if sql_touched:
+        dbschema.rebuild_scope_schema(store, scope.id)
 
     new_edges = _load_all_edges(store, scope.id)
     new_symbol_digests: dict[str, str] = {}
@@ -547,13 +558,22 @@ def on_paths_changed(
         (scope.id,),
     ).fetchall():
         new_symbol_digests[r["key"]] = r["digest"]
+    new_schema_digests: dict[str, str] = {}
+    for r in store.conn.execute(
+        "SELECT key, digest FROM node WHERE scope_id = ? AND key LIKE 'field:sql.%'",
+        (scope.id,),
+    ).fetchall():
+        new_schema_digests[r["key"]] = r["digest"]
 
-    # Detect changed inputs: touched files, added/removed/changed symbols, and any resource whose writer set changed!
+    # Detect changed inputs: touched files, added/removed/changed symbols, changed DB schemas, and writer diffs!
     changed_seeds: set[str] = {f"file:{p}" for p in norm_paths}
     all_syms = set(old_symbol_digests.keys()) | set(new_symbol_digests.keys())
     for sk in all_syms:
         if old_symbol_digests.get(sk) != new_symbol_digests.get(sk):
             changed_seeds.add(sk)
+    for rk in set(old_schema_digests.keys()) | set(new_schema_digests.keys()):
+        if old_schema_digests.get(rk) != new_schema_digests.get(rk):
+            changed_seeds.add(rk)
 
     # Any resource whose edges changed (added or removed writer!) is a changed seed!
     edge_diff = old_edges ^ new_edges
@@ -623,7 +643,7 @@ def on_paths_changed(
         nf = json.loads(nr["facts_json"])
         if nf.get("parse_ok") is False:
             any_parse_err = True
-        if nf.get("language") in index.UNSUPPORTED_CODE_LANGS:
+        if nf.get("language") in index.UNSUPPORTED_CODE_LANGS and not nf.get("authoritative_analysis"):
             has_other_code = True
     is_truncated = store.get_meta(f"scope_truncated:{scope.id}") == "1"
     full_indexed = store.get_meta(f"scope_full_indexed:{scope.id}") == "1"

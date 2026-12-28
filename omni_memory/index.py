@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import effects, gitmeta
+from . import dbschema, effects, gitmeta
 from .store import Scope, V2Store, canonical_json, now_ms, sha256_text
 
 
@@ -179,6 +179,7 @@ def index_single_file(
     rel_path: str,
     *,
     force: bool = False,
+    rebuild_schema: bool = True,
 ) -> dict[str, Any]:
     """Index or refresh one file incrementally. Returns `{changed, parse_ok, language, symbols, writers}`."""
     norm = gitmeta.normalize_rel_path(rel_path, repo_root)
@@ -190,6 +191,8 @@ def index_single_file(
     if not abs_path.is_file():
         # File deleted: remove its nodes and authored edges in this scope
         _remove_file_projection(store, scope.id, norm)
+        if rebuild_schema and norm.lower().endswith(".sql"):
+            dbschema.rebuild_scope_schema(store, scope.id)
         return {"changed": True, "deleted": True, "path": norm}
 
     try:
@@ -209,6 +212,7 @@ def index_single_file(
                 "path": norm,
                 "parse_ok": existing["facts"].get("parse_ok", True),
                 "language": existing["facts"].get("language", "other"),
+                "authoritative_analysis": bool(existing["facts"].get("authoritative_analysis", False)),
             }
 
     try:
@@ -234,47 +238,40 @@ def index_single_file(
             "symbols": len(fx.symbols),
         }
 
-    # Non-Python file: preserve file provenance & role honestly; extract non-authoritative SQL table
-    # writer hints for `.sql` and unsupported code languages so context pulls & freshness catch them (C4-04 / C4-23)!
+    # Non-Python file: parse SQLite/Postgres/Supabase DDL authoritatively for `.sql` files while
+    # preserving raw-DML `unresolved_writer` soundness, and keep non-authoritative hints for other langs!
+    parsed_sql: Optional[dict[str, Any]] = None
+    is_authoritative = False
+    if lang == "sql" and role in ("source", "generated", "vendor"):
+        parsed_sql = dbschema.parse_sql_ddl_file(norm, text)
+        is_authoritative = bool(parsed_sql["pure_ddl_authoritative"])
+
     with store.transaction():
         _clear_file_nodes_and_edges(store, scope.id, norm)
-        facts = {
+        facts: dict[str, Any] = {
             "kind": "file",
             "language": lang,
             "file_role": role,
             "line_count": line_count,
             "extractor_version": effects.EXTRACTOR_VERSION,
             "parse_ok": True,
-            "authoritative_analysis": False,
+            "authoritative_analysis": is_authoritative,
         }
+        if parsed_sql is not None:
+            facts["sql_ddl_ops"] = parsed_sql["ops"]
+            facts["dialect_hints"] = parsed_sql["dialect_hints"]
+            facts["has_dml"] = parsed_sql["has_dml"]
+            facts["has_dynamic_sql"] = parsed_sql["has_dynamic_sql"]
         store.conn.execute(
             "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(scope_id, key) DO UPDATE SET digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
             (scope.id, file_key, digest, norm, canonical_json(facts)),
         )
-        if lang in UNSUPPORTED_CODE_LANGS and role in ("source", "generated", "vendor"):
+        if parsed_sql is not None:
             prov = f"index:{norm}"
-            # C-R5-08, RT6-C13 & RT7-C08: Strip language-appropriate line comments (`//` in JS/TS/C-family
-            # BEFORE SQL stripping so `// don't` never corrupts `in_sq`, plus `/* ... */` and SQL `--`)!
-            if lang == "sql":
-                scan_text = effects._strip_sql_comments(text)
-            else:
-                no_slash_line = re.sub(r"(?<!:)//[^\r\n]*", " ", text)
-                no_block = re.sub(r"/\*[\s\S]*?\*/", " ", no_slash_line)
-                scan_text = re.sub(r"--[^\r\n]*", " ", no_block)
-            write_tbls: set[str] = set()
-            for m in _NON_PY_SQL_DML_RE.finditer(scan_text):
-                tbl = (m.group(1) or "").lower()
-                if tbl and tbl.upper() not in effects._SQL_RESERVED:
-                    write_tbls.add(tbl)
-            if _NON_PY_SQL_DYN_RE.search(scan_text):
+            write_tbls = set(parsed_sql["dml_tables"])
+            if parsed_sql["has_dynamic_sql"]:
                 write_tbls.add("dynamic")
-            read_tbls: set[str] = set()
-            if lang == "sql":
-                for m in _NON_PY_SQL_READ_RE.finditer(scan_text):
-                    tbl = (m.group(1) or "").lower()
-                    if tbl and tbl.upper() not in effects._SQL_RESERVED and tbl not in write_tbls:
-                        read_tbls.add(tbl)
             for tbl in sorted(write_tbls):
                 res_key = f"field:sql.{tbl}"
                 _ensure_resource_node(store, scope.id, res_key, {"kind": "sql_table", "table": tbl})
@@ -283,7 +280,7 @@ def index_single_file(
                     "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
                     (scope.id, res_key, file_key, prov),
                 )
-            for tbl in sorted(read_tbls):
+            for tbl in sorted(parsed_sql["read_tables"]):
                 res_key = f"field:sql.{tbl}"
                 _ensure_resource_node(store, scope.id, res_key, {"kind": "sql_table", "table": tbl})
                 store.conn.execute(
@@ -291,12 +288,34 @@ def index_single_file(
                     "VALUES (?, ?, ?, 'reads', 'possible', ?)",
                     (scope.id, file_key, res_key, prov),
                 )
+        elif lang in UNSUPPORTED_CODE_LANGS and role in ("source", "generated", "vendor"):
+            prov = f"index:{norm}"
+            no_slash_line = re.sub(r"(?<!:)//[^\r\n]*", " ", text)
+            no_block = re.sub(r"/\*[\s\S]*?\*/", " ", no_slash_line)
+            scan_text = re.sub(r"--[^\r\n]*", " ", no_block)
+            write_tbls = set()
+            for m in _NON_PY_SQL_DML_RE.finditer(scan_text):
+                tbl = (m.group(1) or "").lower()
+                if tbl and tbl.upper() not in effects._SQL_RESERVED:
+                    write_tbls.add(tbl)
+            if _NON_PY_SQL_DYN_RE.search(scan_text):
+                write_tbls.add("dynamic")
+            for tbl in sorted(write_tbls):
+                res_key = f"field:sql.{tbl}"
+                _ensure_resource_node(store, scope.id, res_key, {"kind": "sql_table", "table": tbl})
+                store.conn.execute(
+                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+                    "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
+                    (scope.id, res_key, file_key, prov),
+                )
         # RT6-C15: Re-confirm file-only rule bindings when file is indexed
         store.conn.execute(
             "UPDATE dep SET resolution = 'exact' "
             "WHERE scope_id = ? AND dependent LIKE 'rule:%' AND role IN ('binds', 'binds_file') AND dependency = ?",
             (scope.id, file_key),
         )
+    if rebuild_schema and lang == "sql":
+        dbschema.rebuild_scope_schema(store, scope.id)
     return {
         "changed": True,
         "cache_hit": False,
@@ -304,7 +323,7 @@ def index_single_file(
         "language": lang,
         "file_role": role,
         "parse_ok": True,
-        "authoritative_analysis": False,
+        "authoritative_analysis": is_authoritative,
         "symbols": 0,
     }
 
@@ -1295,7 +1314,7 @@ def index_repository(
     truncated = len(ordered) > max_files
 
     for rel in ordered[:max_files]:
-        res = index_single_file(store, scope, repo_root, rel)
+        res = index_single_file(store, scope, repo_root, rel, rebuild_schema=False)
         if res.get("skipped"):
             if res.get("skipped") in ("out_of_root", "too_large", "read_error"):
                 skipped_external += 1
@@ -1309,7 +1328,7 @@ def index_repository(
         lang = res.get("language")
         if lang == "python":
             python_files += 1
-        elif lang in UNSUPPORTED_CODE_LANGS:
+        elif lang in UNSUPPORTED_CODE_LANGS and not res.get("authoritative_analysis"):
             other_code_files += 1
 
     # RT6-C01: Persist skipped large/symlink/unreadable paths so subsequent edits NEVER promote `partial` -> `current`!
@@ -1336,8 +1355,9 @@ def index_repository(
                     cur_extra.add(rel_ig)
             store.set_meta(extra_key, sorted(cur_extra))
 
-    # Resolve cross-file Python call edges after all files are indexed (RT08)
+    # Resolve cross-file Python call edges & fold SQLite/Postgres/Supabase DDL schemas (RT08 + DB schema)
     link_cross_file_calls(store, scope.id)
+    dbschema.rebuild_scope_schema(store, scope.id)
 
     # Determine honest index_state (RT07 / C4-04 / C4-12):
     # - 'unsupported' if there are code files but ZERO Python files
