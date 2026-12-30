@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from . import effects, gitmeta
-from .store import Scope, V2Store, canonical_json, now_ms, sha256_text
+from .store import Scope, V2Store, canonical_json, sha256_text
 
 
 LANGUAGES_BY_EXT: dict[str, str] = {
@@ -114,7 +114,6 @@ _MAX_FILE_BYTES = 1_500_000
 def classify_file_role(rel_path: str, head_text: str = "") -> str:
     """Tag file role: `source`, `test`, `fixture`, `example`, `vendor`, or `generated`."""
     low = rel_path.lower()
-    parts = set(low.split("/"))
     dir_parts = set(low.split("/")[:-1])
     name = low.rsplit("/", 1)[-1]
 
@@ -247,11 +246,7 @@ def index_single_file(
             "parse_ok": True,
             "authoritative_analysis": False,
         }
-        store.conn.execute(
-            "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(scope_id, key) DO UPDATE SET digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
-            (scope.id, file_key, digest, norm, canonical_json(facts)),
-        )
+        store.put_node(scope.id, file_key, digest, norm, canonical_json(facts))
         if lang in UNSUPPORTED_CODE_LANGS and role in ("source", "generated", "vendor"):
             prov = f"index:{norm}"
             # C-R5-08, RT6-C13 & RT7-C08: Strip language-appropriate line comments (`//` in JS/TS/C-family
@@ -275,22 +270,11 @@ def index_single_file(
                     tbl = (m.group(1) or "").lower()
                     if tbl and tbl.upper() not in effects._SQL_RESERVED and tbl not in write_tbls:
                         read_tbls.add(tbl)
-            for tbl in sorted(write_tbls):
-                res_key = f"field:sql.{tbl}"
-                _ensure_resource_node(store, scope.id, res_key, {"kind": "sql_table", "table": tbl})
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
-                    (scope.id, res_key, file_key, prov),
-                )
+            _put_unresolved_table_writers(store, scope.id, write_tbls, file_key, prov)
             for tbl in sorted(read_tbls):
                 res_key = f"field:sql.{tbl}"
                 _ensure_resource_node(store, scope.id, res_key, {"kind": "sql_table", "table": tbl})
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'reads', 'possible', ?)",
-                    (scope.id, file_key, res_key, prov),
-                )
+                store.put_dep(scope.id, file_key, res_key, "reads", "possible", prov)
         # RT6-C15: Re-confirm file-only rule bindings when file is indexed
         store.conn.execute(
             "UPDATE dep SET resolution = 'exact' "
@@ -367,11 +351,7 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
 
     with store.transaction():
         _clear_file_nodes_and_edges(store, scope_id, fx.rel_path)
-        store.conn.execute(
-            "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(scope_id, key) DO UPDATE SET digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
-            (scope_id, file_key, fx.digest, fx.rel_path, canonical_json(file_facts)),
-        )
+        store.put_node(scope_id, file_key, fx.digest, fx.rel_path, canonical_json(file_facts))
         # RT6-C15: Re-confirm file-only bindings when file exists
         store.conn.execute(
             "UPDATE dep SET resolution = 'exact' "
@@ -423,11 +403,7 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                 "is_pure_passthrough_wrapper": sym.is_pure_passthrough_wrapper,
                 "extractor_version": effects.EXTRACTOR_VERSION,
             }
-            store.conn.execute(
-                "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(scope_id, key) DO UPDATE SET digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
-                (scope_id, sym.symbol_key, sym.semantic_digest, fx.rel_path, canonical_json(sym_facts)),
-            )
+            store.put_node(scope_id, sym.symbol_key, sym.semantic_digest, fx.rel_path, canonical_json(sym_facts))
             # Re-confirm rule bindings that match this still-existing symbol (D4-04)
             store.conn.execute(
                 "UPDATE dep SET resolution = 'exact' "
@@ -435,11 +411,7 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                 (scope_id, sym.symbol_key),
             )
             # Symbol depends on its containing file
-            store.conn.execute(
-                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                "VALUES (?, ?, ?, 'defined_in', 'exact', ?)",
-                (scope_id, sym.symbol_key, file_key, prov),
-            )
+            store.put_dep(scope_id, sym.symbol_key, file_key, "defined_in", "exact", prov)
 
             # Audit #7 & C09 & C-R5: Production `source`, `generated`, AND `vendor` (vendored code can
             # execute in production!) emit shared-resource writers; test, fixture, example stay isolated!
@@ -448,49 +420,27 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                     res_key = f"field:sql.{eff['table']}"
                     _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_table", "table": eff["table"]})
                     if eff["kind"] == "write":
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'writes', ?, ?)",
-                            (scope_id, res_key, sym.symbol_key, eff.get("resolution", "exact"), prov),
-                        )
+                        store.put_dep(scope_id, res_key, sym.symbol_key, "writes", eff.get("resolution", "exact"), prov)
                         for col in eff.get("columns") or []:
                             col_key = f"field:sql.{eff['table']}.{col}"
                             _ensure_resource_node(store, scope_id, col_key, {"kind": "sql_column", "table": eff["table"], "column": col})
-                            store.conn.execute(
-                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                "VALUES (?, ?, ?, 'writes', ?, ?)",
-                                (scope_id, col_key, sym.symbol_key, eff.get("resolution", "exact"), prov),
+                            store.put_dep(
+                                scope_id, col_key, sym.symbol_key, "writes", eff.get("resolution", "exact"), prov,
                             )
                     else:
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'reads', ?, ?)",
-                            (scope_id, sym.symbol_key, res_key, eff.get("resolution", "exact"), prov),
-                        )
+                        store.put_dep(scope_id, sym.symbol_key, res_key, "reads", eff.get("resolution", "exact"), prov)
 
                 for uw in sym.unresolved_writers:
                     res_key = uw["resource"]
                     _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_dynamic", "reason": uw["reason"]})
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
-                        (scope_id, res_key, sym.symbol_key, prov),
-                    )
+                    store.put_dep(scope_id, res_key, sym.symbol_key, "unresolved_writer", "unknown", prov)
 
                 for rkey in sym.state_reads:
                     _ensure_resource_node(store, scope_id, rkey, {"kind": "state_field"})
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'reads', 'exact', ?)",
-                        (scope_id, sym.symbol_key, rkey, prov),
-                    )
+                    store.put_dep(scope_id, sym.symbol_key, rkey, "reads", "exact", prov)
                 for wkey in sym.state_writes:
                     _ensure_resource_node(store, scope_id, wkey, {"kind": "state_field"})
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'writes', 'exact', ?)",
-                        (scope_id, wkey, sym.symbol_key, prov),
-                    )
+                    store.put_dep(scope_id, wkey, sym.symbol_key, "writes", "exact", prov)
 
             # Intra-file call edges (exact only when unambiguous!)
             local_by_qual = {s.qualname: s.symbol_key for s in fx.symbols}
@@ -499,30 +449,18 @@ def _install_python_extract(store: V2Store, scope_id: str, fx: effects.FileExtra
                 short = cname.split(".")[-1]
                 targets = local_by_name.get(short, [])
                 if len(targets) == 1 and targets[0] != sym.symbol_key:
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'calls', 'exact', ?)",
-                        (scope_id, sym.symbol_key, targets[0], prov),
-                    )
+                    store.put_dep(scope_id, sym.symbol_key, targets[0], "calls", "exact", prov)
                     # RT6-C10: Instantiating a local class links to `__init__`/`__enter__`/`__exit__`/`__call__`!
                     if local_kind_by_key.get(targets[0]) == "class":
                         cls_qn = targets[0].split("::", 1)[1]
                         for dunder in ("__init__", "__enter__", "__exit__", "__call__"):
                             dk = local_by_qual.get(f"{cls_qn}.{dunder}")
                             if dk and dk != sym.symbol_key:
-                                store.conn.execute(
-                                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                    "VALUES (?, ?, ?, 'calls', 'possible', ?)",
-                                    (scope_id, sym.symbol_key, dk, prov),
-                                )
+                                store.put_dep(scope_id, sym.symbol_key, dk, "calls", "possible", prov)
                 elif len(targets) > 1:
                     for tgt in targets:
                         if tgt != sym.symbol_key:
-                            store.conn.execute(
-                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                "VALUES (?, ?, ?, 'calls', 'possible', ?)",
-                                (scope_id, sym.symbol_key, tgt, prov),
-                            )
+                            store.put_dep(scope_id, sym.symbol_key, tgt, "calls", "possible", prov)
             # RT6-C12: Intra-file callback/dispatch table references (`HANDLERS = {"go": inner_write}`)!
             for rname in sym.referenced_names:
                 if "." in rname:
@@ -680,6 +618,16 @@ def link_cross_file_calls(
                     return found
         return None
 
+    def _resolve_via_module(dotted: str, mod_alias: dict[str, str]) -> Optional[str]:
+        """Resolve `pkg.mod.name`, trying the longest imported module prefix first."""
+        parts = dotted.split(".")
+        for i in range(len(parts) - 1, 0, -1):
+            mod_file = mod_alias.get(".".join(parts[:i]))
+            target = _resolve_exported_symbol(mod_file, ".".join(parts[i:]), set()) if mod_file else None
+            if target:
+                return target
+        return None
+
     # RT6-C12: Recursive aliased submodule re-export resolver (`from . import db as sub_alias` in `pkg/__init__.py`)!
     def _resolve_exported_module(file_path: str, name: str, seen: set[tuple[str, str]]) -> Optional[str]:
         if (file_path, name) in seen:
@@ -741,17 +689,9 @@ def link_cross_file_calls(
                         "DELETE FROM dep WHERE scope_id = ? AND dependent = ? AND dependency = ? AND role = ?",
                         (scope_id, pr["dependent"], dep_k, pr["role"]),
                     )
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'binds', 'exact', ?)",
-                        (scope_id, pr["dependent"], tgt_sk, pr["provenance"]),
-                    )
+                    store.put_dep(scope_id, pr["dependent"], tgt_sk, "binds", "exact", pr["provenance"])
                     fp = tgt_sk.removeprefix("symbol:").split("::", 1)[0]
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                        (scope_id, pr["dependent"], f"file:{fp}", pr["provenance"]),
-                    )
+                    store.put_dep(scope_id, pr["dependent"], f"file:{fp}", "binds_file", "exact", pr["provenance"])
             elif dep_k.startswith("file:"):
                 if dep_k.removeprefix("file:") in all_indexed_files:
                     store.conn.execute(
@@ -900,6 +840,15 @@ def link_cross_file_calls(
                             imported_class_methods.setdefault(m_nm, []).append(sk_c)
 
             for sym_key, calls, refs, sym_qn in sym_calls_by_file.get(rel_path, []):
+                def _link_call(target: str, resolution: str) -> None:
+                    nonlocal added
+                    if target == sym_key:
+                        return
+                    store.put_dep(scope_id, sym_key, target, "calls", resolution, prov)
+                    added += 1
+                    if caller_is_prod:
+                        called_fixture_or_example_syms.add(target)
+
                 # C4-18 & C-R5-06: Value-referenced imported symbols — BOTH bare (`hold`) AND module-qualified
                 # (`db.hold`, `@auth.require_auth`)!
                 for rname in refs:
@@ -907,27 +856,12 @@ def link_cross_file_calls(
                     if rname in direct_alias:
                         tgt_ref = direct_alias[rname]
                     elif "." in rname:
-                        rparts = rname.split(".")
-                        for split_i in range(len(rparts) - 1, 0, -1):
-                            mp = ".".join(rparts[:split_i])
-                            tl = ".".join(rparts[split_i:])
-                            if mp in mod_alias:
-                                tgt_ref = _resolve_exported_symbol(mod_alias[mp], tl, set())
-                                if tgt_ref:
-                                    break
-                    if tgt_ref and tgt_ref != sym_key:
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'calls', 'possible', ?)",
-                            (scope_id, sym_key, tgt_ref, prov),
-                        )
-                        added += 1
-                        if caller_is_prod:
-                            called_fixture_or_example_syms.add(tgt_ref)
+                        tgt_ref = _resolve_via_module(rname, mod_alias)
+                    if tgt_ref:
+                        _link_call(tgt_ref, "possible")
 
                 for cname in calls:
                     tgt_key: Optional[str] = None
-                    res_kind = "exact"
                     # C-R5-02: Inherited `self.<alias>(...)` where ancestor class assigned `self.<alias> = conn.execute`!
                     if cname.startswith("self.") and "." in sym_qn and caller_is_prod:
                         enclosing_cls = sym_qn.rsplit(".", 1)[0]
@@ -935,10 +869,8 @@ def link_cross_file_calls(
                         for anc_cls in _ancestor_classes(rel_path, enclosing_cls):
                             if attr_called in class_exec_aliases_by_name.get(anc_cls, set()):
                                 _ensure_resource_node(store, scope_id, "field:sql.dynamic", {"kind": "sql_dynamic", "reason": "inherited_self_exec_alias"})
-                                store.conn.execute(
-                                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                    "VALUES (?, 'field:sql.dynamic', ?, 'unresolved_writer', 'unknown', ?)",
-                                    (scope_id, sym_key, prov),
+                                store.put_dep(
+                                    scope_id, "field:sql.dynamic", sym_key, "unresolved_writer", "unknown", prov,
                                 )
                                 break
                     # C4-19: `super().hold(...)` -> resolve against ancestor base classes of enclosing class!
@@ -947,51 +879,21 @@ def link_cross_file_calls(
                         meth_nm = cname.split(".", 1)[1]
                         for anc_cls in _ancestor_classes(rel_path, enclosing_cls):
                             for base_sk in class_methods_by_name.get(anc_cls, {}).get(meth_nm, []):
-                                if base_sk != sym_key:
-                                    store.conn.execute(
-                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                        "VALUES (?, ?, ?, 'calls', 'exact', ?)",
-                                        (scope_id, sym_key, base_sk, prov),
-                                    )
-                                    added += 1
-                                    if caller_is_prod:
-                                        called_fixture_or_example_syms.add(base_sk)
+                                _link_call(base_sk, "exact")
                         continue
                     if cname in direct_alias:
                         tgt_key = direct_alias[cname]
                     elif "." in cname:
                         parts = cname.split(".")
-                        for split_i in range(len(parts) - 1, 0, -1):
-                            mod_prefix = ".".join(parts[:split_i])
-                            tail = ".".join(parts[split_i:])
-                            if mod_prefix in mod_alias:
-                                tgt_f = mod_alias[mod_prefix]
-                                tgt_key = _resolve_exported_symbol(tgt_f, tail, set())
-                                if tgt_key:
-                                    break
+                        tgt_key = _resolve_via_module(cname, mod_alias)
                         # C-R7 & C4-19: Instance method call `svc.do_hold` matching imported class method
                         if tgt_key is None and len(parts) == 2 and parts[1] in imported_class_methods:
                             cands = imported_class_methods[parts[1]]
                             for cand_sk in cands:
-                                if cand_sk != sym_key:
-                                    store.conn.execute(
-                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                        "VALUES (?, ?, ?, 'calls', 'possible', ?)",
-                                        (scope_id, sym_key, cand_sk, prov),
-                                    )
-                                    added += 1
-                                    if caller_is_prod:
-                                        called_fixture_or_example_syms.add(cand_sk)
+                                _link_call(cand_sk, "possible")
                             continue
                     if tgt_key and tgt_key != sym_key:
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'calls', ?, ?)",
-                            (scope_id, sym_key, tgt_key, res_kind, prov),
-                        )
-                        added += 1
-                        if caller_is_prod:
-                            called_fixture_or_example_syms.add(tgt_key)
+                        _link_call(tgt_key, "exact")
                         # RT6-C10: When calling/instantiating an imported class (`with PoolGuard(conn):` or
                         # `u = PoolUpdater(conn); u()`), link `__init__`, `__enter__`, `__exit__`, `__call__`!
                         tgt_info = sym_facts_by_key.get(tgt_key)
@@ -1002,15 +904,7 @@ def link_cross_file_calls(
                             for c_nm in cls_chain:
                                 for dunder in ("__init__", "__enter__", "__exit__", "__call__"):
                                     for d_sk in class_methods_by_name.get(c_nm, {}).get(dunder, []):
-                                        if d_sk != sym_key:
-                                            store.conn.execute(
-                                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                                "VALUES (?, ?, ?, 'calls', 'possible', ?)",
-                                                (scope_id, sym_key, d_sk, prov),
-                                            )
-                                            added += 1
-                                            if caller_is_prod:
-                                                called_fixture_or_example_syms.add(d_sk)
+                                        _link_call(d_sk, "possible")
 
         # C4-21: If a production `source` file imports/calls a symbol in an `example`/`fixture` file,
         # emit that symbol's resource `writes` / `unresolved_writer` edges so it is never silently blind!
@@ -1026,26 +920,14 @@ def link_cross_file_calls(
                 if eff.get("kind") == "write" and eff.get("table"):
                     res_key = f"field:sql.{eff['table']}"
                     _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_table", "table": eff["table"]})
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, 'writes', ?, ?)",
-                        (scope_id, res_key, tgt_sk, eff.get("resolution", "exact"), tprov),
-                    )
+                    store.put_dep(scope_id, res_key, tgt_sk, "writes", eff.get("resolution", "exact"), tprov)
             for uw in tfacts.get("unresolved_writers") or []:
                 res_key = uw["resource"]
                 _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_dynamic", "reason": uw["reason"]})
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
-                    (scope_id, res_key, tgt_sk, tprov),
-                )
+                store.put_dep(scope_id, res_key, tgt_sk, "unresolved_writer", "unknown", tprov)
             for wkey in tfacts.get("state_writes") or []:
                 _ensure_resource_node(store, scope_id, wkey, {"kind": "state_field"})
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'writes', 'exact', ?)",
-                    (scope_id, wkey, tgt_sk, tprov),
-                )
+                store.put_dep(scope_id, wkey, tgt_sk, "writes", "exact", tprov)
 
         # C07, C-R3, P-A05c & C4-07: Bidirectional + sibling-mixin class inheritance propagation!
         # Group methods by simple class name across files so ancestor/mixin writes propagate cleanly.
@@ -1067,11 +949,7 @@ def link_cross_file_calls(
                         for anc in ancestor_names:
                             anc_key = f"field:attr.{anc}.{attr}"
                             _ensure_resource_node(store, scope_id, anc_key, {"kind": "state_field"})
-                            store.conn.execute(
-                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                "VALUES (?, ?, ?, 'writes', 'exact', ?)",
-                                (scope_id, anc_key, sym_key, prov),
-                            )
+                            store.put_dep(scope_id, anc_key, sym_key, "writes", "exact", prov)
             # C-R5-04 & RT6-A09: Subclass class-body default overrides (`class AdminPool(Pool): pending = 10`
             # OR `class ZeroCapPool(BasePool): capacity = 0` when ancestor had a different default!) ->
             # flag ancestor `field:attr.<Anc>.<attr>` as an unresolved/overriding writer!
@@ -1084,11 +962,7 @@ def link_cross_file_calls(
                         if dval != 0 or differs_from_anc:
                             anc_key = f"field:attr.{anc}.{attr_nm}"
                             _ensure_resource_node(store, scope_id, anc_key, {"kind": "state_field"})
-                            store.conn.execute(
-                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
-                                (scope_id, anc_key, sub_cls_sk, prov),
-                            )
+                            store.put_dep(scope_id, anc_key, sub_cls_sk, "unresolved_writer", "unknown", prov)
             # RT6-A05 / RT6-C04: Propagate inherited `@property`/`@setter` descriptors along class hierarchy!
             for anc in ancestor_names:
                 anc_prop_entry = class_props_by_name.get(anc)
@@ -1097,11 +971,7 @@ def link_cross_file_calls(
                     for pattr in anc_props:
                         sub_pkey = f"field:attr.{sub_cls}.{pattr}"
                         _ensure_resource_node(store, scope_id, sub_pkey, {"kind": "state_field"})
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
-                            (scope_id, sub_pkey, anc_prop_sk, prov),
-                        )
+                        store.put_dep(scope_id, sub_pkey, anc_prop_sk, "unresolved_writer", "unknown", prov)
             sub_prop_entry = class_props_by_name.get(sub_cls)
             if sub_prop_entry:
                 sub_prop_sk, sub_props = sub_prop_entry
@@ -1109,11 +979,7 @@ def link_cross_file_calls(
                     for anc in ancestor_names:
                         anc_pkey = f"field:attr.{anc}.{pattr}"
                         _ensure_resource_node(store, scope_id, anc_pkey, {"kind": "state_field"})
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'unresolved_writer', 'unknown', ?)",
-                            (scope_id, anc_pkey, sub_prop_sk, prov),
-                        )
+                        store.put_dep(scope_id, anc_pkey, sub_prop_sk, "unresolved_writer", "unknown", prov)
             # 2) P-A05c: Ancestor writes -> Subclass fields (catches `BasePool.bypass_confirm` mutating
             #    an attribute `ChildPool.hold` only reads!)
             # 3) C4-07: Sibling-base mixin writes (`class AdminPool(BumpMixin, Pool): pass`) -> co-inherited
@@ -1128,23 +994,24 @@ def link_cross_file_calls(
                         # Downward to subclass
                         sub_key = f"field:attr.{sub_cls}.{attr}"
                         _ensure_resource_node(store, scope_id, sub_key, {"kind": "state_field"})
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'writes', 'exact', ?)",
-                            (scope_id, sub_key, anc_sym_key, f"index:{anc_path}"),
-                        )
+                        store.put_dep(scope_id, sub_key, anc_sym_key, "writes", "exact", f"index:{anc_path}")
                         # Crosswise to co-inherited sibling bases (mixins!)
                         for sib in ancestor_names:
                             if sib == anc:
                                 continue
                             sib_key = f"field:attr.{sib}.{attr}"
                             _ensure_resource_node(store, scope_id, sib_key, {"kind": "state_field"})
-                            store.conn.execute(
-                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                "VALUES (?, ?, ?, 'writes', 'exact', ?)",
-                                (scope_id, sib_key, anc_sym_key, f"index:{anc_path}"),
-                            )
+                            store.put_dep(scope_id, sib_key, anc_sym_key, "writes", "exact", f"index:{anc_path}")
     return added
+
+
+def _put_unresolved_table_writers(
+    store: V2Store, scope_id: str, tables: Iterable[str], file_key: str, prov: str
+) -> None:
+    for tbl in sorted(tables):
+        res_key = f"field:sql.{tbl}"
+        _ensure_resource_node(store, scope_id, res_key, {"kind": "sql_table", "table": tbl})
+        store.put_dep(scope_id, res_key, file_key, "unresolved_writer", "unknown", prov)
 
 
 def _ensure_resource_node(store: V2Store, scope_id: str, key: str, facts: dict[str, Any]) -> None:

@@ -102,96 +102,40 @@ def _extract_columns(expr: str) -> list[str]:
     return cols
 
 
+# One quoted span. `''` / `""` escapes scan as two adjacent spans; an unterminated quote runs to the end.
+SQL_QUOTED = r"'[^']*(?:'|\Z)|\"[^\"]*(?:\"|\Z)"
+_SQL_COMMENT_SCAN_RE = re.compile(SQL_QUOTED + r"|--[^\n]*(?:\n|\Z)|/\*.*?(?:\*/|\Z)", re.DOTALL)
+_SQL_SPLIT_RE = re.compile(SQL_QUOTED + r"|;")
+
+
 def _strip_sql_comments(sql_text: str) -> str:
     """Remove -- line comments and /* ... */ block comments outside quotes."""
-    out: list[str] = []
-    i = 0
-    n = len(sql_text)
-    in_sq = False
-    in_dq = False
-    while i < n:
-        ch = sql_text[i]
-        if in_sq:
-            out.append(ch)
-            if ch == "'":
-                if i + 1 < n and sql_text[i + 1] == "'":
-                    out.append("'")
-                    i += 2
-                    continue
-                in_sq = False
-            i += 1
-        elif in_dq:
-            out.append(ch)
-            if ch == '"':
-                in_dq = False
-            i += 1
-        elif ch == "'":
-            in_sq = True
-            out.append(ch)
-            i += 1
-        elif ch == '"':
-            in_dq = True
-            out.append(ch)
-            i += 1
-        elif ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
-            nl = sql_text.find("\n", i + 2)
-            if nl == -1:
-                break
-            out.append(" ")
-            i = nl + 1
-        elif ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
-            end = sql_text.find("*/", i + 2)
-            if end == -1:
-                break
-            out.append(" ")
-            i = end + 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
+    return _SQL_COMMENT_SCAN_RE.sub(lambda m: m[0] if m[0][0] in "'\"" else " ", sql_text)
+
+
+def split_top_level(text: str, token_re: re.Pattern[str], sep: str) -> list[str]:
+    """Split `text` on `sep` at parenthesis depth 0. `token_re` must match quoted spans, `sep`, and any parens."""
+    parts: list[str] = []
+    start = depth = 0
+    for m in token_re.finditer(text):
+        tok = m[0]
+        if tok == "(":
+            depth += 1
+        elif tok == ")":
+            depth = max(0, depth - 1)
+        elif tok == sep and depth == 0:
+            parts.append(text[start : m.start()])
+            start = m.end()
+    parts.append(text[start:])
+    return [p.strip() for p in parts if p.strip()]
 
 
 def split_sql_statements(sql_text: str) -> list[str]:
     """Split semicolon-delimited SQL statements cleanly without breaking quoted strings."""
-    cleaned = _strip_sql_comments(sql_text or "")
-    stmts: list[str] = []
-    buf: list[str] = []
-    in_sq = False
-    in_dq = False
-    i = 0
-    n = len(cleaned)
-    while i < n:
-        ch = cleaned[i]
-        if in_sq:
-            buf.append(ch)
-            if ch == "'":
-                if i + 1 < n and cleaned[i + 1] == "'":
-                    buf.append("'")
-                    i += 2
-                    continue
-                in_sq = False
-        elif in_dq:
-            buf.append(ch)
-            if ch == '"':
-                in_dq = False
-        elif ch == "'":
-            in_sq = True
-            buf.append(ch)
-        elif ch == '"':
-            in_dq = True
-            buf.append(ch)
-        elif ch == ";":
-            part = " ".join("".join(buf).strip().split())
-            if part:
-                stmts.append(part)
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    tail = " ".join("".join(buf).strip().split())
-    if tail:
-        stmts.append(tail)
-    return stmts
+    return [
+        " ".join(part.split())
+        for part in split_top_level(_strip_sql_comments(sql_text or ""), _SQL_SPLIT_RE, ";")
+    ]
 
 
 def parse_literal_sql(sql_text: str) -> Optional[dict[str, Any]]:
@@ -799,6 +743,10 @@ def _extract_param_defaults(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[
     return defaults_map
 
 
+def _body_without_docstring(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.stmt]:
+    return list(fn.body[1:] if ast.get_docstring(fn, clean=False) is not None else fn.body)
+
+
 def _extract_init_attr_values(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, Any]:
     """Extract constant attribute initializers (`self.pending = 0`, `self.capacity = 5`) from `__init__` (RT6-A06 / RT7-A01).
 
@@ -806,14 +754,7 @@ def _extract_init_attr_values(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dic
     non-constant RHS marks `__UNSAFE_INIT__` so synthesis refuses soundly instead of dropping mutations!
     """
     vals: dict[str, Any] = {}
-    body = list(fn.body)
-    if (
-        body
-        and isinstance(body[0], ast.Expr)
-        and isinstance(body[0].value, ast.Constant)
-        and isinstance(body[0].value.value, str)
-    ):
-        body = body[1:]
+    body = _body_without_docstring(fn)
     for st in body:
         if isinstance(st, ast.Pass):
             continue
@@ -882,14 +823,7 @@ def _extract_guarded_transition(
     params = [a for a in raw_params if a not in ("self", "cls")]
     param_defaults = _extract_param_defaults(fn)
 
-    body = list(fn.body)
-    if (
-        body
-        and isinstance(body[0], ast.Expr)
-        and isinstance(body[0].value, ast.Constant)
-        and isinstance(body[0].value.value, str)
-    ):
-        body = body[1:]
+    body = _body_without_docstring(fn)
     if not body:
         return None
 
@@ -1081,14 +1015,7 @@ def _is_pure_passthrough_wrapper(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> 
             return False
     if fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg:
         return False
-    body = list(fn.body)
-    if (
-        body
-        and isinstance(body[0], ast.Expr)
-        and isinstance(body[0].value, ast.Constant)
-        and isinstance(body[0].value.value, str)
-    ):
-        body = body[1:]
+    body = _body_without_docstring(fn)
     # Unwrap a single `with tx:` wrapper if present
     while len(body) == 1 and isinstance(body[0], (ast.With, ast.AsyncWith)):
         body = list(body[0].body)
@@ -1908,6 +1835,15 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
                             if _inspect_indirect_sql_arg(kw.value, expr, shadowed):
                                 break
 
+        def _absorb_scan(inner: tuple[Any, ...]) -> None:
+            """Merge a nested function/class scan (its await/transaction flags stay local to it)."""
+            for dst, found in ((calls, inner[0]), (referenced_names, inner[1]), (state_reads, inner[2])):
+                dst.extend(x for x in found if x not in dst)
+            for wkey in inner[3]:
+                _add_write(wkey)
+            sql_effects.extend(inner[4])
+            unresolved_writers.extend(inner[5])
+
         def _walk_stmt(stmt: ast.AST, in_branch: bool = False) -> None:
             nonlocal has_await, saw_read_before_await, saw_write_after_await, in_tx, ever_in_tx
 
@@ -1915,52 +1851,26 @@ def extract_python_file(rel_path: str, source: str, file_role: str, digest: str)
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if skip_top_defs:
                     return
-                n_calls, n_refs, n_sr, n_sw, n_sql, n_uw, n_aw, n_rba, n_waa, _ = _scan_stmts(
+                _absorb_scan(_scan_stmts(
                     list(stmt.body),
                     class_name=class_name,
                     owner_qual=f"{owner_qual}.{stmt.name}",
                     initial_strs={k: v for k, v in local_strs.items() if k not in {a.arg for a in stmt.args.args}},
                     default_line=stmt.lineno,
                     initial_self_exec_aliases=self_exec_aliases,
-                )
-                for x in n_calls:
-                    if x not in calls:
-                        calls.append(x)
-                for x in n_refs:
-                    if x not in referenced_names:
-                        referenced_names.append(x)
-                for x in n_sr:
-                    if x not in state_reads:
-                        state_reads.append(x)
-                for x in n_sw:
-                    _add_write(x)
-                sql_effects.extend(n_sql)
-                unresolved_writers.extend(n_uw)
+                ))
                 return
 
             if isinstance(stmt, ast.ClassDef):
                 if skip_top_defs:
                     return
-                c_calls, c_refs, c_sr, c_sw, c_sql, c_uw, _, _, _, _ = _scan_stmts(
+                _absorb_scan(_scan_stmts(
                     list(stmt.body),
                     class_name=stmt.name,
                     owner_qual=f"{owner_qual}.{stmt.name}",
                     initial_strs=dict(local_strs),
                     default_line=stmt.lineno,
-                )
-                for x in c_calls:
-                    if x not in calls:
-                        calls.append(x)
-                for x in c_refs:
-                    if x not in referenced_names:
-                        referenced_names.append(x)
-                for x in c_sr:
-                    if x not in state_reads:
-                        state_reads.append(x)
-                for x in c_sw:
-                    _add_write(x)
-                sql_effects.extend(c_sql)
-                unresolved_writers.extend(c_uw)
+                ))
                 return
 
             if isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -2454,9 +2364,3 @@ def _iter_shallow_exprs_with_shadow(
             yield cur, shadowed
 
     yield from _walk(node, frozenset(), yield_root)
-
-
-def _iter_shallow_exprs(stmt: ast.AST, *, include_lambdas: bool = False):
-    """Yield expression nodes inside `stmt` in post-order without descending into nested statement blocks."""
-    for expr, _ in _iter_shallow_exprs_with_shadow(stmt, include_lambdas=include_lambdas, yield_root=False):
-        yield expr

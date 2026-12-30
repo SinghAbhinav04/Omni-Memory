@@ -284,17 +284,7 @@ def _resolve_cli_file_path(raw_path: Optional[str], invoke_dir: Path, repo_root:
     """Resolve a user-supplied `--file` path relative to `invoke_dir` (cwd / `--repo` subdir) first (RT6-C07)."""
     if not raw_path:
         return None
-    p = Path(raw_path)
-    if not p.is_absolute() and invoke_dir.resolve() != repo_root.resolve():
-        sub_norm = gitmeta.normalize_rel_path(str(invoke_dir / raw_path), repo_root)
-        root_norm = gitmeta.normalize_rel_path(raw_path, repo_root)
-        if sub_norm and (repo_root / sub_norm).exists():
-            return sub_norm
-        if root_norm and (repo_root / root_norm).exists():
-            return root_norm
-        if sub_norm:
-            return sub_norm
-    return gitmeta.normalize_rel_path(raw_path, repo_root) or raw_path
+    return gitmeta.resolve_rel_path(raw_path, repo_root, invoke_dir) or raw_path
 
 
 def _resolve_cli_symbol(raw_sym: Optional[str], invoke_dir: Path, repo_root: Path) -> Optional[str]:
@@ -313,7 +303,6 @@ def _resolve_cli_symbol(raw_sym: Optional[str], invoke_dir: Path, repo_root: Pat
 def _cmd_context(args: argparse.Namespace) -> int:
     from . import context, worker as worker_mod
 
-    t0 = time.monotonic()
     invoke_dir = Path(args.repo).resolve() if getattr(args, "repo", None) else Path.cwd()
     # Fast-path warm context pull ONLY for pure file-focused pulls (C20)
     use_fast = bool(args.file) and not args.receipt and not args.export and not args.claim and not args.cursor

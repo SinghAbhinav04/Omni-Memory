@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -74,23 +73,6 @@ def parse_apply_patch_paths(command_text: str) -> list[str]:
     return found
 
 
-def _resolve_hook_path(raw_path: str, repo_root: Path, invoke_dir: Optional[Path] = None) -> Optional[str]:
-    """Resolve a relative hook path against `invoke_dir` first when invoked from a subdirectory (RT6-C07)."""
-    if not raw_path:
-        return None
-    p = Path(raw_path)
-    if not p.is_absolute() and invoke_dir is not None and invoke_dir.resolve() != repo_root.resolve():
-        sub_norm = gitmeta.normalize_rel_path(str(invoke_dir / raw_path), repo_root)
-        root_norm = gitmeta.normalize_rel_path(raw_path, repo_root)
-        if sub_norm and (repo_root / sub_norm).exists():
-            return sub_norm
-        if root_norm and (repo_root / root_norm).exists():
-            return root_norm
-        if sub_norm:
-            return sub_norm
-    return gitmeta.normalize_rel_path(raw_path, repo_root)
-
-
 _NON_CODE_SHELL_EXTS = frozenset({
     ".db", ".sqlite", ".sqlite3", ".wal", ".shm", ".pyc", ".pyo", ".so", ".dylib",
     ".bin", ".png", ".jpg", ".jpeg", ".gif", ".pdf", ".zip", ".gz", ".tar",
@@ -114,7 +96,7 @@ def _extract_shell_candidate_paths(command: str, repo_root: Path, invoke_dir: Op
             continue
         if Path(cleaned).suffix.lower() in _NON_CODE_SHELL_EXTS:
             continue
-        norm = _resolve_hook_path(cleaned, repo_root, invoke_dir)
+        norm = gitmeta.resolve_rel_path(cleaned, repo_root, invoke_dir)
         if norm and (repo_root / norm).is_file() and norm not in cands:
             cands.append(norm)
     return cands
@@ -225,6 +207,37 @@ def decode_codex_payload(event_hint: str, raw: dict[str, Any]) -> dict[str, Any]
     return _decode_host_payload("codex", event_hint, raw)
 
 
+def _record_delivery(store: V2Store, scope: Scope, session_id: str, target_key: str, ctx: dict[str, Any]) -> bool:
+    """Remember what this session was shown for `target_key`; False when it already saw exactly this."""
+    # C4-22b: Include `overflow_count` and receipt `applicable_signature` in dedup signature so newly
+    # added overflow rules are never silently suppressed!
+    receipt = store.get_receipt(ctx["receipt"], kind="receipt") if ctx.get("receipt") else None
+    digest = sha256_text(
+        canonical_json({
+            "snapshot": scope.snapshot,
+            "items": [(it["claim_id"], it["version"], it["state"], it.get("evidence_summary")) for it in ctx["items"]],
+            "overflow_count": ctx.get("overflow_count", 0),
+            "applicable_signature": receipt["payload"].get("applicable_signature") if receipt else None,
+            "gaps": ctx["gaps"],
+        })
+    )
+    prev = store.conn.execute(
+        "SELECT delivery_digest FROM hook_delivery WHERE scope_id = ? AND session_id = ? AND target_key = ?",
+        (scope.id, session_id, target_key),
+    ).fetchone()
+    if prev is not None and prev["delivery_digest"] == digest:
+        return False
+    with store.transaction():
+        store.conn.execute(
+            "INSERT INTO hook_delivery(scope_id, session_id, target_key, delivery_digest, delivered_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(scope_id, session_id, target_key) DO UPDATE SET "
+            "delivery_digest=excluded.delivery_digest, delivered_at=excluded.delivered_at",
+            (scope.id, session_id, target_key, digest, now_ms()),
+        )
+    return True
+
+
 def process_host_event(
     store: V2Store,
     scope: Scope,
@@ -285,7 +298,7 @@ def process_host_event(
 
     if kind == "pre_edit":
         norm_paths = [
-            p for p in (_resolve_hook_path(x, repo_root, invoke_dir) for x in event.get("paths") or [])
+            p for p in (gitmeta.resolve_rel_path(x, repo_root, invoke_dir) for x in event.get("paths") or [])
             if p
         ]
         cmd_str = str(event.get("command") or "")
@@ -336,34 +349,11 @@ def process_host_event(
             if reconcile_gap and reconcile_gap not in ctx["gaps"]:
                 ctx["gaps"].append(reconcile_gap)
             # RT7-C09: Enforce per-session `hook_delivery` deduplication for `<shell>` Bash fallback too!
-            rcpt_obj = store.get_receipt(ctx["receipt"], kind="receipt") if ctx.get("receipt") else None
-            app_sig = rcpt_obj["payload"].get("applicable_signature") if rcpt_obj else None
-            shell_target_key = f"shell:{sha256_text(cmd_str)[:16]}"
-            shell_sig = sha256_text(
-                canonical_json({
-                    "snapshot": scope.snapshot,
-                    "items": [(it["claim_id"], it["version"], it["state"], it.get("evidence_summary")) for it in ctx["items"]],
-                    "overflow_count": ctx.get("overflow_count", 0),
-                    "applicable_signature": app_sig,
-                    "gaps": ctx["gaps"],
-                })
-            )
-            prev_sh = store.conn.execute(
-                "SELECT delivery_digest FROM hook_delivery WHERE scope_id = ? AND session_id = ? AND target_key = ?",
-                (scope.id, session_id, shell_target_key),
-            ).fetchone()
-            if prev_sh is not None and prev_sh["delivery_digest"] == shell_sig:
-                skipped_dedup.append("<shell>")
-            elif ctx["items"] or ctx["gaps"]:
-                with store.transaction():
-                    store.conn.execute(
-                        "INSERT INTO hook_delivery(scope_id, session_id, target_key, delivery_digest, delivered_at) "
-                        "VALUES (?, ?, ?, ?, ?) "
-                        "ON CONFLICT(scope_id, session_id, target_key) DO UPDATE SET "
-                        "delivery_digest=excluded.delivery_digest, delivered_at=excluded.delivered_at",
-                        (scope.id, session_id, shell_target_key, shell_sig, now_ms()),
-                    )
-                delivered_blocks.append({"file": "<shell>", "context": ctx})
+            if ctx["items"] or ctx["gaps"]:
+                if _record_delivery(store, scope, session_id, f"shell:{sha256_text(cmd_str)[:16]}", ctx):
+                    delivered_blocks.append({"file": "<shell>", "context": ctx})
+                else:
+                    skipped_dedup.append("<shell>")
             return {
                 "event": "pre_edit",
                 "host": event["host"],
@@ -387,35 +377,10 @@ def process_host_event(
             )
             if reconcile_gap and reconcile_gap not in ctx["gaps"]:
                 ctx["gaps"].append(reconcile_gap)
-            # C4-22b: Include `overflow_count` and receipt `applicable_signature` in dedup signature so newly
-            # added overflow rules are never silently suppressed!
-            rcpt_obj = store.get_receipt(ctx["receipt"], kind="receipt") if ctx.get("receipt") else None
-            app_sig = rcpt_obj["payload"].get("applicable_signature") if rcpt_obj else None
-            item_sig = sha256_text(
-                canonical_json({
-                    "snapshot": scope.snapshot,
-                    "items": [(it["claim_id"], it["version"], it["state"], it.get("evidence_summary")) for it in ctx["items"]],
-                    "overflow_count": ctx.get("overflow_count", 0),
-                    "applicable_signature": app_sig,
-                    "gaps": ctx["gaps"],
-                })
-            )
-            prev = store.conn.execute(
-                "SELECT delivery_digest FROM hook_delivery WHERE scope_id = ? AND session_id = ? AND target_key = ?",
-                (scope.id, session_id, f"file:{rel}"),
-            ).fetchone()
-            if prev is not None and prev["delivery_digest"] == item_sig:
+            if _record_delivery(store, scope, session_id, f"file:{rel}", ctx):
+                delivered_blocks.append({"file": rel, "context": ctx})
+            else:
                 skipped_dedup.append(rel)
-                continue
-            with store.transaction():
-                store.conn.execute(
-                    "INSERT INTO hook_delivery(scope_id, session_id, target_key, delivery_digest, delivered_at) "
-                    "VALUES (?, ?, ?, ?, ?) "
-                    "ON CONFLICT(scope_id, session_id, target_key) DO UPDATE SET "
-                    "delivery_digest=excluded.delivery_digest, delivered_at=excluded.delivered_at",
-                    (scope.id, session_id, f"file:{rel}", item_sig, now_ms()),
-                )
-            delivered_blocks.append({"file": rel, "context": ctx})
 
         return {
             "event": "pre_edit",
@@ -428,7 +393,7 @@ def process_host_event(
 
     if kind == "post_tool":
         norm_paths = [
-            p for p in (_resolve_hook_path(x, repo_root, invoke_dir) for x in event.get("paths") or [])
+            p for p in (gitmeta.resolve_rel_path(x, repo_root, invoke_dir) for x in event.get("paths") or [])
             if p
         ]
         if event.get("is_write") or event.get("ambiguous_shell"):
@@ -495,46 +460,29 @@ def _invalidate_paths(
 # ── Reversible project-local host adapter installation (Section 8) ──────────
 
 
-def _claude_hooks_config() -> dict[str, Any]:
+def _hooks_for(host: str, events: tuple[str, ...], tool_matcher: str) -> dict[str, Any]:
     return {
-        "SessionStart": [{"hooks": [{"type": "command", "command": "omni-memory hook claude SessionStart"}]}],
-        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "omni-memory hook claude UserPromptSubmit"}]}],
-        "PreToolUse": [
-            {
-                "matcher": "Edit|Write|MultiEdit|Bash",
-                "hooks": [{"type": "command", "command": "omni-memory hook claude PreToolUse"}],
-            }
-        ],
-        "PostToolUse": [
-            {
-                "matcher": "Edit|Write|MultiEdit|Bash",
-                "hooks": [{"type": "command", "command": "omni-memory hook claude PostToolUse"}],
-            }
-        ],
-        "PreCompact": [{"hooks": [{"type": "command", "command": "omni-memory hook claude PreCompact"}]}],
-        "Stop": [{"hooks": [{"type": "command", "command": "omni-memory hook claude Stop"}]}],
+        ev: [{
+            **({"matcher": tool_matcher} if ev.endswith("ToolUse") else {}),
+            "hooks": [{"type": "command", "command": f"omni-memory hook {host} {ev}"}],
+        }]
+        for ev in events
     }
+
+
+def _claude_hooks_config() -> dict[str, Any]:
+    return _hooks_for(
+        "claude",
+        ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PreCompact", "Stop"),
+        "Edit|Write|MultiEdit|Bash",
+    )
 
 
 def _codex_hooks_config() -> dict[str, Any]:
     return {
-        "hooks": {
-            "SessionStart": [{"hooks": [{"type": "command", "command": "omni-memory hook codex SessionStart"}]}],
-            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "omni-memory hook codex UserPromptSubmit"}]}],
-            "PreToolUse": [
-                {
-                    "matcher": "apply_patch|shell",
-                    "hooks": [{"type": "command", "command": "omni-memory hook codex PreToolUse"}],
-                }
-            ],
-            "PostToolUse": [
-                {
-                    "matcher": "apply_patch|shell",
-                    "hooks": [{"type": "command", "command": "omni-memory hook codex PostToolUse"}],
-                }
-            ],
-            "Stop": [{"hooks": [{"type": "command", "command": "omni-memory hook codex Stop"}]}],
-        }
+        "hooks": _hooks_for(
+            "codex", ("SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"), "apply_patch|shell"
+        )
     }
 
 

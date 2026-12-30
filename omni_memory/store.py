@@ -21,7 +21,7 @@ from pathlib import Path
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any, Iterator, Optional
+    from typing import Any, Collection, Iterable, Iterator, Optional
 
 from . import config, gitmeta
 
@@ -459,18 +459,7 @@ class V2Store:
                                 "FROM conflict_pair WHERE scope_id = ? AND resolved = 0",
                                 (sid, parent_sid),
                             )
-                if is_named_branch and cur_origin:
-                    self.conn.execute(
-                        "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (f"scope_branch_origin:{sid}", cur_origin),
-                    )
-                if is_named_branch and cur_head:
-                    self.conn.execute(
-                        "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (f"scope_branch_tip:{sid}", cur_head),
-                    )
+                self._record_branch_position(sid, is_named_branch, cur_origin, cur_head)
                 return Scope(id=sid, worktree=wt, ref=ref, snapshot=snapshot, index_state=index_state)
             new_state = row["index_state"]
             if row["snapshot"] != snapshot:
@@ -480,18 +469,7 @@ class V2Store:
                     "UPDATE scope SET snapshot = ?, index_state = ? WHERE id = ?",
                     (snapshot, new_state, sid),
                 )
-            if is_named_branch and cur_origin:
-                self.conn.execute(
-                    "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (f"scope_branch_origin:{sid}", cur_origin),
-                )
-            if is_named_branch and cur_head:
-                self.conn.execute(
-                    "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (f"scope_branch_tip:{sid}", cur_head),
-                )
+            self._record_branch_position(sid, is_named_branch, cur_origin, cur_head)
             return Scope(
                 id=row["id"],
                 worktree=row["worktree"],
@@ -500,10 +478,15 @@ class V2Store:
                 index_state=new_state,
             )
 
-    def get_scope(self, scope_id: str) -> Optional[Scope]:
-        row = self.conn.execute("SELECT * FROM scope WHERE id = ?", (scope_id,)).fetchone()
-        if row is None:
-            return None
+    def _record_branch_position(
+        self, sid: str, is_named_branch: bool, origin: Optional[str], tip: Optional[str]
+    ) -> None:
+        if is_named_branch and origin:
+            self.set_meta(f"scope_branch_origin:{sid}", origin)
+        if is_named_branch and tip:
+            self.set_meta(f"scope_branch_tip:{sid}", tip)
+
+    def _scope_from_row(self, row: sqlite3.Row) -> Scope:
         return Scope(
             id=row["id"],
             worktree=row["worktree"],
@@ -511,6 +494,10 @@ class V2Store:
             snapshot=row["snapshot"],
             index_state=row["index_state"],
         )
+
+    def get_scope(self, scope_id: str) -> Optional[Scope]:
+        row = self.conn.execute("SELECT * FROM scope WHERE id = ?", (scope_id,)).fetchone()
+        return self._scope_from_row(row) if row is not None else None
 
     def set_scope_state(self, scope_id: str, index_state: str, snapshot: Optional[str] = None) -> None:
         with self.transaction():
@@ -527,16 +514,7 @@ class V2Store:
 
     def list_scopes(self) -> list[Scope]:
         rows = self.conn.execute("SELECT * FROM scope ORDER BY worktree, ref").fetchall()
-        return [
-            Scope(
-                id=r["id"],
-                worktree=r["worktree"],
-                ref=self._strip_epoch_suffix(r["ref"]),
-                snapshot=r["snapshot"],
-                index_state=r["index_state"],
-            )
-            for r in rows
-        ]
+        return [self._scope_from_row(r) for r in rows]
 
     # ── Metadata & telemetry ────────────────────────────────────────────
 
@@ -552,6 +530,94 @@ class V2Store:
     def get_meta(self, key: str, default: Optional[str] = None) -> Optional[str]:
         row = self.conn.execute("SELECT value FROM repo_meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row is not None else default
+
+    # ── Graph & target writes (callers own the transaction) ─────────────
+
+    def put_node(self, scope_id: str, key: str, digest: str, path: Optional[str], facts_json: str) -> None:
+        self.conn.execute(
+            "INSERT INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(scope_id, key) DO UPDATE SET "
+            "digest=excluded.digest, path=excluded.path, facts_json=excluded.facts_json",
+            (scope_id, key, digest, path, facts_json),
+        )
+
+    def put_dep(
+        self, scope_id: str, dependent: str, dependency: str, role: str, resolution: str, provenance: str
+    ) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (scope_id, dependent, dependency, role, resolution, provenance),
+        )
+
+    def call_closure(self, scope_id: str, symbol_keys: Iterable[str]) -> list[str]:
+        """Return `symbol_keys` plus every symbol reachable over outgoing `calls` edges."""
+        found = list(dict.fromkeys(symbol_keys))
+        seen = set(found)
+        for cur in found:  # `found` grows while we walk it (BFS)
+            for row in self.conn.execute(
+                "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? AND role = 'calls'",
+                (scope_id, cur),
+            ).fetchall():
+                callee = row["dependency"]
+                if callee.startswith("symbol:") and callee not in seen:
+                    seen.add(callee)
+                    found.append(callee)
+        return found
+
+    def shared_resources(self, scope_id: str, symbol_keys: Collection[str]) -> set[str]:
+        """Return `field:`/`resource:` keys directly connected to any of `symbol_keys`."""
+        ph = ",".join("?" * len(symbol_keys))
+        rows = self.conn.execute(
+            f"SELECT dependent, dependency FROM dep WHERE scope_id = ? "
+            f"AND (dependent IN ({ph}) OR dependency IN ({ph}))",
+            (scope_id, *symbol_keys, *symbol_keys),
+        ).fetchall()
+        return {
+            ep for r in rows for ep in (r["dependent"], r["dependency"])
+            if ep.startswith(("field:", "resource:"))
+        }
+
+    def put_model_target(
+        self, scope_id: str, claim_id: str, version: int, generation: int, input_key: str,
+        model_digest: str, published: Optional[str] = None,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO target(scope_id, claim_id, version, stage, generation, input_key, model_digest, published) "
+            "VALUES (?, ?, ?, 'model', ?, ?, ?, ?) "
+            "ON CONFLICT(scope_id, claim_id, version, stage) DO UPDATE SET "
+            "generation=excluded.generation, input_key=excluded.input_key, "
+            "model_digest=excluded.model_digest, published=excluded.published",
+            (scope_id, claim_id, version, generation, input_key, model_digest, published),
+        )
+
+    def withdraw_target(self, scope_id: str, claim_id: str, version: int, stage: str) -> None:
+        """Drop the published result and bump the generation so in-flight jobs are rejected."""
+        self.conn.execute(
+            "UPDATE target SET published = NULL, generation = generation + 1 "
+            "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = ?",
+            (scope_id, claim_id, version, stage),
+        )
+
+    def queue_model_job(
+        self, job_id: str, scope_id: str, claim_id: str, version: int, generation: int, input_key: str,
+        payload: dict[str, Any],
+    ) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO job("
+            "id, scope_id, claim_id, version, stage, generation, input_key, payload_json, "
+            "priority, due_at, state, lease_token, lease_until, attempts) "
+            "VALUES (?, ?, ?, ?, 'model', ?, ?, ?, 10, ?, 'queued', NULL, NULL, 0)",
+            (job_id, scope_id, claim_id, version, generation, input_key, canonical_json(payload), now_ms()),
+        )
+
+    def obsolete_pending_jobs(self, scope_id: str, claim_id: str, version: int) -> None:
+        self.conn.execute(
+            "UPDATE job SET state = 'obsolete' "
+            "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model' "
+            "AND state IN ('queued','paused')",
+            (scope_id, claim_id, version),
+        )
 
     def record_budget(
         self,

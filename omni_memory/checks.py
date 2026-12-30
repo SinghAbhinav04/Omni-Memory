@@ -24,7 +24,6 @@ import signal
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -291,6 +290,112 @@ def parse_tlc_output(
     }
 
 
+def _toolchain_unavailable(status: dict[str, Any], **detail: Any) -> dict[str, Any]:
+    return {
+        "verdict": "unknown",
+        "status": "unavailable",
+        "missing_tools": status["missing_tools"],
+        "toolchain": status,
+        "cpu_ms": 0,
+        "witness": None,
+        "detail": {
+            "reason": "local_toolchain_unavailable",
+            "missing_tools": status["missing_tools"],
+            **detail,
+        },
+    }
+
+
+class _TLCRun:
+    """One SANY + TLC session on `spec_name` inside an isolated work dir, sharing a single time budget."""
+
+    def __init__(
+        self,
+        status: dict[str, Any],
+        settings: config.Settings,
+        work: Path,
+        spec_name: str,
+        source_map: dict[str, Any],
+        timeout_s: Optional[int],
+    ) -> None:
+        jtmp = work / "jtmp"
+        jtmp.mkdir()
+        self.status = status
+        self.work = work
+        self.spec_name = spec_name
+        self.source_map = source_map
+        self.budget_s = timeout_s if timeout_s is not None else settings.worker_job_seconds
+        self.total_ms = 0
+        self._env = _restricted_env(jtmp)
+        self._java = [
+            status["java_path"], f"-Xmx{settings.max_heap_mb}m", "-XX:+UseParallelGC",
+            f"-Djava.io.tmpdir={jtmp}", "-cp", status["tla_jar_path"],
+        ]
+
+    def _run(self, args: list[str], timeout_s: int) -> tuple[int, str, bool]:
+        rc, out, timed_out, ms = _run_process_tree(
+            [*self._java, *args], cwd=self.work, env=self._env, timeout_s=timeout_s
+        )
+        self.total_ms += ms
+        return rc, out, timed_out
+
+    def sany_failure(self, **detail: Any) -> Optional[dict[str, Any]]:
+        """Validate syntax & semantics; return the error result, or None when the spec is valid."""
+        rc, out, timed_out = self._run(["tla2sany.SANY", self.spec_name], max(5, self.budget_s))
+        if not timed_out and rc == 0 and "****** SANY" in out and _SANY_ERRORS_RE.search(out) is None:
+            return None
+        return {
+            "verdict": "error",
+            "status": "sany_failed",
+            "toolchain": self.status,
+            "cpu_ms": self.total_ms,
+            "witness": None,
+            "detail": {
+                "sany_ok": False,
+                "sany_rc": rc,
+                "timed_out": timed_out,
+                "sany_tail": "\n".join(out.splitlines()[-20:]),
+                **detail,
+            },
+        }
+
+    def tlc(self, cfg_name: str, *, timeout_s: Optional[int] = None) -> dict[str, Any]:
+        """Run TLC with `cfg_name`, by default within what is left of the budget."""
+        if timeout_s is None:
+            timeout_s = self.budget_s - int(self.total_ms / 1000)
+        rc, out, timed_out = self._run(
+            ["tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning", "-config", cfg_name, self.spec_name],
+            max(2, timeout_s),
+        )
+        return parse_tlc_output(out, rc, timed_out, source_map=self.source_map)
+
+    def reaches(self, cfg_name: str, probe: str) -> bool:
+        """True when TLC violates the `probe` invariant, i.e. the probed step really can happen."""
+        res = self.tlc(cfg_name)
+        return res["verdict"] == "counterexample" and res.get("violated_property") == probe
+
+    def result(self, parsed: dict[str, Any], compiled: tla.CompiledTLA, **detail: Any) -> dict[str, Any]:
+        return {
+            "verdict": parsed["verdict"],
+            "status": parsed["termination"],
+            "toolchain": self.status,
+            "cpu_ms": self.total_ms,
+            "witness": parsed["witness"],
+            "detail": {
+                "sany_ok": True,
+                "states_generated": parsed["states_generated"],
+                "distinct_states": parsed["distinct_states"],
+                "queue_remaining": parsed["queue_remaining"],
+                "depth": parsed["depth"],
+                "violated_property": parsed["violated_property"],
+                "termination": parsed["termination"],
+                "model_digest": compiled.model_digest,
+                "properties": compiled.property_names,
+                **detail,
+            },
+        }
+
+
 def run_compiled_check(
     compiled: tla.CompiledTLA,
     settings: config.Settings,
@@ -301,117 +406,45 @@ def run_compiled_check(
     """Execute SANY + TLC (safety + non-vacuity reachability) in an isolated temp directory."""
     status = toolchain_status(settings)
     if not status["available"]:
-        return {
-            "verdict": "unknown",
-            "status": "unavailable",
-            "missing_tools": status["missing_tools"],
-            "toolchain": status,
-            "cpu_ms": 0,
-            "witness": None,
-            "detail": {
-                "reason": "local_toolchain_unavailable",
-                "missing_tools": status["missing_tools"],
-            },
-        }
-
-    java = status["java_path"]
-    jar = status["tla_jar_path"]
-    budget_s = timeout_s if timeout_s is not None else settings.worker_job_seconds
-    total_ms = 0
+        return _toolchain_unavailable(status)
 
     with tempfile.TemporaryDirectory(prefix="omni-tlc-") as tmp_str:
         work = Path(tmp_str)
-        jtmp = work / "jtmp"
-        jtmp.mkdir()
-        tla_file = work / f"{compiled.module_name}.tla"
-        cfg_file = work / f"{compiled.module_name}.cfg"
-        reach_cfg_file = work / f"{compiled.module_name}_Reach.cfg"
-        tla_file.write_text(compiled.tla_source, encoding="utf-8")
-        cfg_file.write_text(compiled.cfg_source, encoding="utf-8")
-        reach_cfg_file.write_text(compiled.reachability_cfg_source, encoding="utf-8")
+        name = compiled.module_name
 
-        env = _restricted_env(jtmp)
-        jvm_opts = [
-            f"-Xmx{settings.max_heap_mb}m",
-            "-XX:+UseParallelGC",
-            f"-Djava.io.tmpdir={jtmp}",
-        ]
+        def _write(filename: str, text: str) -> str:
+            (work / filename).write_text(text, encoding="utf-8")
+            return filename
+
+        spec = _write(f"{name}.tla", compiled.tla_source)
+        cfg = _write(f"{name}.cfg", compiled.cfg_source)
+        reach_cfg = _write(f"{name}_Reach.cfg", compiled.reachability_cfg_source)
+        run = _TLCRun(status, settings, work, spec, compiled.source_map, timeout_s)
 
         # 1. SANY syntax & semantic validation
-        sany_argv = [java, *jvm_opts, "-cp", jar, "tla2sany.SANY", tla_file.name]
-        s_rc, s_out, s_to, s_ms = _run_process_tree(sany_argv, cwd=work, env=env, timeout_s=max(5, budget_s))
-        total_ms += s_ms
-        sany_ok = (
-            not s_to
-            and s_rc == 0
-            and "****** SANY" in s_out
-            and _SANY_ERRORS_RE.search(s_out) is None
-        )
-        if not sany_ok:
-            return {
-                "verdict": "error",
-                "status": "sany_failed",
-                "toolchain": status,
-                "cpu_ms": total_ms,
-                "witness": None,
-                "detail": {
-                    "sany_ok": False,
-                    "sany_rc": s_rc,
-                    "timed_out": s_to,
-                    "sany_tail": "\n".join(s_out.splitlines()[-20:]),
-                },
-            }
+        failure = run.sany_failure()
+        if failure is not None:
+            return failure
 
         # 2. TLC safety model check
-        rem_s = max(2, budget_s - int(total_ms / 1000))
-        tlc_argv = [
-            java, *jvm_opts, "-cp", jar,
-            "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
-            "-config", cfg_file.name, tla_file.name,
-        ]
-        t_rc, t_out, t_to, t_ms = _run_process_tree(tlc_argv, cwd=work, env=env, timeout_s=rem_s)
-        total_ms += t_ms
-        parsed = parse_tlc_output(t_out, t_rc, t_to, source_map=compiled.source_map)
+        parsed = run.tlc(cfg)
 
         # 3. Positive-control non-vacuity & per-action reachability checks (independent of safety verdict!)
         trigger_reachable: Optional[bool] = None
         dead_actions: list[str] = []
         if check_non_vacuity and parsed["verdict"] == "complete":
-            rem_r = max(2, budget_s - int(total_ms / 1000))
-            r_argv = [
-                java, *jvm_opts, "-cp", jar,
-                "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
-                "-config", reach_cfg_file.name, tla_file.name,
-            ]
-            r_rc, r_out, r_to, r_ms = _run_process_tree(r_argv, cwd=work, env=env, timeout_s=rem_r)
-            total_ms += r_ms
-            r_parsed = parse_tlc_output(r_out, r_rc, r_to, source_map=compiled.source_map)
             # Violation of NoStepReached means at least one action fired -> non-vacuous!
-            trigger_reachable = (
-                r_parsed["verdict"] == "counterexample"
-                and r_parsed.get("violated_property") == "NoStepReached"
-            )
+            trigger_reachable = run.reaches(reach_cfg, "NoStepReached")
             if not trigger_reachable:
                 parsed["verdict"] = "partial"
                 parsed["termination"] = "vacuous_no_step_reachable"
-            elif isinstance(compiled.action_reach_cfgs, dict) and compiled.action_reach_cfgs:
+            elif isinstance(compiled.action_reach_cfgs, dict):
                 # RT6-A02 / RT6-A03: Verify EVERY action in a multi-action model can actually fire within
                 # `steps < max_steps` so a single unrelated firing action can never mask dead/buggy actions!
-                for aname, acfg in compiled.action_reach_cfgs.items():
-                    apath = work / f"{compiled.module_name}_Reach_{aname}.cfg"
-                    apath.write_text(acfg, encoding="utf-8")
-                    rem_a = max(2, budget_s - int(total_ms / 1000))
-                    a_argv = [
-                        java, *jvm_opts, "-cp", jar,
-                        "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
-                        "-config", apath.name, tla_file.name,
-                    ]
-                    a_rc, a_out, a_to, a_ms = _run_process_tree(a_argv, cwd=work, env=env, timeout_s=rem_a)
-                    total_ms += a_ms
-                    a_parsed = parse_tlc_output(a_out, a_rc, a_to, source_map=compiled.source_map)
-                    inv_nm = f"ActionUnreached_{aname}"
-                    if not (a_parsed["verdict"] == "counterexample" and a_parsed.get("violated_property") == inv_nm):
-                        dead_actions.append(aname)
+                dead_actions = [
+                    aname for aname, acfg in compiled.action_reach_cfgs.items()
+                    if not run.reaches(_write(f"{name}_Reach_{aname}.cfg", acfg), f"ActionUnreached_{aname}")
+                ]
                 if dead_actions:
                     parsed["verdict"] = "partial"
                     parsed["termination"] = "dead_action_unreachable"
@@ -421,43 +454,20 @@ def run_compiled_check(
         # Optional canary checks (independent diagnostic reachability)
         canary_results: dict[str, Any] = {}
         for cname, ccfg in compiled.canary_cfgs.items():
-            cpath = work / f"{compiled.module_name}_{cname}.cfg"
-            cpath.write_text(ccfg, encoding="utf-8")
-            c_argv = [
-                java, *jvm_opts, "-cp", jar,
-                "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
-                "-config", cpath.name, tla_file.name,
-            ]
-            c_rc, c_out, c_to, c_ms = _run_process_tree(c_argv, cwd=work, env=env, timeout_s=max(2, budget_s))
-            total_ms += c_ms
-            c_parsed = parse_tlc_output(c_out, c_rc, c_to, source_map=compiled.source_map)
+            c_parsed = run.tlc(_write(f"{name}_{cname}.cfg", ccfg), timeout_s=run.budget_s)
             canary_results[cname] = {
                 "reached": c_parsed["verdict"] == "counterexample" and c_parsed.get("violated_property") == cname,
                 "verdict": c_parsed["verdict"],
             }
 
-        return {
-            "verdict": parsed["verdict"],
-            "status": parsed["termination"],
-            "toolchain": status,
-            "cpu_ms": total_ms,
-            "witness": parsed["witness"],
-            "detail": {
-                "sany_ok": True,
-                "coverage_mode": "full",
-                "trigger_reachable": trigger_reachable,
-                "dead_actions": dead_actions,
-                "states_generated": parsed["states_generated"],
-                "distinct_states": parsed["distinct_states"],
-                "queue_remaining": parsed["queue_remaining"],
-                "depth": parsed["depth"],
-                "violated_property": parsed["violated_property"],
-                "termination": parsed["termination"],
-                "canaries": canary_results,
-                "model_digest": compiled.model_digest,
-                "properties": compiled.property_names,
-            },
-        }
+        return run.result(
+            parsed,
+            compiled,
+            coverage_mode="full",
+            trigger_reachable=trigger_reachable,
+            dead_actions=dead_actions,
+            canaries=canary_results,
+        )
 
 
 def run_focused_check(
@@ -474,96 +484,31 @@ def run_focused_check(
     """
     status = toolchain_status(settings)
     if not status["available"]:
-        return {
-            "verdict": "unknown",
-            "status": "unavailable",
-            "missing_tools": status["missing_tools"],
-            "toolchain": status,
-            "cpu_ms": 0,
-            "witness": None,
-            "detail": {
-                "reason": "local_toolchain_unavailable",
-                "coverage_mode": "focused",
-                "missing_tools": status["missing_tools"],
-            },
-        }
+        return _toolchain_unavailable(status, coverage_mode="focused")
 
-    java = status["java_path"]
-    jar = status["tla_jar_path"]
-    budget_s = timeout_s if timeout_s is not None else settings.worker_job_seconds
-    total_ms = 0
     wrap_mod = wrapper["wrapper_module"]
-
     with tempfile.TemporaryDirectory(prefix="omni-tlc-focused-") as tmp_str:
         work = Path(tmp_str)
-        jtmp = work / "jtmp"
-        jtmp.mkdir()
         (work / f"{base_compiled.module_name}.tla").write_text(base_compiled.tla_source, encoding="utf-8")
-        wrap_tla = work / f"{wrap_mod}.tla"
-        wrap_cfg = work / f"{wrap_mod}.cfg"
-        wrap_reach_cfg = work / f"{wrap_mod}_Reach.cfg"
-        wrap_tla.write_text(wrapper["wrapper_tla"], encoding="utf-8")
-        wrap_cfg.write_text(wrapper["wrapper_cfg"], encoding="utf-8")
+        (work / f"{wrap_mod}.tla").write_text(wrapper["wrapper_tla"], encoding="utf-8")
+        (work / f"{wrap_mod}.cfg").write_text(wrapper["wrapper_cfg"], encoding="utf-8")
         # Build reachability config on FocusedSpec
         reach_lines = [
             ln for ln in wrapper["wrapper_cfg"].splitlines() if not ln.startswith("INVARIANTS ")
         ]
         reach_lines.append("INVARIANTS TypeOK NoStepReached")
-        wrap_reach_cfg.write_text("\n".join(reach_lines) + "\n", encoding="utf-8")
-
-        env = _restricted_env(jtmp)
-        jvm_opts = [f"-Xmx{settings.max_heap_mb}m", "-XX:+UseParallelGC", f"-Djava.io.tmpdir={jtmp}"]
+        (work / f"{wrap_mod}_Reach.cfg").write_text("\n".join(reach_lines) + "\n", encoding="utf-8")
 
         # SANY checks the focused wrapper (which EXTENDS the canonical base module)
-        sany_argv = [java, *jvm_opts, "-cp", jar, "tla2sany.SANY", wrap_tla.name]
-        s_rc, s_out, s_to, s_ms = _run_process_tree(sany_argv, cwd=work, env=env, timeout_s=max(5, budget_s))
-        total_ms += s_ms
-        sany_ok = (
-            not s_to
-            and s_rc == 0
-            and "****** SANY" in s_out
-            and _SANY_ERRORS_RE.search(s_out) is None
-        )
-        if not sany_ok:
-            return {
-                "verdict": "error",
-                "status": "sany_failed",
-                "toolchain": status,
-                "cpu_ms": total_ms,
-                "witness": None,
-                "detail": {
-                    "sany_ok": False,
-                    "coverage_mode": "focused",
-                    "sany_rc": s_rc,
-                    "sany_tail": "\n".join(s_out.splitlines()[-20:]),
-                },
-            }
+        run = _TLCRun(status, settings, work, f"{wrap_mod}.tla", base_compiled.source_map, timeout_s)
+        failure = run.sany_failure(coverage_mode="focused")
+        if failure is not None:
+            return failure
 
-        rem_s = max(2, budget_s - int(total_ms / 1000))
-        tlc_argv = [
-            java, *jvm_opts, "-cp", jar,
-            "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
-            "-config", wrap_cfg.name, wrap_tla.name,
-        ]
-        t_rc, t_out, t_to, t_ms = _run_process_tree(tlc_argv, cwd=work, env=env, timeout_s=rem_s)
-        total_ms += t_ms
-        parsed = parse_tlc_output(t_out, t_rc, t_to, source_map=base_compiled.source_map)
-
+        parsed = run.tlc(f"{wrap_mod}.cfg")
         trigger_reachable: Optional[bool] = None
         if parsed["verdict"] == "complete":
-            rem_r = max(2, budget_s - int(total_ms / 1000))
-            r_argv = [
-                java, *jvm_opts, "-cp", jar,
-                "tlc2.TLC", "-workers", "1", "-cleanup", "-nowarning",
-                "-config", wrap_reach_cfg.name, wrap_tla.name,
-            ]
-            r_rc, r_out, r_to, r_ms = _run_process_tree(r_argv, cwd=work, env=env, timeout_s=rem_r)
-            total_ms += r_ms
-            r_parsed = parse_tlc_output(r_out, r_rc, r_to, source_map=base_compiled.source_map)
-            trigger_reachable = (
-                r_parsed["verdict"] == "counterexample"
-                and r_parsed.get("violated_property") == "NoStepReached"
-            )
+            trigger_reachable = run.reaches(f"{wrap_mod}_Reach.cfg", "NoStepReached")
             if not trigger_reachable:
                 parsed["verdict"] = "partial"
                 parsed["termination"] = "vacuous_no_step_reachable"
@@ -583,28 +528,14 @@ def run_focused_check(
                 else "focused_omitted_typeok_writers"
             )
 
-        return {
-            "verdict": parsed["verdict"],
-            "status": parsed["termination"],
-            "toolchain": status,
-            "cpu_ms": total_ms,
-            "witness": parsed["witness"],
-            "detail": {
-                "sany_ok": True,
-                "coverage_mode": "focused",
-                "selected_actions": wrapper["selected_actions"],
-                "omitted_actions": wrapper["omitted_actions"],
-                "omitted_property_writers": omitted_prop_writers,
-                "omitted_typeok_writers": omitted_typeok_writers,
-                "dependency_complete": dep_complete,
-                "trigger_reachable": trigger_reachable,
-                "states_generated": parsed["states_generated"],
-                "distinct_states": parsed["distinct_states"],
-                "queue_remaining": parsed["queue_remaining"],
-                "depth": parsed["depth"],
-                "violated_property": parsed["violated_property"],
-                "termination": parsed["termination"],
-                "model_digest": base_compiled.model_digest,
-                "properties": base_compiled.property_names,
-            },
-        }
+        return run.result(
+            parsed,
+            base_compiled,
+            coverage_mode="focused",
+            selected_actions=wrapper["selected_actions"],
+            omitted_actions=wrapper["omitted_actions"],
+            omitted_property_writers=omitted_prop_writers,
+            omitted_typeok_writers=omitted_typeok_writers,
+            dependency_complete=dep_complete,
+            trigger_reachable=trigger_reachable,
+        )

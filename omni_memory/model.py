@@ -176,23 +176,14 @@ def _typecheck_expr(expr: Any, sym_types: dict[str, str]) -> str:
                 raise IRValidationError("type_error", f"'{op}' arguments must be bool.")
         return "bool"
 
-    if op in ("add", "sub"):
+    if op in ("add", "sub", "lt", "le", "gt", "ge"):
         if len(expr) != 3:
             raise IRValidationError("arity_error", f"'{op}' expects 2 arguments.")
         t1 = _typecheck_expr(expr[1], sym_types)
         t2 = _typecheck_expr(expr[2], sym_types)
         if t1 != "int" or t2 != "int":
             raise IRValidationError("type_error", f"'{op}' expects int operands, got ({t1}, {t2}).")
-        return "int"
-
-    if op in ("lt", "le", "gt", "ge"):
-        if len(expr) != 3:
-            raise IRValidationError("arity_error", f"'{op}' expects 2 arguments.")
-        t1 = _typecheck_expr(expr[1], sym_types)
-        t2 = _typecheck_expr(expr[2], sym_types)
-        if t1 != "int" or t2 != "int":
-            raise IRValidationError("type_error", f"'{op}' expects int operands, got ({t1}, {t2}).")
-        return "bool"
+        return "int" if op in ("add", "sub") else "bool"
 
     if op in ("eq", "ne"):
         if len(expr) != 3:
@@ -735,6 +726,44 @@ def _collect_expr_identifiers(expr: Any) -> set[str]:
     return out
 
 
+def _max_guard_offset(expr: Any) -> int:
+    best = 0
+    if isinstance(expr, list) and expr:
+        op = expr[0]
+        if op in ("add", "sub", "lt", "le", "gt", "ge", "eq") and len(expr) == 3:
+            for ch in expr[1:]:
+                if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
+                    best = max(best, ch)
+        elif op == "ne" and len(expr) == 3:
+            for ch in expr[1:]:
+                if isinstance(ch, int) and not isinstance(ch, bool) and ch >= 1:
+                    best = max(best, ch + 1)
+        for ch in expr[1:]:
+            best = max(best, _max_guard_offset(ch))
+    return best
+
+
+def _max_int_literal(expr: Any) -> int:
+    best = 0
+    if isinstance(expr, int) and not isinstance(expr, bool):
+        return abs(expr)
+    if isinstance(expr, list):
+        for ch in expr[1:]:
+            best = max(best, _max_int_literal(ch))
+    return best
+
+
+def _apply_declared_overrides(
+    extra: dict[str, Any], init: dict[str, Any], variables: dict[str, Any], max_steps: int
+) -> int:
+    """Let claim conditions override known initial values and bounds in place; return the step bound."""
+    for key, dest in (("init", init), ("variables", variables)):
+        if isinstance(extra.get(key), dict):
+            dest.update({k: v for k, v in extra[key].items() if k in dest})
+    declared = extra.get("max_successful_actions")
+    return declared if isinstance(declared, int) else max_steps
+
+
 def synthesize_ir_for_claim(
     store: V2Store,
     scope: Scope,
@@ -783,7 +812,6 @@ def synthesize_ir_for_claim(
 
     # C17: Traverse transitive outgoing `calls` edges from bound symbols so wrapper functions
     # (e.g. api.py::reserve -> db.py::add_pending) inherit callee resources & writers!
-    explicit_bound_keys = list(bound_symbol_keys)
     wrapper_symbol_keys: set[str] = set()
     queue = list(bound_symbol_keys)
     visited_syms = set(bound_symbol_keys)
@@ -1130,31 +1158,6 @@ def synthesize_ir_for_claim(
 
         # P-A01, P-A02, RT6-A01 & RT6-A02: Default constants to 1 when no positive guard offset literal
         # is present, and scale for `add/sub/lt/le/gt/ge/eq/ne` guard thresholds AND multi-step pipelines!
-        def _max_guard_offset(expr: Any) -> int:
-            best = 0
-            if isinstance(expr, list) and expr:
-                op = expr[0]
-                if op in ("add", "sub", "lt", "le", "gt", "ge", "eq") and len(expr) == 3:
-                    for ch in expr[1:]:
-                        if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
-                            best = max(best, ch)
-                elif op == "ne" and len(expr) == 3:
-                    for ch in expr[1:]:
-                        if isinstance(ch, int) and not isinstance(ch, bool) and ch >= 1:
-                            best = max(best, ch + 1)
-                for ch in expr[1:]:
-                    best = max(best, _max_guard_offset(ch))
-            return best
-
-        def _max_int_literal(expr: Any) -> int:
-            best = 0
-            if isinstance(expr, int) and not isinstance(expr, bool):
-                return abs(expr)
-            if isinstance(expr, list):
-                for ch in expr[1:]:
-                    best = max(best, _max_int_literal(ch))
-            return best
-
         max_guard_lit = 0
         max_upd_lit = 1
         total_branches = 0
@@ -1228,16 +1231,7 @@ def synthesize_ir_for_claim(
                 init[v] = iv
 
         # Allow claim conditions to override initial state or bounds if explicitly declared
-        if isinstance(extra.get("init"), dict):
-            for k, val in extra["init"].items():
-                if k in init:
-                    init[k] = val
-        if isinstance(extra.get("variables"), dict):
-            for k, dom in extra["variables"].items():
-                if k in variables:
-                    variables[k] = dom
-        if isinstance(extra.get("max_successful_actions"), int):
-            max_steps = extra["max_successful_actions"]
+        max_steps = _apply_declared_overrides(extra, init, variables, max_steps)
 
         actions: list[dict[str, Any]] = []
         for sk, facts, gt in transitions:
@@ -1307,29 +1301,6 @@ def synthesize_ir_for_claim(
         max_sql_guard_lit = 0
         max_sql_upd_lit = 1
 
-        def _sql_max_guard_offset(expr: Any) -> int:
-            best = 0
-            if isinstance(expr, list) and expr:
-                op = expr[0]
-                if op in ("add", "sub", "lt", "le", "gt", "ge", "eq") and len(expr) == 3:
-                    for ch in expr[1:]:
-                        if isinstance(ch, int) and not isinstance(ch, bool) and ch > 0:
-                            best = max(best, ch)
-                elif op == "ne" and len(expr) == 3:
-                    for ch in expr[1:]:
-                        if isinstance(ch, int) and not isinstance(ch, bool) and ch >= 1:
-                            best = max(best, ch + 1)
-                for ch in expr[1:]:
-                    best = max(best, _sql_max_guard_offset(ch))
-            return best
-
-        def _sql_max_int_lit(expr: Any) -> int:
-            if isinstance(expr, int) and not isinstance(expr, bool):
-                return abs(expr)
-            if isinstance(expr, list):
-                return max((_sql_max_int_lit(c) for c in expr[1:]), default=0)
-            return 0
-
         for sk, facts, eff in sql_actions:
             binding = sk.removeprefix("symbol:")
             aname = _safe_op_name(facts["qualname"].split(".")[-1], used_names)
@@ -1339,7 +1310,7 @@ def synthesize_ir_for_claim(
                     "unparsable_sql_where_guard",
                     f"SQL WHERE guard in {binding} cannot be soundly translated: {eff.get('where')!r}",
                 )
-            max_sql_guard_lit = max(max_sql_guard_lit, _sql_max_guard_offset(guard))
+            max_sql_guard_lit = max(max_sql_guard_lit, _max_guard_offset(guard))
             updates: dict[str, Any] = {}
             for col, rhs_txt in (eff.get("assignments") or {}).items():
                 canon_col = pred_by_lower.get(col.lower(), col.lower())
@@ -1350,7 +1321,7 @@ def synthesize_ir_for_claim(
                             "unparsable_sql_assignment",
                             f"SQL SET expression in {binding} for {canon_col} cannot be soundly translated: {rhs_txt!r}",
                         )
-                    max_sql_upd_lit = max(max_sql_upd_lit, _sql_max_int_lit(parsed_rhs))
+                    max_sql_upd_lit = max(max_sql_upd_lit, _max_int_literal(parsed_rhs))
                     updates[canon_col] = parsed_rhs
             if not updates:
                 raise IRValidationError(
@@ -1389,16 +1360,7 @@ def synthesize_ir_for_claim(
         hi_sql = max(4, max_steps + sum(cv for cv in constants.values() if isinstance(cv, int) and not isinstance(cv, bool)) + max_sql_upd_lit + 2)
         variables = {v: [0, hi_sql] for v in state_vars}
         init = {v: 0 for v in state_vars}
-        if isinstance(extra.get("init"), dict):
-            for k, val in extra["init"].items():
-                if k in init:
-                    init[k] = val
-        if isinstance(extra.get("variables"), dict):
-            for k, dom in extra["variables"].items():
-                if k in variables:
-                    variables[k] = dom
-        if isinstance(extra.get("max_successful_actions"), int):
-            max_steps = extra["max_successful_actions"]
+        max_steps = _apply_declared_overrides(extra, init, variables, max_steps)
         ir = {
             "ir_version": IR_ABI_VERSION,
             "module": mod_name,
@@ -1865,14 +1827,7 @@ def apply_model_proposal(
     input_key = hashlib.sha256(f"model:{digest}:gen:{GENERATOR_VERSION}".encode("utf-8")).hexdigest()
 
     with store.transaction():
-        store.conn.execute(
-            "INSERT INTO target(scope_id, claim_id, version, stage, generation, input_key, model_digest, published) "
-            "VALUES (?, ?, ?, 'model', ?, ?, ?, NULL) "
-            "ON CONFLICT(scope_id, claim_id, version, stage) DO UPDATE SET "
-            "generation=excluded.generation, input_key=excluded.input_key, "
-            "model_digest=excluded.model_digest, published=NULL",
-            (scope.id, claim_id, claim_version, new_gen, input_key, digest),
-        )
+        store.put_model_target(scope.id, claim_id, claim_version, new_gen, input_key, digest)
         # Mark that this target carries an explicit host proposal along with bound file digests
         # AND shared-resource writer digests so new external writers ALWAYS invalidate it (C05)!
         bound_digests: dict[str, str] = {}
@@ -1901,16 +1856,10 @@ def apply_model_proposal(
         for act in ir["actions"]:
             b = act["binding"]
             sym_key = f"symbol:{b}"
-            store.conn.execute(
-                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                "VALUES (?, ?, ?, 'model_action', 'exact', ?)",
-                (scope.id, rule_key, sym_key, f"model:{digest[:12]}"),
-            )
+            store.put_dep(scope.id, rule_key, sym_key, "model_action", "exact", f"model:{digest[:12]}")
             if "::" in b:
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                    (scope.id, rule_key, f"file:{b.split('::', 1)[0]}", f"model:{digest[:12]}"),
+                store.put_dep(
+                    scope.id, rule_key, f"file:{b.split('::', 1)[0]}", "binds_file", "exact", f"model:{digest[:12]}",
                 )
 
     return {
@@ -1929,28 +1878,7 @@ def _shared_writers_signature(store: V2Store, scope_id: str, sym_keys: set[str])
     """Compute a digest over ALL writers touching shared resources of `sym_keys` and their transitive callees (C05, C-R6)."""
     if not sym_keys:
         return ""
-    expanded = set(sym_keys)
-    q = list(sym_keys)
-    while q:
-        cur = q.pop(0)
-        for cr in store.conn.execute(
-            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? AND role = 'calls'",
-            (scope_id, cur),
-        ).fetchall():
-            callee = cr["dependency"]
-            if callee.startswith("symbol:") and callee not in expanded:
-                expanded.add(callee)
-                q.append(callee)
-    ph = ",".join("?" * len(expanded))
-    rrows = store.conn.execute(
-        f"SELECT dependent, dependency FROM dep WHERE scope_id = ? "
-        f"AND (dependent IN ({ph}) OR dependency IN ({ph}))",
-        (scope_id, *expanded, *expanded),
-    ).fetchall()
-    resources = {
-        ep for r in rrows for ep in (r["dependent"], r["dependency"])
-        if ep.startswith(("field:", "resource:"))
-    }
+    resources = store.shared_resources(scope_id, store.call_closure(scope_id, sym_keys))
     if any(r.startswith("field:sql.") for r in resources):
         resources.add("field:sql.dynamic")
     for r in list(resources):

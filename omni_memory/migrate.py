@@ -20,16 +20,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
-import shutil
 import sqlite3
 import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
 from . import claims, gitmeta
-from .store import Scope, V2Store, canonical_json, new_id, now_ms, sha256_text
+from .store import Scope, V2Store, canonical_json, now_ms, sha256_text
 
 
 MANAGED_START = "<!-- OMNI-MEMORY:START"
@@ -254,6 +252,31 @@ def _map_v1_row(row: dict[str, Any]) -> tuple[str, str, Optional[str]]:
     return (v2_kind, v2_state, None)
 
 
+def _bind_legacy_rule(
+    store: V2Store,
+    scope_id: str,
+    claim_id: str,
+    version: int,
+    wording: str,
+    files: list[str],
+    symbols: list[str],
+    alias_id: str,
+) -> str:
+    """Add the rule node and bind it to its files and symbols; return the rule key."""
+    rule_key = f"rule:{claim_id}@{version}"
+    prov = f"legacy:{alias_id}"
+    store.put_node(
+        scope_id, rule_key, sha256_text(wording), None,
+        canonical_json({"claim_id": claim_id, "version": version, "legacy": True}),
+    )
+    for sym in symbols:
+        store.put_dep(scope_id, rule_key, f"symbol:{sym}", "binds", "exact", prov)
+    # D-R5-09A: a symbol-only rule must still bind the file that holds the symbol
+    for path in [*files, *(s.split("::", 1)[0] for s in symbols if "::" in s)]:
+        store.put_dep(scope_id, rule_key, f"file:{path}", "binds_file", "exact", prov)
+    return rule_key
+
+
 def import_v1_store(
     target_db_path: Path,
     v1_db: Path,
@@ -425,29 +448,7 @@ def import_v1_store(
                                 "INSERT OR REPLACE INTO active(scope_id, claim_id, version, state, pinned) VALUES (?, ?, ?, ?, 1)",
                                 (scope.id, ex_cid, new_v, v2_state_ex),
                             )
-                            rk2 = f"rule:{ex_cid}@{new_v}"
-                            v2_store.conn.execute(
-                                "INSERT OR REPLACE INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, NULL, ?)",
-                                (scope.id, rk2, sha256_text(clean_t2), canonical_json({"claim_id": ex_cid, "version": new_v, "legacy": True})),
-                            )
-                            for f2 in rf2:
-                                v2_store.conn.execute(
-                                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                    "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                    (scope.id, rk2, f"file:{f2}", f"legacy:{alias_lookup_id}"),
-                                )
-                            for s2 in rs2:
-                                v2_store.conn.execute(
-                                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                    "VALUES (?, ?, ?, 'binds', 'exact', ?)",
-                                    (scope.id, rk2, f"symbol:{s2}", f"legacy:{alias_lookup_id}"),
-                                )
-                                if "::" in s2:
-                                    v2_store.conn.execute(
-                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                        "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                        (scope.id, rk2, f"file:{s2.split('::', 1)[0]}", f"legacy:{alias_lookup_id}"),
-                                    )
+                            _bind_legacy_rule(v2_store, scope.id, ex_cid, new_v, clean_t2, rf2, rs2, alias_lookup_id)
                             v2_store.conn.execute(
                                 "UPDATE legacy_alias SET version = ? WHERE source_store = ? AND legacy_id = ?",
                                 (new_v, source_store_ns, alias_lookup_id),
@@ -466,31 +467,11 @@ def import_v1_store(
                                 (ex_cid, ex_ver),
                             ).fetchone()
                             if crow_ex is not None:
-                                rk_ex = f"rule:{ex_cid}@{ex_ver}"
                                 c_ex = json.loads(crow_ex["conditions_json"])
-                                v2_store.conn.execute(
-                                    "INSERT OR REPLACE INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, NULL, ?)",
-                                    (scope.id, rk_ex, sha256_text(crow_ex["wording"]), canonical_json({"claim_id": ex_cid, "version": ex_ver, "legacy": True})),
+                                _bind_legacy_rule(
+                                    v2_store, scope.id, ex_cid, ex_ver, crow_ex["wording"],
+                                    c_ex.get("files") or [], c_ex.get("symbols") or [], alias_lookup_id,
                                 )
-                                for rf in c_ex.get("files") or []:
-                                    v2_store.conn.execute(
-                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                        "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                        (scope.id, rk_ex, f"file:{rf}", f"legacy:{alias_lookup_id}"),
-                                    )
-                                for rs in c_ex.get("symbols") or []:
-                                    v2_store.conn.execute(
-                                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                        "VALUES (?, ?, ?, 'binds', 'exact', ?)",
-                                        (scope.id, rk_ex, f"symbol:{rs}", f"legacy:{alias_lookup_id}"),
-                                    )
-                                    # D-R5-09A: Also insert `binds_file` for symbol-only rules on 2nd worktree!
-                                    if "::" in rs:
-                                        v2_store.conn.execute(
-                                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                            "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                            (scope.id, rk_ex, f"file:{rs.split('::', 1)[0]}", f"legacy:{alias_lookup_id}"),
-                                        )
                             eff_pin = row_pinned
                         else:
                             eff_pin = int(ex_act["pinned"])
@@ -614,40 +595,17 @@ def import_v1_store(
                     created_in_this_run.add(batch_key)
 
                     # Bind resolved files AND resolved symbols in dep graph (D-05 & D4-19)!
-                    rule_key = f"rule:{claim_id}@1"
-                    v2_store.conn.execute(
-                        "INSERT OR REPLACE INTO node(scope_id, key, digest, path, facts_json) VALUES (?, ?, ?, NULL, ?)",
-                        (scope.id, rule_key, sha256_text(clean_text), canonical_json({"claim_id": claim_id, "version": 1, "legacy": True})),
+                    rule_key = _bind_legacy_rule(
+                        v2_store, scope.id, claim_id, 1, clean_text, resolved_files, resolved_symbols, alias_lookup_id
                     )
-                    for rf in resolved_files:
-                        v2_store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                            (scope.id, rule_key, f"file:{rf}", f"legacy:{alias_lookup_id}"),
-                        )
-                    for rs in resolved_symbols:
-                        v2_store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'binds', 'exact', ?)",
-                            (scope.id, rule_key, f"symbol:{rs}", f"legacy:{alias_lookup_id}"),
-                        )
-                        if "::" in rs:
-                            fp = rs.split("::", 1)[0]
-                            v2_store.conn.execute(
-                                "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                                "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                                (scope.id, rule_key, f"file:{fp}", f"legacy:{alias_lookup_id}"),
-                            )
                     for ua in unbound_anchors:
                         # D4-19: Never prefix `::` symbol anchors as `file:`!
                         if "::" in ua:
                             ua_key, ua_role = f"symbol:{ua}", "binds"
                         else:
                             ua_key, ua_role = f"file:{ua}", "binds_file"
-                        v2_store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, ?, 'unknown', ?)",
-                            (scope.id, rule_key, ua_key, ua_role, f"legacy_unbound:{alias_lookup_id}"),
+                        v2_store.put_dep(
+                            scope.id, rule_key, ua_key, ua_role, "unknown", f"legacy_unbound:{alias_lookup_id}",
                         )
 
                     legacy_to_v2[raw_legacy_id] = (claim_id, 1, scope.id)

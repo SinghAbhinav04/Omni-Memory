@@ -160,6 +160,23 @@ def normalize_rel_path(path_str: str, root: Path) -> Optional[str]:
     return _canonicalize_on_disk_rel(root_res, rel_resolved.parts)
 
 
+def resolve_rel_path(raw_path: str, repo_root: Path, invoke_dir: Optional[Path] = None) -> Optional[str]:
+    """Resolve a user- or hook-supplied path against `invoke_dir` first when invoked from a subdirectory (RT6-C07)."""
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if not p.is_absolute() and invoke_dir is not None and invoke_dir.resolve() != repo_root.resolve():
+        sub_norm = normalize_rel_path(str(invoke_dir / raw_path), repo_root)
+        root_norm = normalize_rel_path(raw_path, repo_root)
+        if sub_norm and (repo_root / sub_norm).exists():
+            return sub_norm
+        if root_norm and (repo_root / root_norm).exists():
+            return root_norm
+        if sub_norm:
+            return sub_norm
+    return normalize_rel_path(raw_path, repo_root)
+
+
 def list_inventory(root: Path) -> list[str]:
     """Tracked and relevant non-ignored untracked files in POSIX relative form."""
     if is_repo(root):

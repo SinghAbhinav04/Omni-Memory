@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -629,56 +628,33 @@ def _verify_speaker(
         )
 
     clean_turn_ref_str, _ = redact_secrets(str(turn_ref)) if turn_ref is not None else ("", False)
+
+    def keep_inferred(warning: str, excerpt: Optional[str] = clean_quote) -> tuple[str, str, str, Optional[str], list[str]]:
+        warnings.append(warning)
+        return ("inferred", "agent", f"turn:{clean_turn_ref_str}", excerpt, warnings)
+
     if turn_ref:
         turn = store.get_turn(scope.id, str(turn_ref))
         if turn is not None and turn["speaker"] == "user":
             # B4-UNI-03: Mixed-script homoglyph spoofing in wording/quote/turn cannot earn user_stated authority!
             if _has_mixed_script_confusable(str(wording)) or _has_mixed_script_confusable(str(source_quote or "")):
-                warnings.append("suspicious_homoglyph_kept_inferred")
-                return (
-                    "inferred",
-                    "agent",
-                    f"turn:{clean_turn_ref_str}",
-                    clean_quote or turn["text_excerpt"][:240],
-                    warnings,
-                )
+                return keep_inferred("suspicious_homoglyph_kept_inferred", clean_quote or turn["text_excerpt"][:240])
             # Req 7 & B4-NL: A hypothetical, conditional, reported-speech, or interrogative user turn
             # can NEVER authorize a declarative user_stated requirement, correction, or retirement!
             if is_hypothetical_statement(turn["text_excerpt"]):
-                warnings.append("hypothetical_turn_cannot_authorize")
-                return (
-                    "inferred",
-                    "agent",
-                    f"turn:{clean_turn_ref_str}",
-                    clean_quote or turn["text_excerpt"][:240],
-                    warnings,
-                )
+                return keep_inferred("hypothetical_turn_cannot_authorize", clean_quote or turn["text_excerpt"][:240])
             norm_turn = _normalize_whitespace(turn["text_excerpt"]).lower()
             norm_quote = _normalize_whitespace(clean_quote or "").lower()
             if not norm_quote:
                 # Require an explicit matching quote (or direct_user) rather than letting
                 # an unquoted agent paraphrase claim user_stated authority!
-                warnings.append("missing_source_quote_for_turn_ref_kept_inferred")
-                return (
-                    "inferred",
-                    "agent",
-                    f"turn:{clean_turn_ref_str}",
-                    turn["text_excerpt"][:240],
-                    warnings,
-                )
+                return keep_inferred("missing_source_quote_for_turn_ref_kept_inferred", turn["text_excerpt"][:240])
 
             # RT06: Reject tiny cherry-picked fragments (e.g. single word "capacity")!
             turn_words = re.findall(r"[A-Za-z0-9']+", norm_turn)
             quote_words = re.findall(r"[A-Za-z0-9']+", norm_quote)
             if len(quote_words) < 3 and (not turn_words or len(quote_words) / len(turn_words) < 0.6):
-                warnings.append("source_quote_too_short_kept_inferred")
-                return (
-                    "inferred",
-                    "agent",
-                    f"turn:{clean_turn_ref_str}",
-                    clean_quote,
-                    warnings,
-                )
+                return keep_inferred("source_quote_too_short_kept_inferred")
 
             # Require whole-word boundary match inside the user turn
             m_q = re.search(r"(?<!\w)" + re.escape(norm_quote) + r"(?!\w)", norm_turn)
@@ -705,23 +681,9 @@ def _verify_speaker(
                 )
                 prefix_has_neg = bool(_STRICT_NEGATION_RE.search(prefix_raw))
                 if prefix_has_hedge or (prefix_has_neg and (q_has_neg or not w_has_neg or op_name == "retire")):
-                    warnings.append("quote_stripped_negation_or_condition")
-                    return (
-                        "inferred",
-                        "agent",
-                        f"turn:{clean_turn_ref_str}",
-                        clean_quote,
-                        warnings,
-                    )
+                    return keep_inferred("quote_stripped_negation_or_condition")
                 if _SUFFIX_QUALIFIER_RE.search(suffix_raw):
-                    warnings.append("quote_stripped_suffix_negation_or_exception")
-                    return (
-                        "inferred",
-                        "agent",
-                        f"turn:{clean_turn_ref_str}",
-                        clean_quote,
-                        warnings,
-                    )
+                    return keep_inferred("quote_stripped_suffix_negation_or_exception")
                 # B-01, B-04, B4-NL, B4-SEM & B6-EXC/MORPH/SEM: Check BIDIRECTIONAL polarity, exceptions & semantic fidelity
                 if op_name != "retire":
                     # B4-NL-08, B6-EXC-01..03 & R7/R8-EXC: Collect ALL exception clauses across the turn
@@ -766,8 +728,7 @@ def _verify_speaker(
                     if turn_exc_clauses:
                         wording_exc_clauses = _extract_exc_clauses(norm_wording)
                         if not wording_exc_clauses and not exc_field_norm:
-                            warnings.append("wording_dropped_exception_from_turn_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("wording_dropped_exception_from_turn_kept_inferred")
                         # Every exception clause from the turn must be preserved across wording + exception!
                         agent_exc_toks = _exc_toks(
                             " ".join(wording_exc_clauses + ([exc_field_norm] if exc_field_norm else []))
@@ -777,12 +738,10 @@ def _verify_speaker(
                             cl_toks = _exc_toks(cl)
                             combined_t_exc_toks |= cl_toks
                             if cl_toks and (len(cl_toks & agent_exc_toks) / len(cl_toks)) < 0.6:
-                                warnings.append("wording_dropped_exception_from_turn_kept_inferred")
-                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                                return keep_inferred("wording_dropped_exception_from_turn_kept_inferred")
                         if exc_field_norm:
                             if exc_field_norm in ("none", "n/a", "na", "null", "nil", "no exception", "no exceptions"):
-                                warnings.append("exception_mismatch_with_turn_kept_inferred")
-                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                                return keep_inferred("exception_mismatch_with_turn_kept_inferred")
                             f_exc_toks = _exc_toks(exc_field_norm)
                             # Require `exc_field_norm` to match at least one turn exception clause (>=60% recall),
                             # preserve negation polarity, reject widening quantifiers, AND reject silently tacking
@@ -822,8 +781,7 @@ def _verify_speaker(
                                 or f_widens_quant
                                 or f_widens_group
                             ):
-                                warnings.append("exception_mismatch_with_turn_kept_inferred")
-                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                                return keep_inferred("exception_mismatch_with_turn_kept_inferred")
                     elif exc_field_norm:
                         # B6-EXC-03 & R7-EXC-03: Fabricating an exception on an unconditional turn must stay inferred,
                         # while legitimate turn-grounded exceptions (e.g. "and staff previews use a separate pool")
@@ -841,57 +799,32 @@ def _verify_speaker(
                             or not distinct_exc
                             or not distinct_exc.issubset(t_all_toks)
                         ):
-                            warnings.append("fabricated_exception_not_in_turn_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("fabricated_exception_not_in_turn_kept_inferred")
                     # B4-NL-01..07: Even on full-turn quote, if turn has conditional/opposition/rejection
                     # clause that wording drops, reject!
                     if re.search(r"\b(if\s+\w+|when\s+\w+|only\s+if|only\s+when)\b", norm_turn) and not re.search(
                         r"\b(if\s+\w+|when\s+\w+|only\s+if|only\s+when)\b", norm_wording
                     ):
-                        warnings.append("wording_dropped_condition_from_turn_kept_inferred")
-                        return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                        return keep_inferred("wording_dropped_condition_from_turn_kept_inferred")
                     eff_turn_neg = q_has_neg or prefix_has_neg
                     if eff_turn_neg != w_has_neg:
-                        warnings.append("wording_polarity_mismatch_with_quote")
-                        return (
-                            "inferred",
-                            "agent",
-                            f"turn:{clean_turn_ref_str}",
-                            clean_quote,
-                            warnings,
-                        )
+                        return keep_inferred("wording_polarity_mismatch_with_quote")
                     q_toks = {t for t in re.findall(r"[a-z0-9]{2,}", norm_quote) if t not in _CONTENT_STOPWORDS}
                     w_toks = {t for t in re.findall(r"[a-z0-9]{2,}", norm_wording) if t not in _CONTENT_STOPWORDS}
                     if not q_toks or not w_toks:
-                        warnings.append("quote_lacks_substantive_content_kept_inferred")
-                        return (
-                            "inferred",
-                            "agent",
-                            f"turn:{clean_turn_ref_str}",
-                            clean_quote,
-                            warnings,
-                        )
+                        return keep_inferred("quote_lacks_substantive_content_kept_inferred")
                     overlap = len(q_toks & w_toks) / max(1, min(len(q_toks), len(w_toks)))
                     if overlap < 0.35:
-                        warnings.append("wording_unrelated_to_quote_kept_inferred")
-                        return (
-                            "inferred",
-                            "agent",
-                            f"turn:{clean_turn_ref_str}",
-                            clean_quote,
-                            warnings,
-                        )
+                        return keep_inferred("wording_unrelated_to_quote_kept_inferred")
                     # B4-SEM-05/06/08 & B6-MORPH-11: Signed/currency/unit numeric & rate-unit preservation!
                     q_nums = _extract_numeric_tokens(norm_quote)
                     w_nums = _extract_numeric_tokens(norm_wording)
                     if q_nums and q_nums != w_nums:
-                        warnings.append("wording_altered_numeric_threshold_kept_inferred")
-                        return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                        return keep_inferred("wording_altered_numeric_threshold_kept_inferred")
                     q_rates = _extract_rate_units(norm_quote)
                     w_rates = _extract_rate_units(norm_wording)
                     if q_rates and q_rates != w_rates:
-                        warnings.append("wording_altered_numeric_threshold_kept_inferred")
-                        return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                        return keep_inferred("wording_altered_numeric_threshold_kept_inferred")
                     q_all_words = set(re.findall(r"[a-z]+", norm_quote_plain))
                     w_all_words = set(re.findall(r"[a-z]+", norm_wording_plain))
                     q_stems = {_stem_token(w) for w in q_all_words}
@@ -900,43 +833,35 @@ def _verify_speaker(
                     # OR widening `only <target>` to extra actors must stay inferred!
                     if "only" in q_all_words:
                         if not (w_all_words & {"only", "solely", "exclusively"}):
-                            warnings.append("wording_widened_quantifier_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("wording_widened_quantifier_kept_inferred")
                         if (w_all_words & {"all", "every", "any"}) or any(
                             _stem_token(m.group(1)) not in w_stems
                             for m in re.finditer(r"\bonly\s+([a-z]+)", norm_quote)
                         ):
-                            warnings.append("wording_widened_quantifier_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("wording_widened_quantifier_kept_inferred")
                         # Catch `"Only admins and guests..."` widening `"Only admins..."`
                         for m_only in re.finditer(r"\bonly\s+([a-z]+)(?:\s+(?:and|or)\s+([a-z]+))?", norm_wording):
                             extra_role = m_only.group(2)
                             if extra_role and _stem_token(extra_role) not in q_stems:
-                                warnings.append("wording_widened_quantifier_kept_inferred")
-                                return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                                return keep_inferred("wording_widened_quantifier_kept_inferred")
                     # B4-SEM-03/04 & B6-MORPH: Phrase comparator inversions & strict/inclusive shifts!
                     for p_pos, p_neg in _PHRASE_ANTONYM_PAIRS:
                         if (p_pos in norm_quote and p_neg in norm_wording and p_neg not in norm_quote) or (
                             p_neg in norm_quote and p_pos in norm_wording and p_pos not in norm_quote
                         ):
-                            warnings.append("wording_antonym_inversion_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("wording_antonym_inversion_kept_inferred")
                     for pos_set, neg_set in _ANTONYM_PAIRS:
                         if (q_all_words & pos_set) and (w_all_words & neg_set) and not (q_all_words & neg_set):
-                            warnings.append("wording_antonym_inversion_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("wording_antonym_inversion_kept_inferred")
                         if (q_all_words & neg_set) and (w_all_words & pos_set) and not (q_all_words & pos_set):
-                            warnings.append("wording_antonym_inversion_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("wording_antonym_inversion_kept_inferred")
                     # B4-SEM-02: Preserve restrictive scope qualifiers (with plural stem matching!)
                     for rq in ("vip", "staging", "dev", "internal", "admin", "enterprise"):
                         if rq in q_stems and rq not in w_stems:
-                            warnings.append("wording_dropped_scope_qualifier_kept_inferred")
-                            return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                            return keep_inferred("wording_dropped_scope_qualifier_kept_inferred")
                     # B4-SEM-07: Entity role swap detection (`Admins delete users` vs `Users delete admins`)!
                     if _has_entity_role_swap(norm_quote, norm_wording):
-                        warnings.append("wording_swapped_entity_roles_kept_inferred")
-                        return ("inferred", "agent", f"turn:{clean_turn_ref_str}", clean_quote, warnings)
+                        return keep_inferred("wording_swapped_entity_roles_kept_inferred")
                 return (
                     "user_stated",
                     "user",
@@ -1199,8 +1124,6 @@ def _apply_claim_write(
     active_row = next((r for r in scope_ver_rows if r["state"] == "active"), None)
     active_version = int(active_row["version"]) if active_row else 0
     was_pinned = int(active_row["pinned"]) if active_row else 0
-    active_authority = active_row["authority"] if active_row else None
-    active_kind = active_row["kind"] if active_row else None
 
     # D-10 & D4-13: Also check existing live `candidate` rows in this scope (e.g., migrated V1 protected
     # rules or concurrent inferred proposals on `expected_version == 0`)!

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -381,11 +380,7 @@ def _rebind_renamed_files(
                     "DELETE FROM dep WHERE scope_id = ? AND dependent = ? AND dependency = ? AND role = ?",
                     (scope_id, sr["dependent"], sr["dependency"], sr["role"]),
                 )
-                store.conn.execute(
-                    "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (scope_id, sr["dependent"], target_dep, sr["role"], target_res, sr["provenance"]),
-                )
+                store.put_dep(scope_id, sr["dependent"], target_dep, sr["role"], target_res, sr["provenance"])
                 rebound_rule_files.setdefault(sr["dependent"], set()).add(target_file)
 
             # Update `file:<old_p>` bindings (`binds` / `binds_file`) to match the true target file(s)
@@ -402,13 +397,16 @@ def _rebind_renamed_files(
                 )
                 for df in sorted(dest_files):
                     f_res = "exact" if store.get_node(scope_id, f"file:{df}") is not None else "unknown"
-                    store.conn.execute(
-                        "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (scope_id, fr["dependent"], f"file:{df}", fr["role"], f_res, fr["provenance"]),
-                    )
+                    store.put_dep(scope_id, fr["dependent"], f"file:{df}", fr["role"], f_res, fr["provenance"])
         applied.append((old_p, new_p))
     return applied
+
+
+def _node_digests(store: V2Store, scope_id: str, key_prefix: str) -> dict[str, str]:
+    rows = store.conn.execute(
+        "SELECT key, digest FROM node WHERE scope_id = ? AND key LIKE ?", (scope_id, f"{key_prefix}%")
+    ).fetchall()
+    return {r["key"]: r["digest"] for r in rows}
 
 
 def on_paths_changed(
@@ -447,12 +445,7 @@ def on_paths_changed(
 
     # Step 1: Collect old edges & old symbol digests BEFORE modifying index
     old_edges = _load_all_edges(store, scope.id)
-    old_symbol_digests: dict[str, str] = {}
-    for r in store.conn.execute(
-        "SELECT key, digest FROM node WHERE scope_id = ? AND key LIKE 'symbol:%'",
-        (scope.id,),
-    ).fetchall():
-        old_symbol_digests[r["key"]] = r["digest"]
+    old_symbol_digests = _node_digests(store, scope.id, "symbol:")
 
     # Immediately mark scope dirty so no concurrent reader mistakes stale state for current
     new_snap = gitmeta.snapshot_token(repo_root)
@@ -521,11 +514,7 @@ def on_paths_changed(
                             "DELETE FROM dep WHERE scope_id = ? AND dependent = ? AND dependency = ? AND role = ?",
                             (scope.id, ds["dependent"], ds["dependency"], ds["role"]),
                         )
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, ?, 'exact', ?)",
-                            (scope.id, ds["dependent"], tgt_key, ds["role"], ds["provenance"]),
-                        )
+                        store.put_dep(scope.id, ds["dependent"], tgt_key, ds["role"], "exact", ds["provenance"])
                         rebound_f_by_rule.setdefault(ds["dependent"], set()).add(tgt_path)
                 for rk_d, dst_files in rebound_f_by_rule.items():
                     store.conn.execute(
@@ -533,20 +522,11 @@ def on_paths_changed(
                         (scope.id, rk_d, f"file:{del_p}"),
                     )
                     for df in sorted(dst_files):
-                        store.conn.execute(
-                            "INSERT OR REPLACE INTO dep(scope_id, dependent, dependency, role, resolution, provenance) "
-                            "VALUES (?, ?, ?, 'binds_file', 'exact', ?)",
-                            (scope.id, rk_d, f"file:{df}", f"rebind:{del_p}"),
-                        )
+                        store.put_dep(scope.id, rk_d, f"file:{df}", "binds_file", "exact", f"rebind:{del_p}")
     index.link_cross_file_calls(store, scope.id)
 
     new_edges = _load_all_edges(store, scope.id)
-    new_symbol_digests: dict[str, str] = {}
-    for r in store.conn.execute(
-        "SELECT key, digest FROM node WHERE scope_id = ? AND key LIKE 'symbol:%'",
-        (scope.id,),
-    ).fetchall():
-        new_symbol_digests[r["key"]] = r["digest"]
+    new_symbol_digests = _node_digests(store, scope.id, "symbol:")
 
     # Detect changed inputs: touched files, added/removed/changed symbols, and any resource whose writer set changed!
     changed_seeds: set[str] = {f"file:{p}" for p in norm_paths}
@@ -648,11 +628,7 @@ def on_paths_changed(
 
         # Always invalidate trace stage when underlying files changed (Section 6.4)
         with store.transaction():
-            store.conn.execute(
-                "UPDATE target SET published = NULL, generation = generation + 1 "
-                "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'trace'",
-                (scope.id, cid, ver),
-            )
+            store.withdraw_target(scope.id, cid, ver, "trace")
 
         trow = store.conn.execute(
             "SELECT * FROM target WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
@@ -665,11 +641,7 @@ def on_paths_changed(
         has_unresolved = _claim_has_unresolved_writer(store, scope.id, cid, ver)
         if parse_errors > 0 or has_unresolved:
             with store.transaction():
-                store.conn.execute(
-                    "UPDATE target SET published = NULL, generation = generation + 1 "
-                    "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
-                    (scope.id, cid, ver),
-                )
+                store.withdraw_target(scope.id, cid, ver, "model")
             invalidated_claims.append(f"{cid}@{ver}")
             continue
 
@@ -683,11 +655,7 @@ def on_paths_changed(
             desired_key = check_input_key(compiled, toolchain)
         except model.IRValidationError:
             with store.transaction():
-                store.conn.execute(
-                    "UPDATE target SET published = NULL, generation = generation + 1 "
-                    "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
-                    (scope.id, cid, ver),
-                )
+                store.withdraw_target(scope.id, cid, ver, "model")
             invalidated_claims.append(f"{cid}@{ver}")
             continue
 
@@ -731,21 +699,8 @@ def on_paths_changed(
                     "AND generation < ? AND state IN ('queued','paused')",
                     (scope.id, cid, ver, new_gen),
                 )
-                store.conn.execute(
-                    "INSERT OR IGNORE INTO job("
-                    "id, scope_id, claim_id, version, stage, generation, input_key, payload_json, "
-                    "priority, due_at, state, lease_token, lease_until, attempts) "
-                    "VALUES (?, ?, ?, ?, 'model', ?, ?, ?, 10, ?, 'queued', NULL, NULL, 0)",
-                    (
-                        job_id,
-                        scope.id,
-                        cid,
-                        ver,
-                        new_gen,
-                        desired_key,
-                        canonical_json({"model_digest": new_digest}),
-                        now_ms(),
-                    ),
+                store.queue_model_job(
+                    job_id, scope.id, cid, ver, new_gen, desired_key, {"model_digest": new_digest}
                 )
             invalidated_claims.append(f"{cid}@{ver}")
             queued_jobs.append(job_id)
@@ -771,30 +726,7 @@ def _claim_has_unresolved_writer(store: V2Store, scope_id: str, claim_id: str, v
     if not syms:
         return False
     # C17: Expand through transitive outgoing `calls` edges from bound symbols!
-    visited = set(syms)
-    q = list(syms)
-    while q:
-        cur = q.pop(0)
-        for cr in store.conn.execute(
-            "SELECT dependency FROM dep WHERE scope_id = ? AND dependent = ? AND role = 'calls'",
-            (scope_id, cur),
-        ).fetchall():
-            callee = cr["dependency"]
-            if callee.startswith("symbol:") and callee not in visited:
-                visited.add(callee)
-                syms.append(callee)
-                q.append(callee)
-
-    placeholders = ",".join("?" * len(syms))
-    res_rows = store.conn.execute(
-        f"SELECT dependent, dependency FROM dep WHERE scope_id = ? "
-        f"AND (dependent IN ({placeholders}) OR dependency IN ({placeholders}))",
-        (scope_id, *syms, *syms),
-    ).fetchall()
-    resources = {
-        ep for r in res_rows for ep in (r["dependent"], r["dependency"])
-        if ep.startswith(("field:", "resource:"))
-    }
+    resources = store.shared_resources(scope_id, store.call_closure(scope_id, syms))
     if not resources:
         return False
     rph = ",".join("?" * len(resources))
@@ -1035,11 +967,7 @@ def complete_job(
             if job["stage"] == "model":
                 md = (job.get("payload") or {}).get("model_digest")
                 if md:
-                    store.conn.execute(
-                        "INSERT INTO repo_meta(key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (f"last_checked_model:{job['scope_id']}:{job['claim_id']}@{job['version']}", md),
-                    )
+                    store.set_meta(f"last_checked_model:{job['scope_id']}:{job['claim_id']}@{job['version']}", md)
             published = True
         elif lease_valid:
             store.conn.execute(
@@ -1413,11 +1341,7 @@ def run_check_command(
                 # Immediately withdraw any stale published target pointer on synthesis refusal!
                 if trow is not None:
                     with store.transaction():
-                        store.conn.execute(
-                            "UPDATE target SET published = NULL, generation = generation + 1 "
-                            "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model'",
-                            (scope.id, cid, ver),
-                        )
+                        store.withdraw_target(scope.id, cid, ver, "model")
                 skipped_unmodeled.append({"claim_id": cid, "version": ver, "reason": exc.code, "message": exc.message})
                 continue
 
@@ -1444,20 +1368,8 @@ def run_check_command(
         new_gen = (int(trow["generation"]) + 1) if trow else 1
         if cached is not None and toolchain["available"]:
             with store.transaction():
-                store.conn.execute(
-                    "UPDATE job SET state = 'obsolete' "
-                    "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model' "
-                    "AND state IN ('queued','paused')",
-                    (scope.id, cid, ver),
-                )
-                store.conn.execute(
-                    "INSERT INTO target(scope_id, claim_id, version, stage, generation, input_key, model_digest, published) "
-                    "VALUES (?, ?, ?, 'model', ?, ?, ?, ?) "
-                    "ON CONFLICT(scope_id, claim_id, version, stage) DO UPDATE SET "
-                    "generation=excluded.generation, input_key=excluded.input_key, "
-                    "model_digest=excluded.model_digest, published=excluded.published",
-                    (scope.id, cid, ver, new_gen, ikey, mdigest, cached["id"]),
-                )
+                store.obsolete_pending_jobs(scope.id, cid, ver)
+                store.put_model_target(scope.id, cid, ver, new_gen, ikey, mdigest, cached["id"])
             store.record_budget(scope.id, "model_reuse", cpu_ms=0, cache_hit=True)
             reused.append({"claim_id": cid, "version": ver, "result_id": cached["id"], "verdict": cached["verdict"]})
             continue
@@ -1468,27 +1380,9 @@ def run_check_command(
             job_payload["focused_actions"] = list(focused_actions)
         with store.transaction():
             # D4-11: Mark older queued/paused jobs for this target obsolete BEFORE inserting the new generation!
-            store.conn.execute(
-                "UPDATE job SET state = 'obsolete' "
-                "WHERE scope_id = ? AND claim_id = ? AND version = ? AND stage = 'model' "
-                "AND state IN ('queued','paused')",
-                (scope.id, cid, ver),
-            )
-            store.conn.execute(
-                "INSERT INTO target(scope_id, claim_id, version, stage, generation, input_key, model_digest, published) "
-                "VALUES (?, ?, ?, 'model', ?, ?, ?, NULL) "
-                "ON CONFLICT(scope_id, claim_id, version, stage) DO UPDATE SET "
-                "generation=excluded.generation, input_key=excluded.input_key, "
-                "model_digest=excluded.model_digest, published=NULL",
-                (scope.id, cid, ver, new_gen, ikey, mdigest),
-            )
-            store.conn.execute(
-                "INSERT OR IGNORE INTO job("
-                "id, scope_id, claim_id, version, stage, generation, input_key, payload_json, "
-                "priority, due_at, state, lease_token, lease_until, attempts) "
-                "VALUES (?, ?, ?, ?, 'model', ?, ?, ?, 10, ?, 'queued', NULL, NULL, 0)",
-                (job_id, scope.id, cid, ver, new_gen, ikey, canonical_json(job_payload), now_ms()),
-            )
+            store.obsolete_pending_jobs(scope.id, cid, ver)
+            store.put_model_target(scope.id, cid, ver, new_gen, ikey, mdigest)
+            store.queue_model_job(job_id, scope.id, cid, ver, new_gen, ikey, job_payload)
         scheduled.append({"job_id": job_id, "claim_id": cid, "version": ver, "generation": new_gen, "model_digest": mdigest})
 
     outcomes: list[dict[str, Any]] = []
